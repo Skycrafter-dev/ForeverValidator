@@ -28,15 +28,15 @@ static_assert(sizeof(Node) == 256u);
 struct alignas(16) Piece { GmVec3 corners[4]; std::uint32_t cell, second, thin, bends; };
 static_assert(sizeof(Piece) == 64u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
-struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
+struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; float rows[4]; std::uint32_t nose; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx; rows, nose: of one of Car::plain, near_exact.cuh
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
 // boxes: their upper and lower sides in levels (Level), a byte a shape with its highest bit set, the wheels' word and the others': x upper, x lower, z upper, z lower; tall: the others' y, upper, lower.
 // levels: scale and begin of the upward count, over where the shapes' upper sides are, and of the downward one, over the lower sides, for x, z, the others' y and the height of a wheel (whose half is in the begins). wheel: the wheels' support across and around the axis; support: the others', xx yy zz yz.
-struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; };  // begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
+struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; float sieve[8][4], widest[8]; };  // sieve: the support of all eight, xx yy zz yz; widest: the largest radius; begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
 // A place as one of 127 levels, never falling where the place rises (scale below 0: never rising); not a number: 0.
 constexpr float MostLevel = 126.0f;
 inline std::uint32_t LevelOf(float place, float scale, float begin) { const float at = std::fmaf(place, scale, begin); return static_cast<std::uint32_t>(std::fmaf(at > 0.0f ? (at < 1.0f ? at : 1.0f) : 0.0f, MostLevel, 8388608.0f) - 8388608.0f); }
-struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
+struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; std::uint32_t plain; };   // plain: a bit for each of Hot's, whether near_exact.cuh knows its way in the car: an ellipsoid only pitched, or the nose, which stands on its end
 // What the shapes of other cars have besides: spheres (a bit each), and shapes that hang on another one, whose places are put together from the
 // first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
 // curves: MakeDrive's, which of them are looked up in the general way: 1 what steering costs, 2 what a touch from the side costs, 4 the turn in the air. configuration: on the card, with all of its tables.
@@ -46,7 +46,7 @@ struct Kind { Car car; AnyShapes any; };
 struct Ground;
 // Whether the narrow core asks the map table (0: every car goes the way through the lists).
 #if !defined(FOREVERVALIDATOR_CORE_MAP)
-#define FOREVERVALIDATOR_CORE_MAP 0   // (1 as soon as near.cuh asks it)
+#define FOREVERVALIDATOR_CORE_MAP 1
 #endif
 // The map table: which triangles a wheel can touch whose center is in a cell of the world, and which flat pieces the car's body can reach from a cell of its middle. bricks null: there is none.
 #ifndef TABLE_WHEEL_BITS
@@ -371,6 +371,10 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
         else for (int k = 0; k < 4; ++k) hot.support[i - 4][k] = s[k < 3 ? k : 4];
     }
     hot.wheel[0] = across; hot.wheel[1] = around;
+    for (int i = 0; i < 8; ++i) {
+        for (int k = 0; k < 4; ++k) hot.sieve[i][k] = i >= 4 ? hot.support[i - 4][k] : k == 0 ? across : k == 3 ? 0.0f : around;
+        const float *r = car.shape[hot.shape[i]].radius; hot.widest[i] = std::max(r[0], std::max(r[1], r[2])) * 1.0001f;
+    }
     for (int i = 0; i < 8; ++i) for (int a = 0; a < 3; ++a) {
         const float half = std::sqrt(i < 4 ? (a == 0 ? across : around) : hot.support[i - 4][a]) * 1.0002f + 0.002f, center = a == 0 ? hot.x[i] : a == 1 ? hot.y[i] : hot.z[i];
         low[a][i] = center - half; high[a][i] = center + half;
@@ -393,6 +397,16 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
     for (int i = 0; i < 8; ++i) std::fprintf(stderr, "shape %d x %.3f %.3f y %.3f %.3f z %.3f %.3f\n", i, low[0][i], high[0][i], low[1][i], high[1][i], low[2][i], high[2][i]);
 #endif
     car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
+    car.plain = 0u;
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        const std::uint32_t s = car.hot.shape[i];
+        Shape &o = car.shape[s];
+        const float (&a)[9] = o.axis;
+        const bool pitched = a[0] == 1.0f && a[1] == 0.0f && a[2] == 0.0f && a[3] == 0.0f && a[6] == 0.0f && (o.wheel >= 4u || (a[4] == 1.0f && a[5] == 0.0f && a[7] == 0.0f && a[8] == 1.0f));
+        const bool nose = a[0] == 0.0f && a[1] == 0.0f && a[2] == 1.0f && a[4] == 0.0f && a[5] == 0.0f && a[6] == 0.0f && a[3] != 0.0f && a[7] != 0.0f && o.wheel >= 4u;
+        o.rows[0] = nose ? a[3] : a[4]; o.rows[1] = a[5]; o.rows[2] = a[7]; o.rows[3] = a[8]; o.nose = nose ? 1u : 0u;
+        if (s < count && (pitched || nose) && (any == nullptr || ((any->spheres >> s & 1u) == 0u && any->parents[s] == 0u))) car.plain |= 1u << i;
+    }
     return true;
 }
 }  // namespace nearlist

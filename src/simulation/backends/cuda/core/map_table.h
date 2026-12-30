@@ -70,18 +70,23 @@ struct TableMaker {
                 if (Length(Minus(t.high, t.low)) < 400.0) {   // (a floor or a sky under the whole world says nothing about where cars drive)
                 low = {std::fmin(low.x, t.low.x), std::fmin(low.y, t.low.y), std::fmin(low.z, t.low.z)}; high = {std::fmax(high.x, t.high.x), std::fmax(high.y, t.high.y), std::fmax(high.z, t.high.z)};
                 }
-                // PlacePiece's rooms, for a car that touches the piece: what is asked is not farther than 'region' from it (a car that is farther is told by the distance alone)
-                const auto half = [](std::uint32_t word) { float f; std::memcpy(&f, &word, 4u); return double(f); };
-                constexpr double Epsilon = 1.1920928955078125e-7; const double region = 3.0, spread = Length(Minus(t.high, t.low)), far = spread + 2.0 * region, tilted = half(p.thin & 0xffff0000u), sides = half(p.thin << 16u), bend = half(p.bends & 0xffff0000u);
-                const double where = std::fmax(std::fabs(t.low.x), std::fabs(t.high.x)) + std::fmax(std::fabs(t.low.y), std::fabs(t.high.y)) + std::fmax(std::fabs(t.low.z), std::fabs(t.high.z)), moved = std::fabs(w.translation.x) + std::fabs(w.translation.y) + std::fabs(w.translation.z);
-                const double common = 4.0 * Epsilon * (1.0 + where + 6.0 * region + 3.0 * moved), corner = 7.0 * Epsilon * (2.0 * corners + far), tilt = 4.0 * Epsilon * car.flatness * tilted * far, nearby = 5.0e-5 * car.reach + 2.0e-6 * far;
-                t.box = common + 2.0 * (nearby + 3.0 * corner) + 0.001 + 4.0 * tilt;
-                const double own = nearby + corner * (3.0 + 2.0 * car.reach * sides) + tilt, turned = bend * (far + car.reach);
-                t.room = common + 2.0 * own + turned + 0.001;
-                const V n = Cross(Minus(t.corner[1], t.corner[0]), Minus(t.corner[2], t.corner[0])); const double size = Length(n);
-                t.known = tilted < 1.0e12 && size > 1.0e-9 && t.room < 0.5;   // (else nothing is known of the plane)
+                // How far from the piece, as it is here, the exact test can find a contact: a place in the ellipsoid that is so near to a triangle. It works on corners that its floats have moved (base), and the plane that it makes of
+                // them goes through the first corner and past the others: the cross product of two edges is off by 2.5 epsilon of their lengths' product, so the normal by that over its sine, in a space where the ellipsoid is the unit
+                // sphere and angles and lengths are at most 'flatness' worse. What it finds is over the triangle as that plane sees it (or on an edge of that), its tips included: 4 epsilon over the sine of the smallest angle.
+                constexpr double Epsilon = 1.1920928955078125e-7, Region = 3.0;
+                const double spread = Length(Minus(t.high, t.low)), far = spread + 2.0 * Region, where = std::fmax(std::fabs(t.low.x), std::fabs(t.high.x)) + std::fmax(std::fabs(t.low.y), std::fabs(t.high.y)) + std::fmax(std::fabs(t.low.z), std::fabs(t.high.z)), moved = std::fabs(w.translation.x) + std::fabs(w.translation.y) + std::fabs(w.translation.z);
+                const double base = 4.0 * Epsilon * (1.0 + where + 6.0 * Region + 3.0 * moved) + 2.0 * (5.0e-5 * car.reach + 2.0e-6 * far + 21.0 * Epsilon * (2.0 * corners + far)) + 0.001;
+                const V n = Cross(Minus(t.corner[1], t.corner[0]), Minus(t.corner[2], t.corner[0])); const double size = Length(n); t.normal = size > 1.0e-12 ? Times(n, 1.0 / size) : V{0, 0, 0}; t.offset = Dot(t.normal, t.corner[0]);
+                double tilt = 0.0, tips = 0.0;
+                for (int half = 0; half < (t.two ? 2 : 1); ++half) {
+                    V c[3]; Sides(t, half, c); const double a = Length(Minus(c[1], c[0])), b = Length(Minus(c[2], c[0])), longest = std::fmax(Length(Minus(c[2], c[1])), std::fmax(a, b)), area = Length(Cross(Minus(c[1], c[0]), Minus(c[2], c[0]))) + 1.0e-12;
+                    tilt = std::fmax(tilt, 2.5 * Epsilon * car.flatness * longest * a * b / area); tips = std::fmax(tips, 4.0 * Epsilon * car.flatness * longest * longest * longest / area);
+                }
+                const double fold = t.two ? std::fabs(Dot(t.normal, t.corner[3]) - t.offset) : 0.0;   // (the plane is the first triangle's)
+                t.room = base + tilt + fold; t.box = base + tilt + tips;
+                t.known = size > 1.0e-9 && t.room < 0.5;   // (else nothing is known of the plane)
                 if (!(t.box < 1.0e6)) t.box = 1.0e6;
-                t.normal = t.known ? Times(n, 1.0 / size) : V{0, 0, 0}; t.offset = Dot(t.normal, t.corner[0]);
+                if (!t.known) { t.normal = {0, 0, 0}; t.offset = 0.0; }
                 pieces.push_back(t);
             }
         }
@@ -148,11 +153,12 @@ struct TableMaker {
     void AddBody(const Placed &t) {
         const V m = Times(Plus(t.low, t.high), 0.5); const V h = Times(Minus(t.high, t.low), 0.5); const auto side = [&](double size) { const double steps = std::ceil((size + t.box + slack) * 16.0); return steps < 1023.0 ? static_cast<std::uint32_t>(steps) : 1023u; };
         named.push_back({t.surface, t.cell[0]}); named.push_back({t.surface, t.two ? t.cell[1] : t.cell[0]});
-        const double k = std::fmin(1.0, 0.9 * BodyRoom / t.room);   // (a plane that is less sure is made shorter: the same test then leaves it more room)
+        const double k = 0.9 * BodyRoom / std::fmax(t.known ? t.room : 1.0, 0.001);   // (a plane that is less sure is made shorter, one that is surer longer: the same test then leaves it more room, or less)
         // (the line: of two triangles from corner 0 to corner 2, of one alone its longest side; the first triangle is on the side that m points away from)
         int from = 0, to = 2, other = 1; if (!t.two) for (int i = 0; i < 3; ++i) if (Length(Minus(t.corner[(i + 1) % 3], t.corner[i])) > Length(Minus(t.corner[to], t.corner[from]))) { from = i; to = (i + 1) % 3; other = (i + 2) % 3; }
         V m2 = Cross(t.known ? t.normal : V{0, 0, 0}, Minus(t.corner[to], t.corner[from])); const double size = Length(m2); m2 = size > 1.0e-6 ? Times(m2, 1.0 / size) : V{0, 0, 0}; if (Dot(m2, Minus(t.corner[other], t.corner[from])) > 0.0) m2 = Times(m2, -1.0);
-        if (t.box + slack > 0.9 * BodyRoom || (t.two && Dot(m2, Minus(t.corner[3], t.corner[0])) < 0.0)) m2 = {0, 0, 0};
+        if (t.two && Dot(m2, Minus(t.corner[3], t.corner[0])) < 0.0) m2 = {0, 0, 0};
+        m2 = Times(m2, std::fmin(1.0, 0.9 * BodyRoom / (t.box + slack)));
         flat.push_back({{float(k * t.normal.x), float(k * t.normal.y), float(k * t.normal.z), float(k * t.offset)}, {float(m.x), float(m.y), float(m.z)}, side(h.x) | side(h.y) << 10u | side(h.z) << 20u, {float(m2.x), float(m2.y), float(m2.z), float(Dot(m2, t.corner[from]))}});
     }
     // All blocks that are asked for. How many were made.
