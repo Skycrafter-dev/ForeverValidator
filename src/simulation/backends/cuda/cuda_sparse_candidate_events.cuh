@@ -41,7 +41,10 @@ FOREVERVALIDATOR_SPARSE_HD inline std::uint64_t Offset(
 
 // The snapshot and the scratch edits serve a candidate only while it is made:
 // they are there for so many candidates, that many made side by side at most.
-constexpr std::uint32_t MadeAtOnce = 16384u;   // (a power of two)
+#if !defined(FOREVERVALIDATOR_SEARCH_MADE_AT_ONCE)
+#define FOREVERVALIDATOR_SEARCH_MADE_AT_ONCE 16384u
+#endif
+constexpr std::uint32_t MadeAtOnce = FOREVERVALIDATOR_SEARCH_MADE_AT_ONCE;   // (a power of two)
 static_assert((MadeAtOnce & (MadeAtOnce - 1u)) == 0u);
 
 FOREVERVALIDATOR_SPARSE_HD inline std::uint32_t ScratchStride(
