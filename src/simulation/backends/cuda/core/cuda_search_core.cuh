@@ -268,6 +268,9 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #if !defined(FOREVERVALIDATOR_CORE_MORE)
 #define FOREVERVALIDATOR_CORE_MORE 1
 #endif
+#if !defined(FOREVERVALIDATOR_CORE_FULL)
+#define FOREVERVALIDATOR_CORE_FULL 24   // (such a second turn is for warps with so many cars)
+#endif
 // How many cars of a warp have to be missing before it takes new ones.
 #if !defined(FOREVERVALIDATOR_CORE_REFILL)
 #define FOREVERVALIDATOR_CORE_REFILL 1
@@ -464,7 +467,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             waits = true;
         }
         if (paused) { slot = a.who[lane]; load(); }
-        idle = __any_sync(Everyone, paused) || *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? 0u : idle + 1u;
+        // (warps with many places empty: a new order makes full ones of them)
+        idle = __popc(__ballot_sync(Everyone, paused)) >= FOREVERVALIDATOR_CORE_FULL || *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? 0u : idle + 1u;
     }
 
     bool stops = false;
