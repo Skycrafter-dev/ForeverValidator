@@ -99,6 +99,11 @@ __device__ __noinline__ std::uint32_t OnTurbos(const State &state) { std::uint32
 // The car's contacts one after another. false: the present kernel makes this tick (none of its changes counts then).
 template <typename State, typename Its>
 __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *scene, const Answer &car, State &state, Its &its, CudaCarKept &kept) {
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (scripts look at what the wheels met)
+    constexpr bool Seen = true;
+#else
+    constexpr bool Seen = false;
+#endif
     const std::uint32_t count = its.collisionCount, old = kept.wheels;
     if (count == 0u) { if (old != 0u && old < 16u) { ForgetNormals(state, old); kept.wheels = 0u; } return true; }
     if (count > CudaCollisionReplacementCapacity || car.covered == 0u) return false;
@@ -121,7 +126,11 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
         const Touch t = next;
         if (index + 1u < count) next = ReadBack(its.Place(index + 1u));   // (asked for while this one is worked through)
         if ((t.what >> 12u & 1u) != 0u) {   // (rare: a trigger)
-#if defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+            forevervalidator::simulation::cuda::core::AsksScripts scripts;
+            forevervalidator::simulation::cuda::race::OnTriggerContact(state, cd::SceneSection<CudaSceneActor>(scene, scene->actors)[t.actor], scripts);
+            if (scripts.asked) return false;
+#elif defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
             if (its.triggers->Touch(cd::SceneSection<CudaSceneActor>(scene, scene->actors) + t.actor, state.world.tickTimeMs)) state.vehicle.controls.forcedLowSpeedFriction = false;
 #else
             forevervalidator::simulation::cuda::race::OnTriggerContact(state, cd::SceneSection<CudaSceneActor>(scene, scene->actors)[t.actor]);
@@ -151,7 +160,7 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
             auto &real = wheels[wheel].realTime;
             const std::uint32_t bit = 1u << wheel;
             const bool turbo = cresp::TurnsOnTurbo(material), same = (notes >> Whose & 7u) == wheel;
-            if (turbo || (notes >> Turbos & bit) != 0u) {
+            if (Seen || turbo || (notes >> Turbos & bit) != 0u) {
                 const CudaSceneActor &actor = cd::SceneSection<CudaSceneActor>(scene, scene->actors)[t.actor];
                 real.peerZAxisInCarLocal = cresp::TransposeDirection(state.body.write.rotation, cd::Moves(scene, t.surface) ? cd::MovedBoostAxis(scene, t.surface, state.raceClips.blockClockMs) : actor.boostAxis);
                 real.peerCorpusId = CHmsCorpusId::FromValue(actor.installationOrder + 1u);
@@ -176,6 +185,10 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
             }
             atMost = out && taken > most ? taken : most;
             if (atMost != 0.0f) real.maxReplacementY = atMost;
+            if constexpr (Seen) {
+                if (present) ++real.contactNormalSampleCount;
+                else { real.rejectedNormalContactPoint = point; real.rejectedNormalContact = true; }
+            }
             back = Either(out, {back.x - none, back.y - taken, back.z - none}, back);
             // ApplyWheelImpulse
             const float down = normal.y * along, zero = 0.0f * down;

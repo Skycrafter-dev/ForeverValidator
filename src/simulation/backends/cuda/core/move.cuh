@@ -294,7 +294,12 @@ __device__ __noinline__ bool MoveAnyCar(State &state, const CudaPackedStaticConf
 #else
     constexpr auto Handling = CudaHandlingSpecialization::GearedDriveWater;
 #endif
-    if (forevervalidator::simulation::cuda::physics::ForcePass<true, Handling, false>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (scripts look at the car)
+    constexpr bool Seen = true;
+#else
+    constexpr bool Seen = false;
+#endif
+    if (forevervalidator::simulation::cuda::physics::ForcePass<true, Handling, Seen>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
     NoSums sums;
     cdyn::PreCollision<true>(state.body, sums, dt);
     // What the response takes for granted (RespondTogether): that nothing is left of the last contacts, or it is told.
