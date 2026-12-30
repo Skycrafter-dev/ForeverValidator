@@ -80,6 +80,7 @@
 #include <x86intrin.h>
 #endif
 
+#include <forevervalidator/experimental/around_walls_fill.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/twin.h>
 
@@ -3038,6 +3039,7 @@ private:
                     }
                 }
             }
+            if (!missed.empty()) missed = around_walls::MissedAndNear(bytes, std::move(missed));
             std::atomic<std::size_t> next{0u};
             if (!pool_->Run([&](std::uint32_t) {
                     for (std::size_t i; (i = next.fetch_add(1u)) < missed.size();) around_walls::FillCorner(bytes, missed[i]);

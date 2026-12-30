@@ -4,6 +4,7 @@
 #include "simulation/backends/hip/generated/hip_search_executor.h"
 #include "simulation/backends/hip/hip_search_arch_adapter.h"
 #include "simulation/backends/hip/hip_core_adapter.h"
+#include <forevervalidator/experimental/around_walls_fill.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
@@ -8646,6 +8647,7 @@ struct HipSearchExecutor::Impl {
                 }
             }
             if (missed.empty()) continue;
+            missed = around_walls::MissedAndNear(host.data() + offset, std::move(missed));
             std::atomic<std::size_t> next{0u};
             const auto fill = [&] {
                 for (std::size_t i; (i = next.fetch_add(1u)) < missed.size();) {

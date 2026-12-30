@@ -570,7 +570,8 @@ struct Table {
     // Every node, cheapest first, until `want` are in sight of p or after
     // `sweeps` sweeps: whether the trigger's closest point is in plain
     // sight, and the nodes found (their count). Nodes come in (key, index)
-    // order, a batch of the next cheapest per pass over them.
+    // order, a batch of the next cheapest per pass over them. Hidden ones
+    // take no place in a batch: most are, and each batch costs a pass.
     FV_AROUND_WALLS_HD int SearchMany(V p, bool &direct, std::uint32_t *result, int want,
                                       int sweeps) const {
         direct = Blocker(p, ClosestOnTrigger(p)) == kNone;
@@ -591,6 +592,7 @@ struct Table {
                     (key > keys[kBatch - 1] || (key == keys[kBatch - 1] && i > found[kBatch - 1]))) {
                     continue;
                 }
+                if (Hidden(i, p)) continue;
                 int at = count < kBatch ? count++ : kBatch - 1;
                 while (at > 0 && (keys[at - 1] > key || (keys[at - 1] == key && found[at - 1] > i))) {
                     keys[at] = keys[at - 1];
@@ -604,7 +606,6 @@ struct Table {
             for (int j = 0; j < count && sweeps > 0; ++j) {
                 lastKey = keys[j];
                 lastNode = found[j];
-                if (Hidden(found[j], p)) continue;
                 --sweeps;
                 if (Blocker(Node(found[j]), p) == kNone) {
                     result[wanted++] = found[j];
@@ -692,6 +693,7 @@ FV_AROUND_WALLS_HD inline Path PathTo(const unsigned char *bytes, double x, doub
     std::uint32_t nodes[(8 + kFloorPoints) * kCornerNodes];
     int count = 0;
     bool direct = false;
+    bool missing = false;
     const auto add = [&](std::uint32_t node) {
         if (node == kNone) return;
         for (int i = 0; i < count; ++i) {
@@ -710,13 +712,13 @@ FV_AROUND_WALLS_HD inline Path PathTo(const unsigned char *bytes, double x, doub
     };
     for (int c = 0; c < 8; ++c) {
         const Corner &corner = corners[around[c]];
-        if (corner.direct == kCornerUnfilled) MarkMissed(bytes, around[c]);
+        if (corner.direct == kCornerUnfilled) MarkMissed(bytes, around[c]), missing = true;
         direct |= corner.direct == 1u;
         for (int n = 0; n < kCornerNodes; ++n) add(corner.nodes[n]);
     }
     for (int f = 0; f < floorCount; ++f) {
         const Corner &corner = corners[floorPoints[f]];
-        if (corner.direct == kCornerUnfilled) MarkMissed(bytes, floorPoints[f]);
+        if (corner.direct == kCornerUnfilled) MarkMissed(bytes, floorPoints[f]), missing = true;
         direct |= corner.direct == 1u;
         for (int n = 0; n < kCornerNodes; ++n) add(corner.nodes[n]);
     }
@@ -741,6 +743,11 @@ FV_AROUND_WALLS_HD inline Path PathTo(const unsigned char *bytes, double x, doub
         path.via[0] = at.x;
         path.via[1] = at.y;
         path.via[2] = at.z;
+        return path;
+    }
+    if (missing) {  // (to be asked again: no search through all nodes for this)
+        path.length = count != 0 ? Max(0.0, keys[0])
+                                 : Max(0.0, Length(Sub(center, table.ClosestOnTrigger(center))) - header.radius);
         return path;
     }
     bool inSight = false;

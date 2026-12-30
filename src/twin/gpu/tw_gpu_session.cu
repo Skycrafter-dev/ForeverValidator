@@ -1220,7 +1220,7 @@ bool SearchEngine::Dev::Launch(JobSet &js, std::uint32_t launches, std::string *
             !Check(cudaMemsetAsync(&stats->slices, 0, offsetof(SliceWords, longest), js.stream), "slice", error)) return false;
         lanes<<<l.blocks, js.space.threads, 0, js.stream>>>(l.packs, l.config, l.jobs, l.n, l.starts, l.controls,
                                                             static_cast<SearchResult *>(js.dResults.b.ptr), stats,
-                                                            js.space.Rows(l.launched, &stats->slices), js.space.Next(), 0u, l.count, l.tail);
+                                                            js.space.Rows(l.launched, &stats->slices, tables.bytes != 0u ? 1u : dev::lockstep::kSlicePasses), js.space.Next(), 0u, l.count, l.tail);
         ++l.launched;
         if (!Check(cudaGetLastError(), "SearchLanesKernel launch", error)) return false;
     }
