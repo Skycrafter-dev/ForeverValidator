@@ -51,7 +51,8 @@ struct Lane {
     // need of each (null: there is one set, and it is in the constant memory).
     const CudaPackedStaticConfigurationHeader *firstConfiguration = nullptr;
     const nl::Drive *clipDrives = nullptr;
-    bool clipsFit = false;
+    std::uint32_t clipBodies = 0u;
+    const nl::Drive *itsDrive = nullptr;   // (for the tick)
 #endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     ScriptRun scripts;
@@ -171,7 +172,7 @@ struct Lane {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             const bool moved = nl::MoveAnyCar(state, scripts.car, kept, step, left == substeps);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
-            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, memory.whole, memory.any, state, kept, clipsFit, step, left == substeps)
+            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, left == substeps)
                                                      : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole);
 #else
             const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
