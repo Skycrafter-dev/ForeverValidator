@@ -61,6 +61,13 @@ struct CoreQuads {
     }
 };
 inline constexpr CoreQuads coreQuads{};
+constexpr std::uint64_t CoreOwnBits(std::uint32_t first) {
+    std::uint64_t bits = 0u;
+    for (std::uint32_t q = 0u; q < 64u; ++q) if (first + q < CoreStateQuads && coreQuads.own[first + q]) bits |= std::uint64_t{1} << q;
+    return bits;
+}
+template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQuads.own[Q], Full = coreQuads.full[Q]; };   // (constants of their own: device code has no table)
+template <std::uint32_t K> struct CoreOwnMask { static constexpr std::uint64_t Bits = CoreOwnBits(64u * K); };
 // In a record's flags: what is not its own is in its snapshot; its race is its own though.
 constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
 
@@ -108,16 +115,16 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
         flush(CoreStateQuads - 1u);
     } else if constexpr (Saving) {
-#define CORE_QUAD(index) if constexpr (index != 0u && coreQuads.full[index == 0u ? 0u : index - 1u]) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
-#define CORE_NEED(offset, member) if constexpr (coreQuads.full[(8u + offset) / 16u]) put(s.member, offset);
-#define CORE_HOT(offset, member) if constexpr (coreQuads.full[(8u + offset) / 16u]) put(s.member, offset); else store(s.member, offset);
+#define CORE_QUAD(index) if constexpr (index != 0u && CoreQuad<index == 0u ? 0u : index - 1u>::Full) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
+#define CORE_NEED(offset, member) if constexpr (CoreQuad<(8u + offset) / 16u>::Full) put(s.member, offset);
+#define CORE_HOT(offset, member) if constexpr (CoreQuad<(8u + offset) / 16u>::Full) put(s.member, offset); else store(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     } else {
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
 #define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
 #define CORE_ALL(offset, member) load(s.member, offset);
 #else
-#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(coreQuads.own[index] ? its : rest)[index];
+#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
         std::memset(static_cast<void *>(&s), 0xe7, sizeof s);
 #endif
@@ -174,9 +181,8 @@ __device__ __noinline__ void EndTickWithClips(const CudaPackedStaticConfiguratio
 }
 
 __device__ __forceinline__ bool CoreOwnWord(std::uint32_t w) {   // (as a mask: no table in memory)
-    constexpr auto Bits = [](std::uint32_t at) { std::uint64_t bits = 0u; for (std::uint32_t q = 0u; q < 64u; ++q) if (at + q < CoreStateQuads && coreQuads.own[at + q]) bits |= std::uint64_t{1} << q; return bits; };
     static_assert(CoreStateQuads <= 320u);
-    constexpr std::uint64_t M0 = Bits(0u), M1 = Bits(64u), M2 = Bits(128u), M3 = Bits(192u), M4 = Bits(256u);
+    constexpr std::uint64_t M0 = CoreOwnMask<0u>::Bits, M1 = CoreOwnMask<1u>::Bits, M2 = CoreOwnMask<2u>::Bits, M3 = CoreOwnMask<3u>::Bits, M4 = CoreOwnMask<4u>::Bits;
     const std::uint32_t q = w / 4u, k = q / 64u;
     return ((k == 0u ? M0 : k == 1u ? M1 : k == 2u ? M2 : k == 3u ? M3 : M4) >> (q & 63u) & 1u) != 0u;
 }
@@ -303,7 +309,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads there what is not the car's own shall be seen)
         std::memset(to, 0xe7, 16u * CoreStateQuads);
 #endif
-#define CORE_QUAD(index) if constexpr (coreQuads.own[index]) reinterpret_cast<uint4 *>(to)[index] = reinterpret_cast<const uint4 *>(there)[index];
+#define CORE_QUAD(index) if constexpr (CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = reinterpret_cast<const uint4 *>(there)[index];
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     }
     to[1] = tickIndex;
