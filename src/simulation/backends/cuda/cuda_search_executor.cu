@@ -7065,9 +7065,11 @@ struct CudaSearchExecutor::Impl {
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
         if (cudaMemcpy(scene.data(), configuration.deviceScene, head.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
-        if (packed.totalSize > CoreConstants::Room) return refuse("a large configuration");
+        std::size_t kept = packed.totalSize;
+        CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
+        if (kept > CoreConstants::Room) return refuse("a large configuration");
         coreConstants = std::make_unique<CoreConstants>();
-        std::memcpy(coreConstants->configuration, car.data(), packed.totalSize);
+        std::memcpy(coreConstants->configuration, car.data(), kept);
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState);
         static std::atomic<std::uint64_t> searches{0u};
