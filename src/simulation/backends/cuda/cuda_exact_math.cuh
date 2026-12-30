@@ -76,6 +76,8 @@ __device__ inline double AtanUnit(double value) {
     const double square = reduced * reduced;
     double power = reduced;
     double result = reduced;
+    // (a rare way: 24 divisions one after another would be 7 KB of code at every place, and the cards' instruction caches are full)
+#pragma unroll(1)
     for (unsigned termIndex = 1u; termIndex <= 24u; ++termIndex) {
         power *= -square;
         result += power / static_cast<double>(termIndex * 2u + 1u);

@@ -255,6 +255,7 @@ private:
     __device__ __forceinline__ void Move() {
         static_assert(sizeof(CudaRacePhysicsState) % 4u == 0u && offsetof(CudaCandidatePhysicsState, race) % 4u == 0u);
         auto *const race = reinterpret_cast<std::uint32_t *>(&its_.car.race);
+#pragma unroll(1)   // (rare, and long otherwise)
         for (std::uint32_t w = 0u; w < sizeof(CudaRacePhysicsState) / 4u; ++w) {
             std::uint32_t &word = words_[(offsetof(CudaCandidatePhysicsState, race) / 4u + w) * static_cast<std::size_t>(stride_)];
             if constexpr (Saving) word = race[w]; else race[w] = word;
