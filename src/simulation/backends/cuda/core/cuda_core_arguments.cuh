@@ -12,6 +12,7 @@ constexpr std::uint32_t CoreStuntsNow = (CoreStuntsAt + CoreStuntWords + 7u) / 8
 
 // A candidate's word 0 as long as another one drives its beginning.
 constexpr std::uint32_t ResumeLater = 3u;
+constexpr std::uint32_t DrivesAlone = 0xfffffffeu;
 constexpr std::uint32_t ForkSlotBits = 20u, ForkTickBits = 24u;
 
 constexpr std::uint32_t CoreBlockSize = 32u;
@@ -117,7 +118,7 @@ struct CoreArguments {
     std::uint32_t recordWords;
     std::uint32_t *resumeWords;
     std::uint32_t *who;
-    std::uint32_t *taken;
+    std::uint32_t *taken, *more;
     const std::uint32_t *order;
     std::uint32_t *turns;
     const std::uint32_t *warps;   // how many of them this round has: the first ones of the order
@@ -127,10 +128,12 @@ struct CoreArguments {
     std::uint32_t *cold;
     std::uint32_t *goesOn;   // set when the core itself has more to do; behind it the rounds of turns so far
     // Attempts that begin with another's record, in the tick from which they do something else (SharedBeginnings; none: null). forks: the leaving car's
-    // number, the tick and the other's number (ForkSlotBits, ForkTickBits), sorted; fork k's lane is the k-th from the last, with ResumeLater in its word 0.
+    // number, the tick and the other's number (ForkSlotBits, ForkTickBits), sorted. The records go into lanes of their own (freeLanes: SharedBeginnings), which have
+    // ResumeLater in their word 0 as long as no car has them; an attempt for which there is none left drives alone: it is behind the batch's in 'alone', more[0] of them, of which more[1] have begun.
     const std::uint64_t *forks;
     std::uint32_t *firstForks;   // for each attempt: its next one
-    const std::uint32_t *parents;   // (none: UINT32_MAX)
+    std::uint32_t *parents;   // (none: UINT32_MAX; DrivesAlone)
+    std::uint32_t *freeLanes, *alone;
     std::uint32_t *drivers;
     bool *driving;
     std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (cuda_core_tick.cuh: why)

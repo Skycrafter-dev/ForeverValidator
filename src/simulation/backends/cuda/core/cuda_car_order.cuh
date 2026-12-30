@@ -32,7 +32,7 @@ struct View {
     Round round;
     std::uint32_t *again;   // there is to be a new order
     std::uint32_t *firstTick, *lastBin;   // the ticks of the round's cars: the least, and how many times TicksOfBin the greatest is behind it
-    const std::uint32_t *taken;   // how many of the batch's attempts have been, of 'attempts'
+    const std::uint32_t *taken, *more;   // how many of the batch's attempts have been, of 'attempts'; and of 'more[0]' that came after them, more[1]
     std::uint32_t attempts, target;
     __device__ __forceinline__ std::uint32_t Bin(std::uint32_t lane) const { const std::uint32_t it = (words[lanes + static_cast<std::size_t>(lane) * recordWords + 1u] - *firstTick) / TicksOfBin; return it < 1023u ? it : 1023u; }
     __device__ __forceinline__ float At(std::uint32_t axis, std::uint32_t lane) const { return __uint_as_float(words[lanes + static_cast<std::size_t>(lane) * recordWords + positionWord + axis]); }
@@ -122,7 +122,7 @@ __global__ inline void FirstsKernel(View v) { if (*v.again == 0u) return;
     Sum<true>(v);
     // (places for the batch's next attempts, if there are any)
     const std::uint32_t at = blockIdx.x * BlockSize + threadIdx.x;
-    if (at == (*v.taken < v.attempts ? AheadCell : EmptyCell)) *v.round.warps = min((v.counts[at] + 31u) / 32u, v.lanes / 32u);
+    if (at == ((*v.taken < v.attempts || v.more[1] < v.more[0]) ? AheadCell : EmptyCell)) *v.round.warps = min((v.counts[at] + 31u) / 32u, v.lanes / 32u);
 }
 // The blocks' sums into their firsts: 1,024 of them, by one block.
 __global__ inline void MiddleKernel(View v) { if (*v.again == 0u) return;
@@ -144,28 +144,28 @@ __global__ inline void PlaceKernel(View v) { if (*v.again == 0u) return;
     if (lane < v.lanes) v.order[atomicAdd(&v.counts[CellOf(v, lane)], 1u)] = lane;
 }
 // A batch is over when no car is left. Should a launch say so although one waits or has ticks to go, there is another launch: no attempt may be lost.
-__global__ inline void LeftKernel(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running) {
+__global__ inline void LeftKernel(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, const std::uint32_t *more, std::uint32_t attempts, std::uint32_t *running) {
     if (*running != 0u) return;
     const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
     if (lane < lanes && (words[lane] == 0u || (words[lane] & WaitingMask) == WaitingBit)) *running = 1u;
-    if (lane == 0u && *taken < attempts) *running = 1u;
+    if (lane == 0u && (*taken < attempts || more[1] < more[0])) *running = 1u;
 }
 static_assert(Cells / BlockSize == 1024u);
 #if defined(CORE_SAYS_SAMPLES)
-inline cudaError_t LaunchLeft(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running) {
+inline cudaError_t LaunchLeft(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, const std::uint32_t *more, std::uint32_t attempts, std::uint32_t *running) {
     if (*running != 0u) return cudaSuccess;
     const auto left = std::count_if(words, words + lanes, [](std::uint32_t w) { return w == 0u || (w & WaitingMask) == WaitingBit; });
-    if (left != 0 || *taken < attempts) { std::fprintf(stderr, "CORE LEFT OVER: %lld cars, %u of %u attempts begun\n", static_cast<long long>(left), *taken, attempts); *running = 1u; }
+    if (left != 0 || *taken < attempts || more[1] < more[0]) { std::fprintf(stderr, "CORE LEFT OVER: %lld cars, %u of %u attempts begun\n", static_cast<long long>(left), *taken, attempts + *more); *running = 1u; }
     return cudaSuccess;
 }
 #else
-inline cudaError_t LaunchLeft(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running, cudaStream_t stream = nullptr) {
-    LeftKernel<<<(lanes + BlockSize - 1u) / BlockSize, BlockSize, 0, stream>>>(words, lanes, taken, attempts, running);
+inline cudaError_t LaunchLeft(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, const std::uint32_t *more, std::uint32_t attempts, std::uint32_t *running, cudaStream_t stream = nullptr) {
+    LeftKernel<<<(lanes + BlockSize - 1u) / BlockSize, BlockSize, 0, stream>>>(words, lanes, taken, more, attempts, running);
     return cudaGetLastError();
 }
 #endif
 #if defined(CORE_SAYS_SAMPLES)   // (the stand-in for a card on the processor: any order will do, this one mixes the cars)
-inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t recordWords, std::uint32_t positionWord, std::uint32_t *order, const Round &round, const std::uint32_t *taken, std::uint32_t attempts,
+inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t recordWords, std::uint32_t positionWord, std::uint32_t *order, const Round &round, const std::uint32_t *taken, const std::uint32_t *more, std::uint32_t attempts,
                                   std::uint32_t target, std::uint32_t *, cudaStream_t = nullptr) {
     if (!round.Next()) return cudaSuccess;
     std::vector<std::uint32_t> ticks;
@@ -174,7 +174,7 @@ inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lane
     std::sort(ticks.begin(), ticks.end());
     const std::uint32_t last = ticks.size() > target ? ticks[target] : UINT32_MAX, cars = static_cast<std::uint32_t>(std::count_if(ticks.begin(), ticks.end(), [&](std::uint32_t t) { return t <= last; })), waiting = static_cast<std::uint32_t>(std::count_if(words, words + lanes, [](std::uint32_t w) { return (w & WaitingMask) == WaitingBit; })),
                         later = static_cast<std::uint32_t>(std::count(words, words + lanes, LaterWord));
-    *round.warps = std::min(((*taken < attempts ? lanes - later - (static_cast<std::uint32_t>(ticks.size()) - cars) : cars + waiting) + 31u) / 32u, lanes / 32u);
+    *round.warps = std::min(((*taken < attempts || more[1] < more[0] ? lanes - later - (static_cast<std::uint32_t>(ticks.size()) - cars) : cars + waiting) + 31u) / 32u, lanes / 32u);
     if (cars < ticks.size()) *round.goesOn = 1u;
     static std::uint32_t turn = 0u; ++turn;
     const auto key = [&](std::uint32_t r) { const std::uint32_t w = words[r]; return w == 0u ? (tick(r) <= last ? 0u : 3u) : (w & WaitingMask) == WaitingBit ? 1u : w == LaterWord ? 3u : 2u; };
@@ -185,9 +185,9 @@ inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lane
 #else
 // When all warps had their turn: leaves order[0 .. lanes): the records of the cars that go on in this round, neighbours side by side; then those that wait, the empty ones, and those that are too far ahead. scratch: ScratchWords words, not kept.
 // Only launches on the stream: no copy to the host, no waiting. positionWord: where the car's position begins in a record.
-inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t recordWords, std::uint32_t positionWord, std::uint32_t *order, const Round &round, const std::uint32_t *taken, std::uint32_t attempts,
+inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t recordWords, std::uint32_t positionWord, std::uint32_t *order, const Round &round, const std::uint32_t *taken, const std::uint32_t *more, std::uint32_t attempts,
                                   std::uint32_t target, std::uint32_t *scratch, cudaStream_t stream = nullptr) {
-    const View v = {words, lanes, recordWords, positionWord, order, reinterpret_cast<Box *>(scratch), scratch + 8u, scratch + 8u + 1024u, round, scratch + 6u, scratch + 7u, scratch + ScratchWords - 1u, taken, attempts, target};
+    const View v = {words, lanes, recordWords, positionWord, order, reinterpret_cast<Box *>(scratch), scratch + 8u, scratch + 8u + 1024u, round, scratch + 6u, scratch + 7u, scratch + ScratchWords - 1u, taken, more, attempts, target};
     const std::uint32_t blocks = (lanes + BlockSize - 1u) / BlockSize;
     static const Box Nothing = {{INT32_MAX, INT32_MAX, INT32_MAX}, {INT32_MIN, INT32_MIN, INT32_MIN}};
     cudaError_t e = cudaMemsetAsync(v.counts, 0, Cells * 4u, stream);

@@ -347,22 +347,55 @@ __device__ __forceinline__ std::uint32_t NextFork(const CoreArguments &a, std::u
     const std::uint64_t fork = a.forks[next];
     return fork >> (ForkSlotBits + ForkTickBits) == slot ? static_cast<std::uint32_t>(fork >> ForkSlotBits) & ((1u << ForkTickBits) - 1u) : UINT32_MAX;
 }
+// (who gives or takes a number writes or finds the lane behind it at once: nobody waits long)
+__device__ __forceinline__ std::uint32_t WrittenBy(const std::uint32_t *at) {
+    std::uint32_t it = UINT32_MAX;
+    while (it == UINT32_MAX) it = *reinterpret_cast<const volatile std::uint32_t *>(at);
+    return it;
+}
+// The next number below 'end', which may grow meanwhile (none: UINT32_MAX).
+__device__ __forceinline__ std::uint32_t Counted(std::uint32_t &count, const std::uint32_t &end) {
+    std::uint32_t next = *reinterpret_cast<volatile std::uint32_t *>(&count);
+    for (;;) {
+        if (next >= *reinterpret_cast<const volatile std::uint32_t *>(&end)) return UINT32_MAX;
+        const std::uint32_t was = atomicCAS(&count, next, next + 1u);
+        if (was == next) return next;
+        next = was;
+    }
+}
+__device__ __forceinline__ std::uint32_t FreeLane(const CoreArguments &a) {   // (none: UINT32_MAX)
+    const std::uint32_t next = Counted(a.freeLanes[0], a.freeLanes[1]);
+    return next != UINT32_MAX ? WrittenBy(a.freeLanes + 2u + next) : UINT32_MAX;
+}
+__device__ __forceinline__ void GiveLane(const CoreArguments &a, std::uint32_t lane) {
+    *reinterpret_cast<volatile std::uint32_t *>(a.resumeWords + lane) = ResumeLater;
+    __threadfence();
+    *reinterpret_cast<volatile std::uint32_t *>(a.freeLanes + 2u + atomicAdd(a.freeLanes + 1u, 1u)) = lane;
+}
+__device__ __forceinline__ bool HasKeptLane(const CoreArguments &a, std::uint32_t slot) { return a.forks != nullptr && a.parents[slot] < DrivesAlone; }
 // Leaves the record, which is as the car is now, to those that do something else from this tick on.
 __device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, const std::uint32_t *its, std::uint32_t slot, std::uint32_t tickIndex, std::uint32_t flagsAt) {
     std::uint32_t next = NextFork(a, slot);
     while (next == tickIndex) {
-        const std::uint32_t fork = a.firstForks[slot]++, lane = a.lanes - 1u - fork, other = static_cast<std::uint32_t>(a.forks[fork]) & ((1u << ForkSlotBits) - 1u);
+        const std::uint32_t fork = a.firstForks[slot]++, lane = FreeLane(a), other = static_cast<std::uint32_t>(a.forks[fork]) & ((1u << ForkSlotBits) - 1u);
+        next = NextFork(a, slot);
+        a.drivers[other] = other;
+        a.driving[other] = true;
+        *a.goesOn = 1u;
+        if (lane == UINT32_MAX) {
+            a.parents[other] = DrivesAlone;
+            __threadfence();
+            *reinterpret_cast<volatile std::uint32_t *>(a.alone + atomicAdd(a.more, 1u)) = other;
+            continue;
+        }
         std::uint32_t *const to = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane);
 #pragma unroll 8
         for (std::uint32_t q = 0u; q < a.recordWords / 4u; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(its)[q];
         to[flagsAt] |= CoreForked;
         if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[other] = FinishCheckpointInvalidTick;
-        a.drivers[other] = other;
-        a.driving[other] = true;
+        a.who[lane] = other;
         __threadfence();
         *reinterpret_cast<volatile std::uint32_t *>(a.resumeWords + lane) = ResumePaused;
-        *a.goesOn = 1u;
-        next = NextFork(a, slot);
     }
     return next;
 }
@@ -565,6 +598,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         a.candidateBestSamples[slot + 1u] = best;
         a.resumeWords[lane] = ResumeOver;
         car.has = false;
+        if (HasKeptLane(a, slot)) { GiveLane(a, lane); car.waits = true; }   // (for the next one of its kind)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         cuda::core::SaveScripts(scriptsAtHand);
 #endif
@@ -614,13 +648,21 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         car.has = false;
         car.waits = true;
     };
+    const auto left = [&]() {
+        const auto now = [](const std::uint32_t *of) { return *reinterpret_cast<const volatile std::uint32_t *>(of); };
+        return now(a.taken) < a.candidateCount || (a.forks != nullptr && now(a.more + 1u) < now(a.more));
+    };
     // The batch's next attempt, into this lane's record.
     const auto take = [&]() -> bool {
         while (!empty) {   // (one that begins with another's record has its lane)
-            const std::uint32_t next = *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? atomicAdd(a.taken, 1u) : UINT32_MAX;
-            if (next >= a.candidateCount) { empty = true; break; }
-            slot = a.snapshots.count == 0u ? next : a.snapshots.order[next];
-            if ((a.parents != nullptr && a.parents[slot] != UINT32_MAX) || !a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot, lastImprovingTimeMs)) continue;
+            std::uint32_t next = *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? atomicAdd(a.taken, 1u) : UINT32_MAX;
+            const bool alone = next >= a.candidateCount;
+            if (alone) {
+                next = a.forks != nullptr ? Counted(a.more[1], a.more[0]) : UINT32_MAX;
+                if (next == UINT32_MAX) { empty = true; break; }
+            }
+            slot = alone ? WrittenBy(a.alone + next) : a.snapshots.count == 0u ? next : a.snapshots.order[next];
+            if ((!alone && a.forks != nullptr && a.parents[slot] != UINT32_MAX) || !a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot, lastImprovingTimeMs)) continue;
             a.who[lane] = slot;
             a.resumeWords[lane] = ResumePaused;
             return true;
@@ -692,7 +734,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         const bool waited = IsCold(progress), paused = progress == ResumePaused;
         if (a.forks != nullptr) {
             if (paused && (its[FlagsAt] & CoreForked) != 0u) GoOnFromFork(a, its, a.who[lane]);
-            if (progress == ResumeLater) car.waits = true;   // (it is another attempt's)
+            if (progress == ResumeOver && HasKeptLane(a, a.who[lane])) { GiveLane(a, lane); car.waits = true; }   // (its run ended in the present kernel)
+            if (progress == ResumeLater) car.waits = true;   // (it is kept for one that begins with another's record)
         }
         if (*reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u) {
             // (what each had found so far)
@@ -713,7 +756,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         if (paused) { slot = a.who[lane]; load(); }
         // (warps with many places empty: a new order makes full ones of them)
-        idle = __popc(__ballot_sync(Everyone, paused)) >= FOREVERVALIDATOR_CORE_FULL || *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? 0u : idle + 1u;
+        idle = __popc(__ballot_sync(Everyone, paused)) >= FOREVERVALIDATOR_CORE_FULL || left() ? 0u : idle + 1u;
     }
 
     car.stops = 0u;
@@ -945,7 +988,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
     if (car.has && until != UINT32_MAX) cold(until);
-    if (car.has || (!car.waits && !empty && *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount)) *a.goesOn = 1u;
+    if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
     over = a.limits.ticks != 0u && late();
     }
     // (what the launches before this one left to do in the same round of turns counts too)

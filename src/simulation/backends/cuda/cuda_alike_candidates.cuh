@@ -228,9 +228,11 @@ __global__ void JoinAlikeCandidatesKernel(AlikeCandidates alike) {
 // shared beginnings"): one of them drives that part, and leaves its record to
 // each other one in the tick from which that does something else. Who leaves
 // whom, at the end for the core in 'forks': by the leaving car, and then by
-// the tick.
+// the tick. Should there be no lane for the record in that moment, the other
+// one drives all of it.
 struct SharedBeginnings {
     static constexpr std::uint32_t None = UINT32_MAX;
+    static constexpr std::uint32_t Alone = UINT32_MAX - 1u;   // (as a parent: there was no lane for it when its time came, it drives all of it)
     static constexpr std::uint32_t Levels = 4u;       // of changes that are looked at
     static constexpr std::uint32_t LeastTicks = 4u;   // that are worth it
     static constexpr std::uint32_t SlotBits = 20u, TickBits = 24u;
@@ -245,6 +247,10 @@ struct SharedBeginnings {
     std::uint32_t *ticks = nullptr;         // and up to where
     std::uint32_t *firstForks = nullptr;    // where a candidate's own begin in 'forks'
     std::uint64_t *forks = nullptr;
+    std::uint32_t *counts = nullptr;        // of those that begin with another's record, and of the others that drive
+    // The core's lanes for such cars, one after the other: 'freeLanes[0]' of them have been taken, 'freeLanes[1]' given (0 at the start: PlaceLanesKernel).
+    std::uint32_t *freeLanes = nullptr;
+    std::uint32_t *alone = nullptr;         // the attempts for which there was none
 
     static std::uint32_t Sorted(std::uint32_t candidates) {
         std::uint32_t count = SortBlock;
@@ -252,8 +258,10 @@ struct SharedBeginnings {
         return count;
     }
     static std::size_t Words(std::size_t candidates) {
-        return 2u * (Levels * candidates + AlikeCandidates::Places(candidates) + Sorted(static_cast<std::uint32_t>(candidates)) + 1u) + (Levels + 4u) * candidates;
+        return 2u * (Levels * candidates + AlikeCandidates::Places(candidates) + Sorted(static_cast<std::uint32_t>(candidates)) + 1u) + (Levels + 7u) * candidates + 2u * FreeLanesMore;
     }
+    static constexpr std::uint32_t FreeLanesMore = 40u;   // (words besides one for each attempt and each lane)
+    static std::size_t FreeLanesWords(std::size_t candidates) { return 2u * candidates + FreeLanesMore; }
     void Place(std::uint32_t *words) {
         const std::size_t candidates = alike.candidateCount;
         keys = reinterpret_cast<unsigned long long *>(words + (reinterpret_cast<std::uintptr_t>(words) / 4u & 1u));
@@ -264,6 +272,9 @@ struct SharedBeginnings {
         parents = places + candidates;
         ticks = parents + candidates;
         firstForks = ticks + candidates;
+        alone = firstForks + candidates;
+        freeLanes = alone + candidates;
+        counts = freeLanes + FreeLanesWords(candidates);
     }
     __device__ static std::uint64_t Fork(std::uint32_t parent, std::uint32_t tick, std::uint32_t child) {
         return static_cast<std::uint64_t>(parent) << (SlotBits + TickBits) | static_cast<std::uint64_t>(tick) << SlotBits | child;
@@ -341,10 +352,12 @@ struct SharedBeginnings {
                 // (should the other one's run end before: with its result)
                 alike.drivers[slot] = parent;
                 alike.driving[slot] = false;
+                atomicAdd(counts, 1u);
             } else {
                 parents[slot] = None;
             }
         }
+        if (alike.driving[slot]) atomicAdd(counts + 1u, 1u);
         forks[slot] = fork;
     }
 };
@@ -401,16 +414,25 @@ __global__ void SortForksWithinKernel(std::uint64_t *forks, std::uint32_t firstR
     forks[base + 2u * me + 1u] = part[2u * me + 1u];
 }
 
-// Each car that others leave learns where they are, and each of these has its lane from the start: from the last one on.
-__global__ void PlaceForksKernel(SharedBeginnings shared, std::uint32_t *words, std::uint32_t *who, std::uint32_t lanes, std::uint32_t later) {
+// Each car that others leave learns where they are.
+__global__ void PlaceForksKernel(SharedBeginnings shared) {
     const std::uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= shared.alike.candidateCount) return;
     const std::uint64_t fork = shared.forks[index];
     if (fork == ~std::uint64_t{0}) return;
     constexpr std::uint32_t Shift = SharedBeginnings::SlotBits + SharedBeginnings::TickBits;
     if (index == 0u || shared.forks[index - 1u] >> Shift != fork >> Shift) shared.firstForks[fork >> Shift] = index;
-    words[lanes - 1u - index] = later;
-    who[lanes - 1u - index] = static_cast<std::uint32_t>(fork) & ((1u << SharedBeginnings::SlotBits) - 1u);
+}
+// And a part of the lanes, the last ones, is kept for those: as large a part as they are of all cars.
+__global__ void PlaceLanesKernel(SharedBeginnings shared, std::uint32_t *words, std::uint32_t lanes, std::uint32_t later) {
+    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lane >= lanes) return;
+    const std::uint64_t others = shared.counts[0], own = shared.counts[1];
+    const std::uint32_t first = others == 0u ? lanes : own + others <= lanes ? static_cast<std::uint32_t>(own) : static_cast<std::uint32_t>(max(own * lanes / (own + others), std::uint64_t{1}));
+    if (lane == 0u) shared.freeLanes[1] = lanes - first;
+    if (lane < first) return;
+    shared.freeLanes[2u + lane - first] = lane;
+    words[lane] = later;
 }
 
 // What the driven one came to, as if each of its kind had driven.

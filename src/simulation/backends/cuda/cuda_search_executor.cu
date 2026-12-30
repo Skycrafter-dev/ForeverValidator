@@ -7343,7 +7343,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) const {
         const std::size_t lanes = CoreLanes(candidates);
-        return cold.Allocate(lanes + 8u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
+        return cold.Allocate(lanes + 10u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
     // (with stunts, twice: as the record was saved, and as they are)
     std::size_t CoreRecordWords() const {
@@ -8671,6 +8671,8 @@ struct CudaSearchExecutor::Impl {
             a.forks = beginnings->forks;
             a.firstForks = beginnings->firstForks;
             a.parents = beginnings->parents;
+            a.freeLanes = beginnings->freeLanes;
+            a.alone = beginnings->alone;
             a.drivers = beginnings->alike.drivers;
             a.driving = beginnings->alike.driving;
         }
@@ -8680,12 +8682,13 @@ struct CudaSearchExecutor::Impl {
         a.goesOn = a.whys + CoreWhys;
         std::uint32_t *const rounds = a.goesOn + 1u, *const warps = rounds + 1u;
         a.warps = warps;
+        a.more = warps + 1u;
         if (!resumed) {
-            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (5u + CoreWhys) * sizeof(std::uint32_t));
+            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (7u + CoreWhys) * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.resumeWords, ResumeNotBegunByte, a.lanes * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.busy, 0, a.lanes / CoreBlockSize * sizeof(std::uint32_t));
             if (beginnings) {
-                PlaceForksKernel<<<(a.candidateCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(*beginnings, a.resumeWords, a.who, a.lanes, ResumeLater);
+                PlaceLanesKernel<<<(a.lanes - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(*beginnings, a.resumeWords, a.lanes, ResumeLater);
                 if (error == cudaSuccess) error = cudaGetLastError();
             }
         }
@@ -8698,7 +8701,7 @@ struct CudaSearchExecutor::Impl {
         } else if (error == cudaSuccess) {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
-                    carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.candidateCount,
+                    carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.more, a.candidateCount,
                     std::max(blocks * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
             a.order = carOrder.Get();
         }
@@ -8734,7 +8737,7 @@ struct CudaSearchExecutor::Impl {
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
         error = LaunchSimulation(launch, true, limits, running);
-        if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.candidateCount, running);
+        if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.more, a.candidateCount, running);
         return error;
     }
 #endif
@@ -8855,7 +8858,7 @@ struct CudaSearchExecutor::Impl {
             const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS");
             return said != nullptr ? std::atoi(said) : FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS;
         }();
-        return usesCore && wanted != 0 && candidates <= std::min<std::size_t>(CoreLanes(configuration.maximumBatchSize), 1u << SharedBeginnings::SlotBits) &&
+        return usesCore && wanted != 0 && candidates <= std::size_t{1u} << SharedBeginnings::SlotBits &&
                 timelineTickCount < 1u << SharedBeginnings::TickBits && (wanted == 2 || candidates >= 2u * std::size_t{CoreBlocks(UINT32_MAX)} * CoreBlockSize);
 #else
         static_cast<void>(candidates);
@@ -8867,7 +8870,7 @@ struct CudaSearchExecutor::Impl {
     }
     void ShareBeginnings(const AlikeCandidates &alike) {
 #if FOREVERVALIDATOR_SEARCH_CORE
-        static_assert(ResumeLater == cuda::carorder::LaterWord && ForkSlotBits == SharedBeginnings::SlotBits && ForkTickBits == SharedBeginnings::TickBits);
+        static_assert(ResumeLater == cuda::carorder::LaterWord && DrivesAlone == SharedBeginnings::Alone && ForkSlotBits == SharedBeginnings::SlotBits && ForkTickBits == SharedBeginnings::TickBits);
 #endif
         SharedBeginnings shared;
         shared.alike = alike;
@@ -8882,12 +8885,16 @@ struct CudaSearchExecutor::Impl {
         }
         const std::uint32_t count = SharedBeginnings::Sorted(alike.candidateCount), half = SharedBeginnings::SortBlock / 2u;
         cudaMemsetAsync(shared.forks, 0xff, count * sizeof(std::uint64_t));
+        cudaMemsetAsync(shared.alone, 0xff, (alike.candidateCount + SharedBeginnings::FreeLanesWords(alike.candidateCount)) * sizeof(std::uint32_t));
+        cudaMemsetAsync(shared.freeLanes, 0, 2u * sizeof(std::uint32_t));
+        cudaMemsetAsync(shared.counts, 0, 2u * sizeof(std::uint32_t));
         ProveBeginningsKernel<<<blocks, GenerationBlockSize>>>(shared);
         SortForksWithinKernel<<<count / SharedBeginnings::SortBlock, half>>>(shared.forks, 1u, SharedBeginnings::SortBlockBits);
         for (std::uint32_t run = SharedBeginnings::SortBlockBits + 1u; count >> run != 0u; ++run) {
             for (std::uint32_t step = run; step-- > SharedBeginnings::SortBlockBits;) SortForksApartKernel<<<count / SharedBeginnings::SortBlock, half>>>(shared.forks, count, run, step);
             SortForksWithinKernel<<<count / SharedBeginnings::SortBlock, half>>>(shared.forks, run, run);
         }
+        PlaceForksKernel<<<blocks, GenerationBlockSize>>>(shared);
         beginnings = shared;
     }
 
