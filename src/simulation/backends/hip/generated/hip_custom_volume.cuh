@@ -23,7 +23,16 @@ FV_VOLUME_HD inline Point Project(const HipSearchEvaluatorConfiguration &volume,
     x -= volume.values[0];
     y -= volume.values[1];
     z -= volume.values[2];
-    // The plane is the low bits; HipSearchEntrySpeed sits above them.
+    if ((volume.optionFlags & HipSearchTurnedVolume) != 0u) {
+        const double *axes = volume.values + HipSearchTurnedVolumeAxes;
+        const double turnedX = (x * axes[0] + y * axes[1]) + z * axes[2];
+        const double turnedY = (x * axes[3] + y * axes[4]) + z * axes[5];
+        z = (x * axes[6] + y * axes[7]) + z * axes[8];
+        x = turnedX;
+        y = turnedY;
+    }
+    // The plane is the low bits; HipSearchEntrySpeed and
+    // HipSearchTurnedVolume sit above them.
     const std::uint32_t plane = volume.optionFlags & 0xffu;
     if (plane == 0u) return {x, y, z};
     if (plane == 1u) return {x, z, y};

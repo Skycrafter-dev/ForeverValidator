@@ -699,6 +699,10 @@ struct PhysicsSandboxCudaCustomVolumeEntryEvaluator {
     double depth = 1.0;
     std::vector<PhysicsSandboxCudaVector3> polygon;
     bool entrySpeed = false;
+    // Turned about its origin: the plane and its normal are those of its own
+    // x, y and z axes, given here in the world (orthogonal unit vectors).
+    bool turned = false;
+    std::array<PhysicsSandboxCudaVector3, 3> axes{{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
 };
 
 // Distance from the car's collision shapes to a checkpoint or the finish,

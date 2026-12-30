@@ -104,7 +104,7 @@ JUDGE_FILES = (
         "struct CudaSearchConditionWindow",
         "lines CudaSearchMaximumConditionWindows CudaSearchMaximumPreviousValues",
         "struct CudaSearchConditionInstruction",
-        "lines CudaSearchMaximumScriptedObjectives CudaSearchEntrySpeed",
+        "lines CudaSearchMaximumScriptedObjectives CudaSearchTurnedVolumeAxes",
         "struct CudaSearchScriptedObjective",
         "struct CudaSearchTriggerMotion",
         "struct CudaSearchOtherCar",
