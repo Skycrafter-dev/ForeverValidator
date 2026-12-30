@@ -31,6 +31,8 @@ struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes b
 // first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
 // curves: MakeDrive's, which of them are looked up in the general way: 1 what steering costs, 2 what a touch from the side costs, 4 the turn in the air. configuration: on the card, with all of its tables.
 struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint32_t curves; const void *configuration; };
+// Where race clips give the car other shapes: the car of each of its sets of numbers.
+struct Kind { Car car; AnyShapes any; };
 struct Ground;
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
 struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
