@@ -220,7 +220,7 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
                 const float of = AlongNormal(normal, back);
                 back = {normal.x * of, normal.y * of, normal.z * of};
             }
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_CARS)   // (for the stunts: how it touches in the tick)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS) && !defined(FOREVERVALIDATOR_CORE_CLIPS)   // (for the stunts: how it touches in the tick)
             auto &normals = state.vehicle.contacts.bodyContactNormalSum;
             normals = {normal.x + normals.x, normal.y + normals.y, normal.z + normals.z};
             ++state.vehicle.contacts.bodyContactCount;
@@ -267,7 +267,7 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
     if ((notes & Answered) != 0u) state.vehicle.airControl.refreshMemory = true;
     if ((notes & Sideways) != 0u) state.vehicle.contacts.lateralSlowDownContactActive = true;
     if ((notes & Body) != 0u) state.vehicle.contacts.bodyContactPresent = true;
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_CARS)   // (for the stunts: whether there were any in the tick)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS) && !defined(FOREVERVALIDATOR_CORE_CLIPS)   // (for the stunts: whether there were any in the tick)
     if ((notes >> Moved & 15u) != 0u) state.vehicle.contacts.wheelContactCount = 1u;
 #endif
     return true;

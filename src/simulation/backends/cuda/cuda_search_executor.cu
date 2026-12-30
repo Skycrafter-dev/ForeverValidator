@@ -7414,8 +7414,8 @@ struct CudaSearchExecutor::Impl {
 
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
-    bool coreWide = false, coreRich = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
-    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
+    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -7430,9 +7430,9 @@ struct CudaSearchExecutor::Impl {
             if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
-        coreRich = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
-                programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
-                packed.blockClock != CudaBlockClock::Still || TemporalWords() != 0u;
+        const bool judged = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
+                programs.kind == CudaSearchEvaluatorKind::Scripted || TemporalWords() != 0u;
+        coreRich = judged || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u || packed.blockClock != CudaBlockClock::Still;
         coreWide = coreRich || !eightOrderedEllipsoids || !gearedDrive;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         CudaPackedSceneHeader head{};
@@ -7478,6 +7478,7 @@ struct CudaSearchExecutor::Impl {
         if (clips) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any, coreBodies);
         if (clips && !coreScripted) FillClipCars(*coreConstants, car.data(), drives, coreBodies);
         if (coreConstants->clipCars.table != 0u) drives.clear();
+        coreClips = coreConstants->clipCars.table != 0u && !judged;
         coreConstants->any.configuration = configuration.deviceStaticConfiguration;
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
@@ -8825,11 +8826,12 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, coreScripted ? 2 : coreRich ? 1 : coreWide ? 3 : 0);
+            const std::pair<int, int> here(device, coreScripted ? 2 : coreClips ? 4 : coreRich ? 1 : coreWide ? 3 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
                 error = coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreRich ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreWide ? SetCudaCoreCarsConstants(coreConstants.get(), sizeof(CoreConstants))
                                  : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));

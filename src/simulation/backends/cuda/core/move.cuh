@@ -566,7 +566,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float sum = (linear.x + linear.y + linear.z) + (angular.x + angular.y + angular.z);
         const bool plain = goes && car.covered != 0u && (updates & !blockedOnce & !blockedTwice & looks & rolls & runs & !guarded & !(special > Epsilon)) && !wet &&
                            odd == 0u && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
-        if (!plain) return !goes || MoveAnyhow(state, whole, kept, dt, newTick);
+        if (!plain) return !goes || (!AnyCar ? MoveAnyCar(state, whole, kept, dt, newTick) : MoveAnyhow(state, whole, kept, dt, newTick));
     }
     if (kept.wheels > 15u) kept.wheels = 15u;   // (it has gone on)
     // BeginForcePass

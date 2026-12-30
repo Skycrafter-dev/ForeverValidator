@@ -17,7 +17,11 @@
 #define SimulateSearchCoreKernel SimulateSearchCoreScriptKernel
 #define CudaCoreSearchKernel CudaCoreScriptSearchKernel
 #define SetCudaCoreConstants SetCudaCoreScriptConstants
-#elif defined(FOREVERVALIDATOR_CORE_CARS)
+#elif defined(FOREVERVALIDATOR_CORE_CLIPS)
+#define SimulateSearchCoreKernel SimulateSearchCoreClipsKernel
+#define CudaCoreSearchKernel CudaCoreClipsSearchKernel
+#define SetCudaCoreConstants SetCudaCoreClipsConstants
+#elif defined(FOREVERVALIDATOR_CORE_OTHERS)
 #define SimulateSearchCoreKernel SimulateSearchCoreCarsKernel
 #define CudaCoreSearchKernel CudaCoreCarsSearchKernel
 #define SetCudaCoreConstants SetCudaCoreCarsConstants
@@ -35,10 +39,16 @@ constexpr bool CoreWide = true;
 constexpr bool CoreWide = false;
 #endif
 // (the wide core once more without conditions, programs, stunts and clips: other cars on a plain search)
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_CARS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS) && !defined(FOREVERVALIDATOR_CORE_CLIPS)
 constexpr bool CoreRich = true;
 #else
 constexpr bool CoreRich = false;
+#endif
+// (... and once more without conditions, programs and stunts: race clips on a plain search)
+#if defined(FOREVERVALIDATOR_CORE_CLIPS)
+constexpr bool CoreClips = true;
+#else
+constexpr bool CoreClips = false;
 #endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
 constexpr bool CoreScripted = true;
@@ -593,7 +603,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const std::int64_t evaluationEndTimeMs = a.evaluationStartTimeMs + static_cast<std::int64_t>(a.evaluationTickCount - 1u) * a.tickDurationMs;
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
-    const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich ? a.kinds : nullptr, CoreRich && !CoreScripted ? Constants().clipCars : nearlist::ClipCars{}};
+    const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips ? a.kinds : nullptr, (CoreRich && !CoreScripted) || CoreClips ? Constants().clipCars : nearlist::ClipCars{}};
 
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
@@ -641,22 +651,25 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     std::int64_t nextEventTimeMs = 0;
     CudaCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
-    cuda::race::CoreTriggers triggers;
+    [[maybe_unused]] cuda::race::CoreTriggers triggers;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     cuda::core::ScriptsAtHand scriptsAtHand;
     cuda::core::ScriptRun scripts;
     ReplayScriptInputs scriptInputs;
     cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers, scripts, scriptInputs};
-#else
+#elif defined(FOREVERVALIDATOR_CORE_WIDE)
     cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
+#else
+    cuda::core::Lane<decltype(sums)> car{state, sums, kept};
 #endif
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_CARS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
     car.clipBodies = a.clipBodies;
 #endif
     // The tick at hand.
     GmVec3 previousPosition{}, previousVelocity{};
+    [[maybe_unused]] GmMat3 begunRotation;   // (with race clips)
     double checkDistance = 1e300;
     std::uint32_t checks = 0u;
     DistanceCheckObserver observer;
@@ -701,8 +714,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         cuda::core::SaveScripts(scriptsAtHand);
 #endif
         flags = (flags & ~3u) | (car.hasNextEvent ? 1u : 0u) | (car.evaluatorReported ? 2u : 0u);
+        if constexpr (!CoreWide) MoveCoreRest<true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        else {
         CudaSearchInputEvent event = nextEvent; std::uint32_t index = evaluationIndex, bits = flags;   // (copies: what has no address stays in registers)
         MoveCoreRest<true>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
+        }
         if (CoreRich && a.stunts) for (std::uint32_t w = 0u; w < CoreStuntWords; ++w) its[CoreStuntsAt + w] = its[CoreStuntsNow + w];
     };
     const auto cold = [&](std::uint32_t last) {   // the present kernel goes on with the record, up to the end of this tick
@@ -748,7 +764,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     const auto load = [&]([[maybe_unused]] bool again = false) {   // (again: some ticks were made after the record was written, which do not count)
         tickIndex = firstTick = its[1];
-        {
+        if constexpr (!CoreWide) MoveCoreRest<false>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        else {
             CudaSearchInputEvent event{}; std::uint32_t index = 0u, bits = 0u;
             MoveCoreRest<false>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
             nextEvent = event; evaluationIndex = index; flags = bits;
@@ -910,6 +927,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     if constexpr (CoreScripted) progressBefore = ProgressOf(state);
                     car.Begin(configuration, tick);
                     if constexpr (CoreRich && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
+                    if constexpr (CoreClips) begunRotation = state.body.current.rotation;
                 }
             }
         }
@@ -978,6 +996,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 }
             }
 #endif
+            if constexpr (CoreClips) {
+                EndTickWithClips(whole, state, begunRotation, car.raceCompleted);
+                if (kind == CudaSearchEvaluatorKind::Distance) judged.raceClips = state.raceClips;
+            }
             if constexpr (CoreRich) {
                 if (CoreScripted) {
                 } else if (whole->raceClips.setupCount != 0u || whole->blockClock != CudaBlockClock::Still) {
