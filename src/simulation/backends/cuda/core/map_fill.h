@@ -108,7 +108,12 @@ __host__ __device__ inline PieceBox BoxOf(const FillLocal &p, float slack) {
     const auto up = [&](float v) { return static_cast<std::uint32_t>(FillClamp(ceilf((v + room + from) * steps) + 1.0f, 0.0f, 511.0f)); };
     return {down(low.x) | down(low.y) << 10u | down(low.z) << 20u, up(high.x) | up(high.y) << 10u | up(high.z) << 20u | BoxHigh};
 }
-// The planes of a cell of the body's, as TableMaker::Floors chooses them, of fewer. each(f): f(piece) for all of its list; low, high: the cell.
+// How much of a cell is so far before a plane that a car's middle can be there (TableMaker::FloorLeast): 0 to 1.
+__host__ __device__ inline float FillPortion(const FillVec &normal, float offset, const FillVec &middle, const FillVec &half) {
+    const float wide = FillSize(normal.x) * half.x + FillSize(normal.y) * half.y + FillSize(normal.z) * half.z;
+    return FillClamp((FillDot(normal, middle) + wide - offset - static_cast<float>(TableMaker::FloorLeast)) / (2.0f * wide), 0.0f, 1.0f);
+}
+// (the tests' way, on the host; the card chooses among a few planes of the block, FillNames. Which planes are chosen changes no result.) The planes of a cell of the body's, as TableMaker::Floors chooses them, of fewer. each(f): f(piece) for all of its list; low, high: the cell.
 constexpr std::uint32_t FillTries = 24u;
 template <class Each> __host__ __device__ inline FillFloor FillFloors(const Each &each, const FillVec &low, const FillVec &high, float slack) {
     const FillVec middle = (low + high) * 0.5f, half = high - middle; FillVec tried[FillTries]; FillFloor floor;
