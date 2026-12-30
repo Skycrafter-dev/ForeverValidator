@@ -7069,6 +7069,9 @@ struct CudaSearchExecutor::Impl {
         if (!Sliced()) {
             return 0u;
         }
+#if FOREVERVALIDATOR_SEARCH_CORE
+        if (usesCore) candidates = 1u;   // (the baseline's; the others' are coreRecords)
+#endif
         return candidates *
                 (SimulatesStunts()
                          ? SimulationResumeWords<CudaSearchStuntState>()
@@ -8230,12 +8233,19 @@ struct CudaSearchExecutor::Impl {
                 simulationResume.Get(), CandidatePool{}, snapshots};
         simulation.pool.resumeStride =
                 static_cast<std::uint32_t>(configuration.maximumBatchSize);
+#if FOREVERVALIDATOR_SEARCH_CORE
+        if (usesCore) simulation.pool.resumeStride = 1u;
+#endif
         error = cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
         if (pooled) {
             simulation.pool.taken = poolTaken.Get();
             simulation.pool.takenBefore = poolTaken.Get() + 1u;
             simulation.pool.blocks = simulationBlocks;
-            if (error == cudaSuccess && Sliced()) {
+            bool begins = Sliced();
+#if FOREVERVALIDATOR_SEARCH_CORE
+            begins = begins && !usesCore;
+#endif
+            if (error == cudaSuccess && begins) {
                 error = cudaMemsetAsync(
                         simulationResume.Get(), ResumeNotBegunByte,
                         candidateCount * sizeof(std::uint32_t));

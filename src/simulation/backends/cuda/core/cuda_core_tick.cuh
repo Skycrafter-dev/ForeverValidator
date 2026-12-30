@@ -40,8 +40,12 @@ struct Lane {
     CudaCarKept &kept;
     nl::Mine mine;
     std::uint32_t why = 0u;
+    // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
+    bool held = false;
+    std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
 
-    // The contacts of the cars whose turn it is. Every thread of the warp comes here.
+    static constexpr std::uint32_t Later = nl::NoList - 1u;
+    // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
     __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn, float ticksMs) {
         const std::uint32_t thread = threadIdx.x;
         nl::Back *const back = memory.back + blockIdx.x;
@@ -51,16 +55,26 @@ struct Lane {
         GmVec3 lower, upper;
         nl::CarBox(car, pose, wheelY, lower, upper);
         const bool within = lower.x >= mine.lower.x && lower.y >= mine.lower.y && lower.z >= mine.lower.z && upper.x <= mine.upper.x && upper.y <= mine.upper.y && upper.z <= mine.upper.z;
+        bool later = false;
         if (__any_sync(0xffffffffu, turn && !within)) {
             nl::Mine fresh;
-            for (std::uint32_t attempt = 0u; attempt < 2u; ++attempt) {   // (the second time only what is next to the car)
+            // All cars that are there, a way ahead; if that is too much for the warp's memory only what is next to the cars that
+            // need it now; then half as many cars, those first that were held before, and so on.
+            const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held), others = __ballot_sync(0xffffffffu, turn && !held), below = (1u << thread) - 1u;
+            const std::uint32_t rank = held ? __popc(before & below) : __popc(before) + __popc(others & below);
+            std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
+            for (;; ++attempt) {
+                const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
                 const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (attempt == 0u ? NEAR_AHEAD : 0.0f)));
                 const float margin = attempt == 0u ? 0.1f : 0.03f;
-                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, block, back, alive,
+                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, block, back, attempt == 0u ? alive : turn && rank < cars,
                               {lower.x + fminf(travel.x, 0.0f) - margin, lower.y + fminf(travel.y, 0.0f) - margin, lower.z + fminf(travel.z, 0.0f) - margin},
                               {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh);
-                if (block.failed == 0u) break;
+                if (block.failed == 0u || cars == 1u) break;
             }
+            crowd = attempt < 2u ? 0u : attempt - 1u;
+            if (crowd != 0u && (++tries & 15u) == 0u) --crowd;   // (now and then it tries more again)
+            later = turn && attempt >= 2u && rank >= 32u >> (attempt - 1u);
             mine = fresh;
         }
         const bool listed = turn && mine.count != nl::NoList;
@@ -73,6 +87,8 @@ struct Lane {
         for (std::uint32_t i = 0u; i < 4u; ++i) strict = strict || nl::cresp::TurnsOnTurbo(static_cast<std::uint32_t>(w[i].realTime.contactMaterial));
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = listed && search.room ? ordered : nl::NoList;
+        held = later;
+        if (later) return Later;
         if (turn && count == nl::NoList) why = !listed ? NoListHere : !search.room ? NoRoomHere : UnknownOrder;
         return count;
     }
@@ -99,6 +115,7 @@ struct Lane {
         split = left > 1u ? exact::Divide(dt, exact::FromUnsignedInteger(left)) : dt;
         remaining = dt;
         substeps = left;
+        held = false;
     }
 
     // One substep of the cars that have one left; each may be in another tick. All 32 threads of the block call it. 'has': there
@@ -107,8 +124,7 @@ struct Lane {
     __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const NearMemory &memory, nl::Block &block, bool &has, const Look &look) {
         [[maybe_unused]] const race_scripts::NoRaceScripts scripts{};
         auto &body = state.body;
-        const bool counted = left != 0u;
-        if (left != 0u) {
+        if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
             if (physics::ForcePass<true, CudaHandlingSpecialization::GearedDriveWater, false>(state, configuration, step, left == substeps, &kept) != vehicle::ForceStatus::Success) {
                 left = 0u; has = false; why = ForcesLeave;
@@ -120,10 +136,11 @@ struct Lane {
         __syncthreads();
         const std::uint32_t found = Contacts(scene, itsCar, memory, block, has, left != 0u, static_cast<float>(state.world.schemePeriodMs));
         if (left != 0u && found == nl::NoList) { left = 0u; has = false; }
+        const bool answers = left != 0u && !held;
         nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
         __syncwarp();
 #if defined(CORE_CHECK_CONTACTS)
-            if (left != 0u) {
+            if (answers) {
                 auto its = std::make_unique<collision::CudaCollisionScratch>();
                 its->collisionCount = 0u;
                 auto old = std::make_unique<CudaCandidatePhysicsState>(state), now = std::make_unique<CudaCandidatePhysicsState>(state);
@@ -142,12 +159,12 @@ struct Lane {
                 }
             }
 #endif
-        if (left != 0u) {
+        if (answers) {
             if (!nl::RespondTogether(scene, answer, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
             else if (state.race.player.eventPrepared) { left = 0u; has = false; why = EventHere; }
         }
         __syncwarp();
-        if (left != 0u) {
+        if (answers && left != 0u) {
             dynamics::PostCollision<true>(body, touches);
             remaining -= split;
             --left;

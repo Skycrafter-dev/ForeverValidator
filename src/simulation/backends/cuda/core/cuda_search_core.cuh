@@ -171,7 +171,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>(), MineAt = SimulationResumeWords<CudaCandidatePhysicsState>();
     constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<CudaSearchInputEvent>() + ResumeWords<DeviceControlState>();
     __shared__ nearlist::Block near;
-    const std::uint32_t lane = blockIdx.x * CoreBlockSize + threadIdx.x, stride = a.lanes;
+    // (the record of the car at hand)
+    const std::uint32_t place = blockIdx.x * CoreBlockSize + threadIdx.x, lane = a.order != nullptr ? a.order[place] : place, stride = a.lanes;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
     const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
@@ -261,6 +262,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         ResumeRecord<false> list(a.resumeWords, stride, lane, MineAt);
         list.Transfer(car.mine);
+        if (a.order != nullptr) car.mine = nearlist::Mine{};   // (it was in another warp)
         hasNextEvent = (flags & 1u) != 0u;
         evaluatorReported = (flags & 2u) != 0u;
         raceCompleted = stateBool(offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted));

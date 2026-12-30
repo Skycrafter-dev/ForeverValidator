@@ -58,12 +58,14 @@ struct CoreArguments {
     const std::uint32_t *cancellation;
     SliceLimits limits;
     std::uint32_t *running;
-    // The cars at hand, 'lanes' of them: block k's from launch to launch. Their records (ResumeRecord's words, then CoreMineWords),
+    // The cars at hand, 'lanes' of them, from launch to launch: thread t of block k has the car order[32 k + t], so that a warp's
+    // are near each other (no order: the car 32 k + t). Their records (ResumeRecord's words, then CoreMineWords),
     // whose attempts they are, and how many of the batch's attempts have been taken.
     std::uint32_t lanes;
     std::uint32_t *resumeWords;
     std::uint32_t *who;
     std::uint32_t *taken;
+    const std::uint32_t *order;
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;
