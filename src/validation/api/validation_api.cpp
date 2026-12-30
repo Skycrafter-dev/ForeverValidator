@@ -6136,6 +6136,7 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     result.metrics.reservationBytesPerCandidate = execution.reservationBytesPerCandidate;
     result.metrics.bytesPerCandidate = execution.bytesPerCandidate;
     result.metrics.bytesPerLane = execution.bytesPerLane;
+    result.metrics.releasableBytes = execution.releasableBytes;
     result.metrics.lanes = execution.lanes;
     result.metrics.mostLanes = execution.mostLanes;
     result.metrics.mutationDeviceBytes =

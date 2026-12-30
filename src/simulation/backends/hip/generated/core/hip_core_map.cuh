@@ -33,21 +33,24 @@ public:
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
     static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
-    // The most memory that a table may take on a card with so much free.
-    static std::size_t Limit(std::size_t available) { return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u); }
+    // The most memory that a table may take on a card with so much free: half of what an allocation may take there (GpuAllocationFitsBudget). A session whose batch grows and finds too little gives the table up.
+    static std::size_t Limit(std::size_t available, std::size_t total) {
+        const std::size_t unused = CardFreeMemory(available), kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
+        return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), unused > kept ? (unused - kept) / 2u : std::size_t{0});
+    }
 
     // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
     bool Make(const void *scene, const nearlist::Built &near, const nearlist::Car &car, const std::vector<GmVec3> &path) {
         std::size_t available = 0u, total = 0u;
         if (hipMemGetInfo(&available, &total) != hipSuccess || path.empty()) return false;
-        limit = Limit(available);
-        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory.
+        limit = Limit(available, total);
+        // All of the map, or as wide a part of it round the run as takes no more than half of the memory.
         const nearlist::MapAround around(scene, near);
         const double most = path.size() > 1u ? Said("FOREVERVALIDATOR_CORE_MAP_ASIDE", 1.0e6) : 600.0; double region[6]; bool found = false;
         for (const double aside : {1.0e6, 256.0, 128.0, 64.0}) {
             const std::size_t its = around.Region(path, std::min(aside, most), region); double all = 1.0; bool sane = true;
             for (int a = 0; a < 3; ++a) { sane = sane && region[a] >= -1.0e6 && region[3 + a] <= 1.0e6; all *= (region[3 + a] - region[a]) / nearlist::BlockSize; }
-            if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / 3.0) { found = true; break; }
+            if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / 2.0) { found = true; break; }
         }
         if (!found) return false;
         plan.Prepare(scene, near, car, region);
@@ -81,7 +84,7 @@ public:
         for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const float v = a == 0 ? at.x : a == 1 ? at.y : at.z; if (!(v > t.origin[a] + 20.0f && v < t.origin[a] + nearlist::BlockSize * static_cast<float>(t.size[a]) - 20.0f)) return false; }
         return true;
     }
-    // The blocks round such a run, before the first launch: those that it goes through itself, and 'Rings' more to its sides where the attempts have had time to leave it (one ring in two seconds).
+    // The blocks round such a run: before the first launch those that it goes through itself; the 'Rings' more to its sides, where the attempts have had time to leave it (one ring in two seconds), a part before every launch (Refill).
     // It may be thousands of blocks: the card is waited for after every fourth launch, some 28 ms of them, and 'cancelled' is asked then; true: that is all, the cars ask for the rest.
     template <typename Cancelled>
     bool Fill(const std::vector<GmVec3> &path, const Cancelled &cancelled) {
@@ -98,12 +101,12 @@ public:
     }
     // Another session has it now.
     bool Begin() {
-        pending.clear(); pendingAt = 0u; rest.clear(); restAt = 0u;
+        pending.clear(); pendingAt = 0u;
         for (Poll &poll : polls) poll.waits = false;
         Do(hipMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
         asked = renewals = launches = renewedAt = 0u; exhausted = false;
         behind = false;
-        if (full || again) Clear(); else Forget();   // (asked for by the last session, and nobody answered)
+        if (full || again) { rest.clear(); restAt = 0u; Clear(); } else Forget();   // (asked for by the last session, and nobody answered)
         return error == hipSuccess;
     }
 
@@ -255,7 +258,7 @@ private:
     void Renew(const std::vector<std::uint32_t> &now) {
         Clear();
         pending = now; pendingAt = 0u;
-        rest = RunPlaces(); restAt = 0u;
+        rest = RunPlaces(0.0f, 3.0f); restAt = 0u;
         Answer();
     }
     // What cars asked for: four fillings before a launch, some 28 ms of the card, and the rest before the next ones (thousands of cars that
@@ -275,13 +278,15 @@ private:
         Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     void FillRun() {
-        const std::vector<std::uint32_t> places = RunPlaces();
+        const std::vector<std::uint32_t> places = RunPlaces(0.0f, 0.0f);
         if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+        rest = RunPlaces(1.0f, 3.0f); restAt = 0u;   // (a part before every launch: the first batch need not wait for them)
     }
-    std::vector<std::uint32_t> RunPlaces() const {
+    std::vector<std::uint32_t> RunPlaces(float from, float to) const {
         std::vector<std::uint32_t> places;
         for (const float rings : {0.0f, 1.0f, 2.0f, 3.0f}) {   // (what is nearest first)
-            if (rings > static_cast<float>(Rings())) break;
+            if (rings < from) continue;
+            if (rings > std::min(to, static_cast<float>(Rings()))) break;
             for (std::size_t i = 0u; i < run.size(); ++i) if (rings == 0.0f || i > 32u * static_cast<std::size_t>(rings)) Round(run[i], rings, places);
         }
         return places;
@@ -463,7 +468,7 @@ private:
         ~Making() { Now() = false; }
         static bool &Now() { static thread_local bool now = false; return now; }
     };
-    static std::size_t LimitNow() { std::size_t available = 0u, total = 0u; return hipMemGetInfo(&available, &total) == hipSuccess ? CoreMap::Limit(available) : 0u; }
+    static std::size_t LimitNow() { std::size_t available = 0u, total = 0u; return hipMemGetInfo(&available, &total) == hipSuccess ? CoreMap::Limit(available, total) : 0u; }
     static std::mutex &Mutex() { static std::mutex *const mutex = new std::mutex; return *mutex; }
     static std::vector<One> &All() { static std::vector<One> *const all = new std::vector<One>; return *all; }   // (never freed: at the program's end there may be no card any more)
     CoreMap *mine = nullptr;

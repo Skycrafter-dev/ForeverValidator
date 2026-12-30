@@ -8303,7 +8303,15 @@ struct CudaSearchExecutor::Impl {
         if (candidateCount > configuration.maximumBatchSize) {
             // (what runs ahead gives its memory back first)
             if (configuration.maximumBatchSize > askedBatchSize) static_cast<void>(ResizeBatchCapacity(askedBatchSize, nullptr));
-            if (!ResizeBatchCapacity(candidateCount, diagnostic)) return false;
+            bool grown = ResizeBatchCapacity(candidateCount, diagnostic);
+#if FOREVERVALIDATOR_CORE_MAP
+            if (!grown && coreMap.Get() != nullptr) {
+                // (the attempts come before the table of the map)
+                coreMap.Give(true);
+                grown = ResizeBatchCapacity(candidateCount, diagnostic);
+            }
+#endif
+            if (!grown) return false;
         } else if (diagnostic != nullptr) {
             diagnostic->clear();
         }
@@ -9758,6 +9766,9 @@ struct CudaSearchExecutor::Impl {
         result.residentDeviceBytes = AskedBytes();
         result.bytesPerCandidate = bytesPerCandidate;
         result.bytesPerLane = LaneBytes(collisionShapeCount);
+#if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
+        if (coreMap.Get() != nullptr) result.releasableBytes = coreMap.Get()->Bytes();
+#endif
         result.lanes = ScratchLanes(askedBatchSize);
         result.mostLanes = ScratchLanes(UINT32_MAX);
 

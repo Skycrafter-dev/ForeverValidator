@@ -522,6 +522,9 @@ struct HipSearchBatchExecution {
     // but no more than mostLanes (those the GPU runs at once).
     std::uint64_t bytesPerCandidate = 0u;
     std::uint64_t bytesPerLane = 0u;
+    // Device memory beside the session's own (a table of the map) that it gives
+    // up when its batch grows and finds too little.
+    std::uint64_t releasableBytes = 0u;
     std::uint32_t lanes = 0u;
     std::uint32_t mostLanes = 0u;
 };

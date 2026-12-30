@@ -210,6 +210,7 @@ CudaSearchBatchExecution ToCudaResult(
             source.simulationTheoreticalOccupancy;
     result.bytesPerCandidate = source.bytesPerCandidate;
     result.bytesPerLane = source.bytesPerLane;
+    result.releasableBytes = source.releasableBytes;
     result.lanes = source.lanes;
     result.mostLanes = source.mostLanes;
     result.diagnostic = source.diagnostic;
