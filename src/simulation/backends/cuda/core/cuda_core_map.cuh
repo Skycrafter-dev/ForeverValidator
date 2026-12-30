@@ -28,7 +28,7 @@ struct CoreScene {
 class CoreMap {
 public:
     static constexpr std::uint32_t Batch = 256u, Polls = 3u, FirstRoom = 1024u;
-    static constexpr std::size_t MostBytes = std::size_t{512} << 20, MostPlaces = std::size_t{1} << 24;
+    static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
     static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
     // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
@@ -53,7 +53,7 @@ public:
         fixed = pieces.HeldBytes() + faces.HeldBytes() + flat.HeldBytes() + named.HeldBytes() + bricks.HeldBytes() + slots.HeldBytes() + others.HeldBytes() + candidatesNow.HeldBytes();
         if (!Enlarge(lists, std::size_t{FirstRoom} * 512u, 0u) || !Enlarge(bodyLists, std::size_t{FirstRoom} * 512u, 0u) || !Enlarge(boxes, bodyLists.Count(), 0u) || !Enlarge(wheelCells, std::size_t{FirstRoom} * nearlist::WheelCells, 0u) ||
             !Enlarge(bodyCells, std::size_t{FirstRoom} * nearlist::BodyCells, 0u)) return false;
-        for (Poll &poll : polls) if (!poll.done.Valid() || !poll.words.Allocate(1u + nearlist::WantedMost)) return false;
+        for (Poll &poll : polls) if (!poll.done.Valid() || !poll.words.Allocate(3u + nearlist::WantedMost)) return false;
         const std::vector<std::uint32_t> refused(2u * nearlist::WheelCells, nearlist::Refused);   // (the blocks 0 and 1; behind them the empty one and the rim's)
         Do(cudaMemcpy(pieces.Get(), plan.pieces.data(), pieces.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemcpy(flat.Get(), plan.flat.data(), flat.Bytes(), cudaMemcpyHostToDevice));
         Do(cudaMemcpy(named.Get(), plan.names.data(), named.Bytes(), cudaMemcpyHostToDevice));
@@ -92,13 +92,18 @@ public:
         for (Poll &poll : polls) poll.waits = false;
         Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
         asked = renewals = launches = renewedAt = 0u; exhausted = false;
-        if (full) Clear(); else Forget();   // (asked for by the last session, and nobody answered)
+        behind = false;
+        if (full || again) Clear(); else Forget();   // (asked for by the last session, and nobody answered)
         return error == cudaSuccess;
     }
 
     // How it is filled (for measurements: other numbers).
     static double Said(const char *name, double usual) { const char *const said = std::getenv(name); return said != nullptr ? std::atof(said) : usual; }
     static double Ahead() { static const double metres = Said("FOREVERVALIDATOR_CORE_MAP_AHEAD", 16.0); return metres; }
+    // So many blocks asked for in one launch: the next one goes by the lists, and no car waits in it.
+    static std::uint32_t Behind() { static const std::uint32_t blocks = static_cast<std::uint32_t>(Said("FOREVERVALIDATOR_CORE_MAP_BEHIND", 1.0e9)); return blocks; }
+    bool ByLists() { return std::exchange(behind, false); }
+    std::uint32_t Waits() const { return waits; }
     static double Rings() { static const double rings = Said("FOREVERVALIDATOR_CORE_MAP_RINGS", 1.0); return rings; }
 
     // Before a launch: the blocks that cars asked for in the ones that are over. False: something failed, the table is not to be used any more.
@@ -109,12 +114,19 @@ public:
             poll.waits = false;
             const std::uint32_t *const words = poll.words.Get(); const std::uint32_t count = words[0];
             ++launches;
-            if (count == 0u) continue;
+            if (poll.cleared == cleared && poll.made > madeKnown) { usedNow[0] = words[1u + nearlist::WantedMost]; usedNow[1] = words[2u + nearlist::WantedMost]; madeKnown = poll.made; again = again || Over(); }
+            behind = behind || count >= Behind();
+            if (count == 0u && !again) continue;
             const std::vector<std::uint32_t> now = AndAhead(words + 1u, std::min(count, nearlist::WantedMost));
             asked += std::min(count, nearlist::WantedMost);
             Fill(now.data(), static_cast<std::uint32_t>(now.size()));
             // No room for more: what is there now may be of places that nobody goes to any more. All goes out, and what the run and the cars at hand want comes in again.
             // Should that be too much as well, it happens again after a few launches: then this search is none for the table.
+            if (again && !full) {   // (more than was guessed)
+                const std::size_t more[2] = {usedNow[0] + usedNow[0] / 4u, 8u * (std::size_t{usedNow[1]} + usedNow[1] / 4u)};
+                full = !Room(lists, more[0], 0u, MostEntries) || !Room(bodyLists, more[1], 0u, MostEntries) || !Room(boxes, bodyLists.Count(), 0u, MostEntries);
+                if (!full) { Clear(); FillRun(); Fill(now.data(), static_cast<std::uint32_t>(now.size())); }
+            }
             if (full && !exhausted) {
                 exhausted = renewals != 0u && launches - renewedAt < 16u; renewedAt = launches; ++renewals;
                 if (!exhausted) { Clear(); FillRun(); Fill(now.data(), static_cast<std::uint32_t>(now.size())); }
@@ -127,6 +139,7 @@ public:
         Poll &poll = polls[nextPoll];
         if (exhausted || poll.waits) return;
         Do(cudaMemcpyAsync(poll.words.Get(), wanted.Get(), (1u + nearlist::WantedMost) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
+        Do(cudaMemcpyAsync(poll.words.Get() + 1u + nearlist::WantedMost, used.Get(), sizeof usedNow, cudaMemcpyDeviceToHost)); poll.made = made; poll.cleared = cleared;
         Do(cudaMemsetAsync(wanted.Get(), 0, sizeof(std::uint32_t)));
         Do(cudaEventRecord(poll.done.Get()));
         poll.waits = true; nextPoll = (nextPoll + 1u) % Polls;
@@ -152,7 +165,7 @@ public:
     std::array<double, 4> Parts() const { return {fixed / 1048576.0, (wheelCells.HeldBytes() + bodyCells.HeldBytes()) / 1048576.0, lists.HeldBytes() / 1048576.0, (bodyLists.HeldBytes() + boxes.HeldBytes()) / 1048576.0}; }
 
 private:
-    struct Poll { PinnedWords words; Event done; bool waits = false; };
+    struct Poll { PinnedWords words; Event done; bool waits = false; std::uint32_t made = 0u, cleared = 0u; };   // (words: as 'wanted', and 'used' behind them; made, cleared: of how many blocks that is, and of which table)
 
     nearlist::MapFillPlan plan;
     std::size_t limit = 0u, fixed = 0u;
@@ -171,6 +184,8 @@ private:
     std::vector<bool> there, reached;
     std::vector<GmVec3> run;   // the baseline's places, close to each other
     bool full = false, exhausted = false;
+    bool behind = false;
+    std::uint32_t cleared = 0u;
     std::uint32_t asked = 0u, renewals = 0u, launches = 0u, renewedAt = 0u;
     cudaError_t error = cudaSuccess;
     double milliseconds = 0.0;
@@ -179,7 +194,7 @@ private:
     void Do(cudaError_t now) { if (error == cudaSuccess) error = now; }
 
     void Clear() {
-        made = nearlist::FirstBlock; empty = 0u; full = false; usedNow[0] = usedNow[1] = 0u; there.assign(Places(), false);
+        made = madeKnown = nearlist::FirstBlock; empty = 0u; full = again = false; usedNow[0] = usedNow[1] = 0u; ++cleared; there.assign(Places(), false);
         std::vector<std::uint32_t> none(Places(), 0u);
         for (std::size_t at = 0u; at < none.size(); ++at) if (reached[at]) { if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock; } else { none[at] = nearlist::EmptyBlock; there[at] = true; ++empty; }   // (no car is to wait for these)
         Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemset(used.Get(), 0, sizeof usedNow)); Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
@@ -192,7 +207,8 @@ private:
         if (Bytes() - memory.HeldBytes() + count * sizeof(T) > limit) return false;
         DeviceAllocation<T> larger;
         if (!larger.Allocate(count)) { static_cast<void>(cudaGetLastError()); return false; }
-        if (keeps != 0u) { Do(cudaMemcpy(larger.Get(), memory.Get(), keeps * sizeof(T), cudaMemcpyDeviceToDevice)); Do(cudaDeviceSynchronize()); }
+        if (keeps != 0u) Do(cudaMemcpy(larger.Get(), memory.Get(), std::min(keeps, memory.Count()) * sizeof(T), cudaMemcpyDeviceToDevice));
+        Do(cudaDeviceSynchronize());   // (launches under way still read the old one)
         memory = std::move(larger);
         return true;
     }
@@ -265,26 +281,63 @@ private:
         launch();
         milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
     }
+    // Launched, and not waited for: the card goes on meanwhile, and what the lists have used is known a little later. So there has to be room for what blocks seldom need ('Guess' for each of which nothing is known yet);
+    // where the memory doesn't give that, the exact number is asked for and waited for. If blocks need more all the same, their cells say TooMany, until Fill() reads that and makes the table anew.
     void Launch(const std::vector<nearlist::FillWanted> &now, const std::vector<std::uint32_t> &candidates) {
-        Do(cudaMemcpy(wantedNow.Get(), now.data(), now.size() * sizeof(nearlist::FillWanted), cudaMemcpyHostToDevice));
-        if (!candidates.empty()) Do(cudaMemcpy(candidatesNow.Get(), candidates.data(), candidates.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+        Upload &up = NextUpload(now.size() * 4u + candidates.size());
+        if (error != cudaSuccess) return;
+        static_assert(sizeof(nearlist::FillWanted) == 16u);
+        std::memcpy(up.words.Get(), now.data(), now.size() * 16u); if (!candidates.empty()) std::memcpy(up.words.Get() + now.size() * 4u, candidates.data(), candidates.size() * 4u);
+        Do(cudaMemcpyAsync(wantedNow.Get(), up.words.Get(), now.size() * 16u, cudaMemcpyHostToDevice));
+        if (!candidates.empty()) Do(cudaMemcpyAsync(candidatesNow.Get(), up.words.Get() + now.size() * 4u, candidates.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+        Do(cudaEventRecord(up.done.Get())); up.busy = true;
         nearlist::FillArguments a{};
-        a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.used = used.Get(); a.nobody = nobody; for (int k = 0; k < 3; ++k) a.origin[k] = plan.maker.table.origin[k];
+        a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.used = used.Get(); a.nobody = nobody; for (int k = 0; k < 3; ++k) a.origin[k] = plan.maker.table.origin[k];
         for (int k = 0; k < 3; ++k) a.size[k] = plan.maker.table.size[k];
         a.reach = plan.reach; a.wanted = wantedNow.Get(); a.candidates = candidatesNow.Get(); a.blocks = static_cast<std::uint32_t>(now.size());
         a.slots = slots.Get(); a.slotMask = static_cast<std::uint32_t>(slots.Count() - 1u); a.others = others.Get();
-        const std::uint32_t before[2] = {usedNow[0], usedNow[1]};
-        for (bool again = false;; again = true) {
-            a.lists = lists.Get(); a.bodyLists = bodyLists.Get(); a.boxes = boxes.Get(); a.most[0] = static_cast<std::uint32_t>(lists.Count()); a.most[1] = static_cast<std::uint32_t>(std::min(bodyLists.Count(), boxes.Count()) / 8u);
+        const auto fill = [&] {
+            a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.lists = lists.Get(); a.bodyLists = bodyLists.Get(); a.boxes = boxes.Get(); a.most[0] = static_cast<std::uint32_t>(lists.Count()); a.most[1] = static_cast<std::uint32_t>(std::min(bodyLists.Count(), boxes.Count()) / 8u);
             Do(cudaMemsetAsync(slots.Get(), 0, slots.Bytes()));
             if (error == cudaSuccess) Do(LaunchMapFill(a));
+        };
+        if (Spare(false)) { fill(); return; }
+        if (error == cudaSuccess) Do(cudaMemcpy(usedNow, used.Get(), sizeof usedNow, cudaMemcpyDeviceToHost));
+        madeKnown = made - static_cast<std::uint32_t>(now.size()); ++waits;
+        if (Over()) { again = true; return; }
+        if (Spare(true)) { fill(); return; }
+        const std::uint32_t before[2] = {usedNow[0], usedNow[1]};
+        for (bool more = false;; more = true) {
+            fill();
             if (error == cudaSuccess) Do(cudaMemcpy(usedNow, used.Get(), sizeof usedNow, cudaMemcpyDeviceToHost));
-            if (error != cudaSuccess || (usedNow[0] <= a.most[0] && usedNow[1] <= a.most[1])) return;
+            madeKnown = made;
+            if (error != cudaSuccess || !Over()) return;
             // The lists had no room: once more with what they want, or else those that didn't fit say TooMany.
-            if (again || !Room(lists, usedNow[0], before[0], std::size_t{1} << 24) || !Room(bodyLists, 8u * std::size_t{usedNow[1]}, 8u * std::size_t{before[1]}, std::size_t{1} << 24) || !Room(boxes, bodyLists.Count(), 8u * std::size_t{before[1]}, std::size_t{1} << 24)) { full = true; return; }
+            if (more || !Room(lists, usedNow[0], before[0], MostEntries) || !Room(bodyLists, 8u * std::size_t{usedNow[1]}, 8u * std::size_t{before[1]}, MostEntries) || !Room(boxes, bodyLists.Count(), 8u * std::size_t{before[1]}, MostEntries)) { full = true; return; }
             Do(cudaMemcpy(used.Get(), before, sizeof before, cudaMemcpyHostToDevice));
         }
     }
+    bool Over() const { return usedNow[0] > lists.Count() || usedNow[1] > std::min(bodyLists.Count(), boxes.Count()) / 8u; }
+    // Whether the lists have room for whatever is not known yet. enlarge: they may grow for it.
+    bool Spare(bool enlarge) {
+        const std::size_t blocks = made - madeKnown, wheel = usedNow[0] + blocks * Guess[0], body = 8u * (usedNow[1] + blocks * Guess[1]);
+        if (wheel <= lists.Count() && body <= std::min(bodyLists.Count(), boxes.Count())) return true;
+        return enlarge && Room(lists, wheel, usedNow[0], MostEntries) && Room(bodyLists, body, 8u * std::size_t{usedNow[1]}, MostEntries) && Room(boxes, bodyLists.Count(), 8u * std::size_t{usedNow[1]}, MostEntries);
+    }
+    // Pinned words that no copy reads any more.
+    struct Upload { PinnedWords words; std::size_t room = 0u; Event done; bool busy = false; };
+    Upload &NextUpload(std::size_t count) {
+        Upload &up = uploads[nextUpload++ % uploads.size()];
+        if (up.busy) Do(cudaEventSynchronize(up.done.Get()));
+        up.busy = false;
+        if (count > up.room) { up.room = std::max(count, std::size_t{1} << 14); if (!up.done.Valid() || !up.words.Allocate(up.room)) { up.room = 0u; Do(cudaErrorMemoryAllocation); } }
+        return up;
+    }
+    static constexpr std::size_t MostEntries = std::size_t{1} << 24;
+    static constexpr std::size_t Guess[2] = {1024u, 384u};   // entries of the wheels' lists and eights of the body's for a block: four times what they are on the average where they are many
+    std::array<Upload, 8> uploads;
+    std::uint32_t nextUpload = 0u, madeKnown = nearlist::FirstBlock, waits = 0u;   // madeKnown: usedNow is of so many blocks; waits: how many fillings waited for the card
+    bool again = false;   // lists had no room: all anew
 };
 
 // The tables that there are: one of a map and a car on a card, for one session at a time; the last one stays for the next session.
