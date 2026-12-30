@@ -95,28 +95,14 @@ struct Lane {
     static constexpr bool Seen = false;
 #endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
-    static constexpr bool ByTable = false;   // (the table knows the Stadium car's shapes)
-#else
-    static constexpr bool ByTable = FOREVERVALIDATOR_CORE_MAP != 0;
-#endif
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
-    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn) {
-        const std::uint32_t thread = threadIdx.x;
-        nl::Back *const back = memory.back + blockIdx.x;
+    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, nl::Steps &steps, bool alive, bool turn) {
+        const std::uint32_t thread = nl::WarpLane();
+        nl::Back *const back = memory.back + nl::WarpAt();
         const auto &w = state.vehicle.wheels.values;
         const float wheelY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
         const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
-        nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
-        if constexpr (nl::AnyCar) search.any = memory.any;
-        // The map table: whoever's cells are in it needs no list. (asks: whoever goes the way through the lists)
-        [[maybe_unused]] nl::Search::Cells cells{};
-        bool tabled = false;
-        if constexpr (ByTable) if (memory.scene.map.bricks != nullptr) tabled = search.LookUp(memory.scene.map, pose, wheelY, turn, cells);
-        const bool asks = turn && !tabled;
-        bool later = false, room = true;
-        if (!ByTable || __any_sync(0xffffffffu, asks)) {
         GmVec3 lower, upper;
         if (nl::AnyCar && memory.kinds != nullptr) {
             GmVec3 its[2]; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]};
@@ -126,11 +112,12 @@ struct Lane {
             nl::CarBox(car, pose, wheelY, lower, upper);
         }
         const bool within = lower.x >= mine.lower.x && lower.y >= mine.lower.y && lower.z >= mine.lower.z && upper.x <= mine.upper.x && upper.y <= mine.upper.y && upper.z <= mine.upper.z;
-        if (__any_sync(0xffffffffu, asks && !within)) {
+        bool later = false;
+        const auto makeLists = [&] {
             nl::Mine fresh;
             // All cars that are there, a way ahead; if that is too much for the warp's memory only what is next to the cars that
             // need it now; then half as many cars, those first that were held before, and so on.
-            const std::uint32_t before = __ballot_sync(0xffffffffu, asks && held != 0u), others = __ballot_sync(0xffffffffu, asks && held == 0u), below = (1u << thread) - 1u;
+            const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held != 0u), others = __ballot_sync(0xffffffffu, turn && held == 0u), below = (1u << thread) - 1u;
             const std::uint32_t rank = held != 0u ? __popc(before & below) : __popc(before) + __popc(others & below);
             const float ticksMs = static_cast<float>(state.world.schemePeriodMs);
             std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
@@ -138,44 +125,53 @@ struct Lane {
                 const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
                 const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (attempt == 0u ? NEAR_AHEAD : 0.0f)));
                 const float margin = attempt == 0u ? 0.1f : 0.03f;
-                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, block, back, attempt == 0u ? alive && !tabled : asks && rank < cars,
+                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, block, back, attempt == 0u ? alive : turn && rank < cars,
                               {lower.x + fminf(travel.x, 0.0f) - margin, lower.y + fminf(travel.y, 0.0f) - margin, lower.z + fminf(travel.z, 0.0f) - margin},
                               {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh);
                 if (block.failed == 0u || cars == 1u) break;
             }
             crowd = attempt < 2u ? 0u : attempt - 1u;
             if (crowd != 0u && (++tries & 15u) == 0u) --crowd;   // (now and then it tries more again)
-            later = asks && attempt >= 2u && rank >= 32u >> (attempt - 1u);
+            later = turn && attempt >= 2u && rank >= 32u >> (attempt - 1u);
             mine = fresh;
-        }
-        const bool listed = asks && mine.count != nl::NoList;
+        };
+        const bool lists = __any_sync(0xffffffffu, turn && !within);
+        bool room = true;
+        if constexpr (nl::StepWarps != 1u) {
+            // In step with the block's other warps: they do not wait for this one's lists, they find their contacts in the meantime. Its cars have theirs in the next round.
+            const bool kinds = nl::AnyCar && memory.kinds != nullptr;
+            nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
+            if constexpr (nl::AnyCar) search.any = memory.any;
+            search.Together();
+            if (!lists && !kinds) search.Publish(mine, pose, wheelY);
+            search.RunTogether(mine, turn, lower, upper, steps, lists || kinds, [&] {
+                if (lists) { makeLists(); if (crowd == 0u) return; }
+                const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
+                if (kinds) nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
+                else nl::RunAlone(scene, car, search.any, memory.scene, block, back, thread, list, turn, where, heights, its[0], its[1]);
+            });
+            if (lists && crowd == 0u) { held = turn ? 1u : 0u; return Later; }
+            room = search.room;
+        } else if (lists) makeLists();
+        const bool listed = turn && mine.count != nl::NoList;
+        if constexpr (nl::StepWarps == 1u) {
         if (nl::AnyCar && memory.kinds != nullptr) {
             const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
             room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
-        } else if constexpr (ByTable) {   // (seldom: out of line)
-            const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
-            std::uint32_t touches = 0u; bool fits = true;
-            nl::RunLists(scene, car, memory.scene, block, back, list, asks, where, heights, its[0], its[1], touches, fits);
-            search.touches = touches; room = fits;
         } else {
+        nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
+        if constexpr (nl::AnyCar) search.any = memory.any;
         search.Publish(mine, pose, wheelY);
-        __syncthreads();
+        nl::SyncWarp();
         search.Run(mine, turn, pose, wheelY, lower, upper);
         room = search.room;
         }
-        } else block.place[thread].touches = 0u;
-        const bool known = turn && (tabled || (!later && mine.count != nl::NoList));
-        if constexpr (ByTable) if (memory.scene.map.bricks != nullptr) {
-            search.room = room;
-            search.PublishPlace(pose, wheelY);
-            search.RunTable(memory.scene.map, pose, turn && tabled, cells);
-            room = search.room;
         }
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
-        const std::uint32_t count = known && room ? ordered : nl::NoList;
+        const std::uint32_t count = listed && room ? ordered : nl::NoList;
         held = later ? 1u : 0u;
         if (later) return Later;
-        if (turn && count == nl::NoList) why = !known ? NoListHere : !room ? NoRoomHere : UnknownOrder;
+        if (turn && count == nl::NoList) why = !listed ? NoListHere : !room ? NoRoomHere : UnknownOrder;
         return count;
     }
 
@@ -210,10 +206,10 @@ struct Lane {
         held = 0u;
     }
 
-    // One substep of the cars that have one left; each may be in another tick. All 32 threads of the block call it. 'has' is
+    // One substep of the cars that have one left; each may be in another tick. All 32 threads of the warp call it. 'has' is
     // 0 afterwards if this tick is not one for the core ('why' says why, and the state is worth nothing).
     template <typename Look>
-    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, const Look &look) {
+    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, nl::Steps &steps, const Look &look) {
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         const race_scripts::NoRaceScripts scripts{};
 #endif
@@ -236,11 +232,12 @@ struct Lane {
                 if (goes) look(state);
             }
         }
-        __syncthreads();
-        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has != 0u, left != 0u);
+        nl::SyncWarp();
+        nl::Steps::All();
+        const std::uint32_t found = Contacts(scene, itsCar, memory, block, steps, has != 0u, left != 0u);
         if (left != 0u && found == nl::NoList) { left = 0u; has = 0u; }
         const bool answers = left != 0u && held == 0u;
-        nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
+        nl::Touches touches{&block, memory.back + nl::WarpAt(), &itsCar, found};
         touches.triggers = &triggers;
         __syncwarp();
 #if defined(CORE_CHECK_CONTACTS)
@@ -255,9 +252,9 @@ struct Lane {
                 { CudaCarKept k = kept; nl::RespondTogether(scene, answer, *now, copy, k); };
                 static std::atomic<int> said{0};
                 if ((std::memcmp(&old->body.current.linearSpeed, &now->body.current.linearSpeed, 24) != 0 || before.size() != found) && said++ < 4) {
-                    std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", state.world.tickTimeMs, threadIdx.x, before.size(), found);
+                    std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", state.world.tickTimeMs, nl::WarpLane(), before.size(), found);
                     for (std::size_t i = 0; i < before.size(); ++i) { const auto &c = before[i]; std::fprintf(stderr, "  found shape %u mat %u at %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.separation.x, c.separation.y, c.separation.z); }
-                    for (std::uint32_t i = 0; i < found; ++i) { const nl::Touch &t = touches.back->touch[i < nl::ContactsInShared ? touches.b->touch[i][threadIdx.x] : touches.back->order[i][threadIdx.x]]; const nl::Record &r = touches.back->record[t.record]; std::fprintf(stderr, "  record %u what %x surface %u actor %u:", t.record, t.what, t.surface, t.actor); for (unsigned w = 0; w < sizeof(r) / 4; ++w) std::fprintf(stderr, " %x", reinterpret_cast<const unsigned *>(&r)[w]); std::fprintf(stderr, "\n"); }
+                    for (std::uint32_t i = 0; i < found; ++i) { const nl::Touch &t = touches.back->touch[i < nl::ContactsInShared ? touches.b->touch[i][nl::WarpLane()] : touches.back->order[i][nl::WarpLane()]]; const nl::Record &r = touches.back->record[t.record]; std::fprintf(stderr, "  record %u what %x surface %u actor %u:", t.record, t.what, t.surface, t.actor); for (unsigned w = 0; w < sizeof(r) / 4; ++w) std::fprintf(stderr, " %x", reinterpret_cast<const unsigned *>(&r)[w]); std::fprintf(stderr, "\n"); }
                     for (std::size_t i = 0; i < its->collisionCount; ++i) { const auto &c = its->collisions[i]; std::fprintf(stderr, "  old shape %u surface %u actor %u mat %u at %.9g %.9g %.9g n %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, c.staticSurfaceIndex, c.staticActorIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.impulseNormal.x, c.impulseNormal.y, c.impulseNormal.z, c.separation.x, c.separation.y, c.separation.z); }
                     for (std::uint32_t i = 0; i < found; ++i) { const auto c = touches.Ordered(i); std::fprintf(stderr, "  new shape %u surface %u actor %u mat %u at %.9g %.9g %.9g n %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, c.staticSurfaceIndex, c.staticActorIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.impulseNormal.x, c.impulseNormal.y, c.impulseNormal.z, c.separation.x, c.separation.y, c.separation.z); }
                 }

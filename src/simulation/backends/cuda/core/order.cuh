@@ -54,15 +54,15 @@ __device__ __forceinline__ void SwapOrdered(Sorted &s, std::uint32_t left, std::
 inline long long settled = 0;
 #endif
 // How many contacts were found for the caller's car.
-template <class B> __device__ __forceinline__ auto FoundOf(const B &b, int) -> decltype(b.touches[0]) { return b.touches[threadIdx.x]; }
-template <class B> __device__ __forceinline__ std::uint32_t FoundOf(const B &b, long) { return AnyCar ? b.place[threadIdx.x].touches & 0xffffu : b.place[threadIdx.x].touches; }
+template <class B> __device__ __forceinline__ auto FoundOf(const B &b, int) -> decltype(b.touches[0]) { return b.touches[WarpLane()]; }
+template <class B> __device__ __forceinline__ std::uint32_t FoundOf(const B &b, long) { return AnyCar ? b.place[WarpLane()].touches & 0xffffu : b.place[WarpLane()].touches; }
 constexpr std::uint32_t GoneTag = 1u << 31u;
 
 // Rare: contacts that the sort finds equal but the answer does not. The game's sort keeps no order among them: where they end depends on how all of the car's contacts
 // were found, and on every step of the sort. Those of a shape together, first the shapes that met something of a lower rank (OrderContactBlocks); of a shape the faces' own
 // first, each part as the walk through the scene comes to them. Gone are those from 'stay' on, and tags with GoneTag.
 __device__ __noinline__ static void Settle(const CudaPackedSceneHeader *scene, Block &b, Back *back, std::uint32_t count, std::uint32_t stay) {
-    const std::uint32_t lane = threadIdx.x;
+    const std::uint32_t lane = WarpLane();
 #ifdef NEAR_SETTLED
     ++settled;
 #endif
@@ -92,7 +92,7 @@ __device__ __forceinline__ bool Merges(const Facing &one, const Facing &other) {
 
 // Cars with many contacts, which is rare. 'merges': the contacts that go have still to be found; or they are those from 'stay' on. Returns how many are left.
 __device__ __noinline__ static std::uint32_t OrderMany(const CudaPackedSceneHeader *scene, Block &b, Back *back, bool strict, std::uint32_t found, std::uint32_t stay, bool merges) {
-    const std::uint32_t lane = threadIdx.x, count = stay, longest = MostOf(count);
+    const std::uint32_t lane = WarpLane(), count = stay, longest = MostOf(count);
     std::uint32_t kept = count;
     if (merges) {
         std::uint32_t faces = 0u;  // the shapes that have contacts of a face's own
@@ -174,7 +174,7 @@ template <std::uint32_t Most>
 __device__ __forceinline__ void OrderFew(const CudaPackedSceneHeader *scene, Block &b, Back *back, std::uint32_t found, std::uint32_t stay, bool strict) {
     static_assert(Most <= ContactsInShared);
     constexpr std::uint32_t Every = 0xffffffffu;
-    const std::uint32_t lane = threadIdx.x;
+    const std::uint32_t lane = WarpLane();
     float x[Most];
     std::uint32_t at[Most];
 #pragma unroll
@@ -214,7 +214,7 @@ __device__ __forceinline__ void OrderFew(const CudaPackedSceneHeader *scene, Blo
 // The contacts of all cars of a warp, in the order of the answer: Block::touch, the 17th and later ones in Back::order. Returns how many; NoList: too many. 'strict': see BeforeOf.
 __device__ __forceinline__ std::uint32_t OrderAll(const CudaPackedSceneHeader *scene, Block &b, Back *back, bool strict) {
     constexpr std::uint32_t Every = 0xffffffffu;
-    const std::uint32_t lane = threadIdx.x, all = FoundOf(b, 0), found = all <= ContactsOfCar ? all : 0u, longest = MostOf(found);
+    const std::uint32_t lane = WarpLane(), all = FoundOf(b, 0), found = all <= ContactsOfCar ? all : 0u, longest = MostOf(found);
     std::uint32_t stay = found;
     bool merged = longest <= 32u;
     if (merged && longest > 1u) {
