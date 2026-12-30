@@ -16,7 +16,7 @@ constexpr std::uint32_t DrivesAlone = 0xfffffffeu;
 constexpr std::uint32_t ForkSlotBits = 20u, ForkTickBits = 24u;
 
 constexpr std::uint32_t CoreBlockSize = 32u;
-constexpr std::uint32_t CoreWhys = 9u, CoreDrove = 7u, CoreWaited = 8u;   // (the last two: the ticks that the core made itself, and how often a car stopped where the map table had no block)
+constexpr std::uint32_t CoreWhys = 10u, CoreDrove = 7u, CoreWaited = 8u, CoreRefused = 9u;   // (the last three: the ticks that the core made itself, how often a car stopped where the map table had no block, and how often where it never will: such a car waits for a launch that goes by the lists)
 
 // What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
 // puts its own there first, if another's are there (LaunchCore).

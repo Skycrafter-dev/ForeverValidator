@@ -7408,6 +7408,7 @@ struct CudaSearchExecutor::Impl {
     struct CoreMapSource { std::vector<std::uint64_t> scene; std::shared_ptr<const CoreScene> made; CoreMapUse::Key key; };
     std::unique_ptr<CoreMapSource> coreMapSource;
     CoreMapUse coreMap;
+    std::uint32_t coreLaunches = 0u;   // of the batch at hand
 #endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
@@ -8837,7 +8838,9 @@ struct CudaSearchExecutor::Impl {
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
-        const bool byTable = a.map.bricks != nullptr;
+        // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
+        coreLaunches = resumed ? coreLaunches + 1u : 0u;
+        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u;
         const std::uint32_t blockWarps = byTable ? 1u : coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
         const std::uint32_t blocks = byTable ? CoreTableBlocks(a.lanes / CoreBlockSize) : blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
         a.resumeWords = coreRecords.Get();
@@ -9603,8 +9606,8 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_CORE_MAP
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
-                    std::fprintf(stderr, "map table: cars waited %u times for a block; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them, made anew %u times%s\n",
-                                 whys[CoreWaited], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
+                    std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them, made anew %u times%s\n",
+                                 whys[CoreWaited], whys[CoreRefused], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
                 }
 #endif
             }
