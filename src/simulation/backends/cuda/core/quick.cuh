@@ -52,4 +52,9 @@ __device__ __forceinline__ void Keep([[maybe_unused]] float &number) {
     asm volatile("" : "+f"(number));
 #endif
 }
+__device__ __forceinline__ void Keep([[maybe_unused]] std::uint32_t &number) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("" : "+r"(number));
+#endif
+}
 }  // namespace nearlist

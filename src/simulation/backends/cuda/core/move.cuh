@@ -31,6 +31,7 @@ struct Drive {
     float blend[32][4];                 // by the number of the ground's material
     std::uint32_t fake, missing;        // (one bit a material)
     GmVec3 gravity, center; GmMat3 inertia;
+    float halfSide, sideRest, driveSideRest;   // (-lateralForceScale / 2, and 1 less the two blends)
     float inverseMass, mass, inverseFeedback, airZScale, cap, mostTurn, halfSpan, reverseBelow, damperRange, damperSign, inverseDamper, inverseSlip, inverseGrounded;
     GmBoxAligned waterBox; float waterHeight, waterNear;
     float waterFrom[2], waterPerCell[2], waterAbove; std::uint32_t waterCells[2], waterAt, waterOutside, waterPlain;   // (plain 0: InWater asks the general way)
@@ -91,6 +92,7 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
     // (what the short division and root ask for: the list of their uses is in quick.cuh)
     const auto usual = [](float by) { return by > 1.0e-9f && by < 1.0e9f; };
     const auto sizable = [](float x) { return x == 0.0f || (std::fabs(x) > 1.0e-6f && std::fabs(x) < 1.0e6f); };
+    d.halfSide = -g.lateralForceScale * 0.5f; d.sideRest = 1.0f - g.sideFrictionSlipBlend; d.driveSideRest = 1.0f - g.driveSideFrictionSlipBlend;
     d.answer = MakeAnswer(&h, start);
     if (!sizable(t.suspension.damperModulationMinAbsorb) || !usual(d.answer.turnMost) || !sizable(d.answer.ofWheel[0] + 1.0f) || !(std::fabs(g.forceZScale) < 1.0e9f) || !(std::fabs(g.lateralForceScale) < 1.0e9f)) return false;
     if (!usual(d.damperRange) || !usual(g.slipRatioScale) || !usual(t.bodyAirResponse.groundedSolidFeedback1) || !usual(t.visual.wheelSpeedBase) || !usual(p.mass) || !(d.cap < 1.0e9f) ||
@@ -216,10 +218,10 @@ __device__ __forceinline__ float On(const Stretch &s, float input) {
 }
 template <std::uint32_t Bounds>
 __device__ __forceinline__ float On(const SmallCurve &curve, float input) {
-    std::uint32_t at = 0u;
+    std::uint32_t at = 0u;   // (how many bounds it is above: they never fall, so the last such one says it; in bytes)
 #pragma unroll
-    for (std::uint32_t i = 0u; i < Bounds; ++i) at += input > curve.bounds[i] ? 1u : 0u;
-    return On(curve.at[at], input);
+    for (std::uint32_t i = 0u; i < Bounds; ++i) at = input > curve.bounds[i] ? (i + 1u) * static_cast<std::uint32_t>(sizeof(Stretch)) : at;
+    return On(*reinterpret_cast<const Stretch *>(reinterpret_cast<const char *>(curve.at) + at), input);
 }
 
 // A curve too long for these (the wide core).
@@ -383,52 +385,57 @@ __device__ __noinline__ void Circle(State &state, const CudaPackedStaticConfigur
 
 // The engine (IntegrateGearedEngine) in registers.
 struct Engine { float memory, most, slipScale, cooldown; int gear; std::uint32_t state; bool reverse, spins; };
+template <bool Quiet>
+__device__ __forceinline__ void OnGround(const Drive &car, const ReplayVehicleEngineInputTuning &rates, Engine &e, bool active, bool slips, float speed, float dt) {
+    static_assert(CSceneVehicleCarEngineControlState_Steady < 2 && CSceneVehicleCarEngineControlState_GearShift < 2);
+    constexpr std::uint32_t Steady = CSceneVehicleCarEngineControlState_Steady, Shift = CSceneVehicleCarEngineControlState_GearShift, Forward = CSceneVehicleCarEngineControlState_ForwardTransition,
+                            Reverse = CSceneVehicleCarEngineControlState_ReverseTransition, Hold = CSceneVehicleCarEngineControlState_BurnoutHold;
+    if constexpr (!Quiet) { if (e.spins && e.gear != 0) e.state = Hold; else if (e.state == Hold) e.state = Steady; }
+    const bool holds = !Quiet && e.state == Hold;
+    const bool turns = !Quiet && (e.state == Forward || e.state == Reverse);
+    const float byInput = e.slipScale < cveh::detail::SlipRpmScaleMaximum ? (cveh::detail::SlipRpmScaleMaximum - e.slipScale) * cveh::detail::SlipRpmScaleApproachRate * dt + e.slipScale : cveh::detail::SlipRpmScaleMaximum;
+    e.slipScale = holds ? cveh::detail::SlipRpmScaleMaximum : !turns && slips && active ? byInput : 1.0f;
+    const std::uint32_t geared = turns ? (e.state == Forward ? 1u : 0u) : e.gear > 0 ? static_cast<std::uint32_t>(e.gear) & 7u : 0u;
+    float target = fabsf(speed * e.slipScale) * car.ratio[geared];
+    if (!turns && e.reverse == (e.gear != 0)) target = 0.0f;
+    if (holds) target = e.most;
+    const bool outside = e.state == Forward ? rates.forwardTransitionSpeedHigh < speed || speed < rates.forwardTransitionSpeedLow : speed < rates.reverseTransitionSpeedLow || rates.reverseTransitionSpeedHigh < speed;
+    const bool falls = turns ? outside || !active : !(e.memory < target);
+    const float fall = turns || !active ? rates.groundInputFall : !slips || (!Quiet && e.spins) ? rates.groundInputBrake : rates.airborneInputFall;
+    const float rise = turns ? rates.transitionInputRise : rates.groundInputRise;
+    const float next = falls ? e.memory - fall * dt : rise * dt + e.memory;
+    const float held = e.memory < e.most ? rates.burnoutHoldInputRise * dt + e.memory : e.most < e.memory ? rates.airborneInputFall * dt + e.memory : e.memory;
+    e.memory = holds ? held : next;
+    const bool arrives = !holds & turns & falls & (next <= target), passes = !holds & !turns & (falls ? next < target : target < next);
+    e.memory = arrives ? target : e.memory; e.state = arrives | passes ? Steady : e.state;
+    // UpdateTransmissionTransitions (chosen, not branched: most of the warp's cars come by here, each with its own answers)
+    const bool ahead = (rates.forwardTransitionSpeedLow < speed) & (speed < rates.forwardTransitionSpeedHigh) & active & !e.reverse & (e.state == Steady);
+    const bool back = (rates.reverseTransitionSpeedLow < speed) & (speed < rates.reverseTransitionSpeedHigh) & active & e.reverse & (e.state == Steady);
+    {
+        const bool changes = (ahead | back) & ((e.gear == 0) == ahead);
+        e.state = ahead ? Forward : back ? Reverse : e.state;
+        e.cooldown = changes ? cveh::detail::GearShiftCooldown : e.cooldown; e.gear = changes ? (ahead ? 1 : 0) : e.gear;
+    }
+    {
+        const bool may = (e.state == Steady) | (e.state == Shift), low = e.memory < cveh::detail::GearShiftInputMemoryThreshold;
+        const bool starts = may & !e.reverse & (e.gear == 0), stops = may & e.reverse & (e.gear != 0);
+        const float pause = stops & (!Quiet && e.spins) ? cveh::detail::BurnoutReverseGearShiftCooldown : cveh::detail::GearShiftCooldown;
+        const bool other = (starts | stops) & low;
+        const int gear = other ? (starts ? 1 : 0) : e.gear;
+        const bool drives = may & !e.reverse & (gear > 0);
+        const bool more = (car.up[gear & 7] * e.most < target) & (gear < 5), less = !more & (target < car.down[gear & 7] * e.most) & (gear > 1), shifts = drives & (more | less);
+        e.gear = shifts ? (more ? gear + 1 : gear - 1) : gear;
+        e.cooldown = shifts ? cveh::detail::GearShiftCooldown : other ? pause : e.cooldown;
+        e.state = shifts | starts | stops ? Shift : e.state;
+    }
+}
 __device__ __forceinline__ void RunEngine(const Drive &car, const ReplayVehicleEngineInputTuning &rates, Engine &e, bool active, bool airborne, bool slips, float speed, float dt) {
     if (0.0f < e.cooldown) e.cooldown -= dt;
     if (airborne || 0.0f < e.cooldown) {
         e.memory = active ? rates.airborneInputRise * dt + e.memory : e.memory - rates.airborneInputFall * dt;
     } else {
-        constexpr std::uint32_t Steady = CSceneVehicleCarEngineControlState_Steady, Shift = CSceneVehicleCarEngineControlState_GearShift, Forward = CSceneVehicleCarEngineControlState_ForwardTransition,
-                                Reverse = CSceneVehicleCarEngineControlState_ReverseTransition, Hold = CSceneVehicleCarEngineControlState_BurnoutHold;
-        if (e.spins && e.gear != 0) e.state = Hold;
-        else if (e.state == Hold) e.state = Steady;
-        const bool holds = e.state == Hold;
-        const bool turns = e.state == Forward || e.state == Reverse;
-        const float byInput = e.slipScale < cveh::detail::SlipRpmScaleMaximum ? (cveh::detail::SlipRpmScaleMaximum - e.slipScale) * cveh::detail::SlipRpmScaleApproachRate * dt + e.slipScale : cveh::detail::SlipRpmScaleMaximum;
-        e.slipScale = holds ? cveh::detail::SlipRpmScaleMaximum : !turns && slips && active ? byInput : 1.0f;
-        const std::uint32_t geared = turns ? (e.state == Forward ? 1u : 0u) : e.gear > 0 ? static_cast<std::uint32_t>(e.gear) & 7u : 0u;
-        float target = fabsf(speed * e.slipScale) * car.ratio[geared];
-        if (!turns && e.reverse == (e.gear != 0)) target = 0.0f;
-        if (holds) target = e.most;
-        const bool outside = e.state == Forward ? rates.forwardTransitionSpeedHigh < speed || speed < rates.forwardTransitionSpeedLow : speed < rates.reverseTransitionSpeedLow || rates.reverseTransitionSpeedHigh < speed;
-        const bool falls = turns ? outside || !active : !(e.memory < target);
-        const float fall = turns || !active ? rates.groundInputFall : !slips || e.spins ? rates.groundInputBrake : rates.airborneInputFall;
-        const float rise = turns ? rates.transitionInputRise : rates.groundInputRise;
-        const float next = falls ? e.memory - fall * dt : rise * dt + e.memory;
-        const float held = e.memory < e.most ? rates.burnoutHoldInputRise * dt + e.memory : e.most < e.memory ? rates.airborneInputFall * dt + e.memory : e.memory;
-        e.memory = holds ? held : next;
-        const bool arrives = !holds & turns & falls & (next <= target), passes = !holds & !turns & (falls ? next < target : target < next);
-        e.memory = arrives ? target : e.memory; e.state = arrives | passes ? Steady : e.state;
-        // UpdateTransmissionTransitions (chosen, not branched: most of the warp's cars come by here, each with its own answers)
-        const bool ahead = (rates.forwardTransitionSpeedLow < speed) & (speed < rates.forwardTransitionSpeedHigh) & active & !e.reverse & (e.state == Steady);
-        const bool back = (rates.reverseTransitionSpeedLow < speed) & (speed < rates.reverseTransitionSpeedHigh) & active & e.reverse & (e.state == Steady);
-        {
-            const bool changes = (ahead | back) & ((e.gear == 0) == ahead);
-            e.state = ahead ? Forward : back ? Reverse : e.state;
-            e.cooldown = changes ? cveh::detail::GearShiftCooldown : e.cooldown; e.gear = changes ? (ahead ? 1 : 0) : e.gear;
-        }
-        {
-            const bool may = (e.state == Steady) | (e.state == Shift), low = e.memory < cveh::detail::GearShiftInputMemoryThreshold;
-            const bool starts = may & !e.reverse & (e.gear == 0), stops = may & e.reverse & (e.gear != 0);
-            const float pause = stops & e.spins ? cveh::detail::BurnoutReverseGearShiftCooldown : cveh::detail::GearShiftCooldown;
-            const bool other = (starts | stops) & low;
-            const int gear = other ? (starts ? 1 : 0) : e.gear;
-            const bool drives = may & !e.reverse & (gear > 0);
-            const bool more = (car.up[gear & 7] * e.most < target) & (gear < 5), less = !more & (target < car.down[gear & 7] * e.most) & (gear > 1), shifts = drives & (more | less);
-            e.gear = shifts ? (more ? gear + 1 : gear - 1) : gear;
-            e.cooldown = shifts ? cveh::detail::GearShiftCooldown : other ? pause : e.cooldown;
-            e.state = shifts | starts | stops ? Shift : e.state;
-        }
+        // (nearly always the engine neither goes through a transition nor holds a burnout: its way is written out with that known)
+        if (e.state < 2u & !e.spins) OnGround<true>(car, rates, e, active, slips, speed, dt); else OnGround<false>(car, rates, e, active, slips, speed, dt);
     }
     // ClampEngineInput
     const float memory = e.memory, least = e.most > memory ? memory : e.most; const bool none = memory <= 0.0f;
@@ -473,6 +480,8 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     const bool forced = v.controls.forcedLowSpeedFriction, both = !forced && gateA > Threshold && gateB > Threshold;
     GmVec3 speed = toCar(linear);
     const std::uint32_t touched = (flags[0] & 1u) << (flags[0] >> 8u & 31u) | (flags[1] & 1u) << (flags[1] >> 8u & 31u) | (flags[2] & 1u) << (flags[2] >> 8u & 31u) | (flags[3] & 1u) << (flags[3] >> 8u & 31u);   // (the materials under the wheels)
+    const auto mark = [&](std::uint32_t w) { return ((w & 1u) | (w >> 7u & 62u)); };
+    const std::uint32_t marks = mark(flags[0]) | mark(flags[1]) << 8u | mark(flags[2]) << 16u | mark(flags[3]) << 24u;   // (a byte a wheel: the contact, and the material)
     bool strange = false;   // a number that the short divisions and roots are not made for: this tick is the present kernel's
     {
         // Is it a car in no special state? (a material without numbers: the general way finds it, and says so)
@@ -501,9 +510,8 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         torque = {angular.x * turning, angular.y * turning, turning * angular.z};
     }
     {
-        std::uint32_t first = flags[3];   // (the first wheel with a contact, chosen without branches)
-        first = (flags[2] & 1u) != 0u ? flags[2] : first; first = (flags[1] & 1u) != 0u ? flags[1] : first; first = (flags[0] & 1u) != 0u ? flags[0] : first;
-        if ((first & 1u) != 0u && (car.fake >> (first >> 8u & 31u) & 1u) != 0u) {
+        const std::uint32_t first = marks >> cd::LowestBit(marks & 0x01010101u | 1u << 31u);   // (the first wheel with a contact; 0: none, a material's bits are below 31)
+        if ((first & 1u) != 0u && (car.fake >> (first >> 1u & 31u) & 1u) != 0u) {
             // CreateFakeContacts: the bumps of dirt, grass and the like knock the wheels (AbsorbWheel for a contact straight from below that moves nothing)
             const GmMat3 inverseInertia = current.inverseInertiaWorld;
             const GmVec3 center = cd::TransformPoint({rotation, position}, car.center);
@@ -605,18 +613,18 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     const float perSecond = quick::Inverse(dt);
     struct AtWheel { float absorbed, replaced; GmVec3 point, normal; };
     const auto look = [&](std::uint32_t i) -> AtWheel { const auto &real = wheels[i].realTime; return {real.damperAbsorb, real.maxReplacementY, real.latestContactPoint, real.accumulatedContactNormal}; };
+    std::uint32_t faintest = 0xffffffffu;   // (of the springs' steps: below 1e-25, but not zero, is too small for the short division; asked once for all)
     const auto follow = [&](std::uint32_t i, float before, float replaced) -> TwoFloats {   // the spring's new way and its speed
         auto &wheel = wheels[i]; auto &real = wheel.realTime;
         const float from = before - replaced, target = (spring.wheelRestDamperAbsorb - from) * dt * spring.wheelAbsorbFollowCoef + from;
         const float change = target - before, velocity = quick::DivideBy(change, dt, perSecond);
-        strange = strange || (fabsf(change) < 1.0e-25f && change != 0.0f);
+        const std::uint32_t size = (__float_as_uint(change) << 1u) - 1u;   // (a zero counts as the largest)
+        faintest = size < faintest ? size : faintest;
         real.damperAbsorb = target; Put(real.maxReplacementY, 0.0f, replaced);
         wheel.currentPose.translation.y = cfacts::Wheel(configuration, i).restSurfacePose.translation.y + -target;
         return {target, velocity};
     };
     std::uint32_t slips = (flags[0] >> 16u & 1u) | (flags[1] >> 16u & 1u) << 1u | (flags[2] >> 16u & 1u) << 2u | (flags[3] >> 16u & 1u) << 3u;
-    const auto mark = [&](std::uint32_t w) { return ((w & 1u) | (w >> 7u & 62u)); };
-    const std::uint32_t marks = mark(flags[0]) | mark(flags[1]) << 8u | mark(flags[2]) << 16u | mark(flags[3]) << 24u;   // (a byte a wheel: the contact, and the material)
     // AdvanceBurnout
     bool sideSlips = false;
     if (phase != CSceneVehicleCarBurnoutPhase_Inactive) {
@@ -683,10 +691,12 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const auto alongY = [&](float y) -> GmVec3 { return {by.x * y, by.y * y, by.z * y}; };
         const auto twist = [&](const GmVec3 &w) { torque = {torque.x + w.x, w.y + torque.y, w.z + torque.z}; };
         const float brakes = gateB > Threshold ? drive.lowSpeedBSlippingGripScale : 1.0f;
-        const bool seldom = spinning | slide.drags | slide.pushes;
+        std::uint32_t seldom = (spinning | slide.drags | slide.pushes) ? 1u : 0u;   // (a number: a truth kept over the loop would be made anew for every wheel)
+        Keep(seldom);
+        std::uint32_t slid = 0u, bit = 1u;
         AtWheel next = look(0u);
 #pragma unroll 1
-        for (std::uint32_t i = 0u; i < 4u; ++i) {
+        for (std::uint32_t i = 0u; i < 4u; ++i, bit <<= 1u) {
             const AtWheel at = next;
             if (i != 3u) next = look(i + 1u);   // (asked for while this one is worked through)
             const TwoFloats sprung = follow(i, at.absorbed, at.replaced);
@@ -717,15 +727,15 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
                 twist({bx.x * about + bz.x * along, bx.y * about + bz.y * along, bx.z * about + bz.z * along});
             }
             const float damper = On<4u>(car.damper, quick::DivideBy((absorbed - spring.damperModulationMinAbsorb) * car.damperSign, car.damperRange, car.inverseDamper));
-            const bool slipping = (slips >> i & 1u) != 0u;
+            const bool slipping = (slips & bit) != 0u;
             const float maximum = car.blend[what >> 1u & 31u][3] * slope.x * mostGrip * (slipping ? drive.slippingSideFrictionScale : 1.0f) * (slipping ? brakes : 1.0f) * damper;
-            float wanted = -drive.lateralForceScale * 0.5f * (speed.x * side.x + speed.y * side.y + speed.z * side.z) * grip;
+            float wanted = car.halfSide * (speed.x * side.x + speed.y * side.y + speed.z * side.z) * grip;
             const bool more = maximum < fabsf(wanted);
-            const float less = (1.0f - drive.sideFrictionSlipBlend) * cfor::SignOfSideForce(wanted) * maximum + drive.sideFrictionSlipBlend * wanted;
+            const float less = car.sideRest * cfor::SignOfSideForce(wanted) * maximum + drive.sideFrictionSlipBlend * wanted;
             wanted = more ? less : wanted;
-            slips = (slips & ~(1u << i)) | (more ? 1u << i : 0u);
-            slides = slides | more;
-            if (seldom) {
+            const std::uint32_t its = more ? bit : 0u;
+            slips = (slips & ~bit) | its; slid |= its;
+            if (seldom != 0u) {
                 if (spinning) twist({bx.x * spin.y, bx.y * spin.y, bx.z * spin.y});
                 // ApplyDirtSlide
                 if (slide.drags) push({-0.1f * speed.x, -0.1f * speed.y, -0.1f * speed.z});
@@ -736,6 +746,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             }
             push({side.x * wanted, side.y * wanted, side.z * wanted});
         }
+        slides = slid != 0u;
         // the ground under all wheels, by the first one's
         const float *const under = car.blend[flags[0] >> 8u & 31u];
         const auto average = [&](float b) { const float two = b + b, three = two + b; return contacts == 3u ? three * (1.0f / 3.0f) : b; };
@@ -767,10 +778,10 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float most = mostGrip * sideways;
         float limit = 0.0f, requested = 0.0f;
         const auto sideTorque = [&](float half) {
-            float wanted = -drive.lateralForceScale * 0.5f * (speed.x + turn.y * half);
+            float wanted = car.halfSide * (speed.x + turn.y * half);
             const float size = fabsf(wanted);
             const bool clips = size > most;
-            const float clipped = cfor::SignOfDriveSideForce(wanted) * ((1.0f - drive.driveSideFrictionSlipBlend) * most + drive.driveSideFrictionSlipBlend * size), limits = limit + most + most, requests = requested + size + size;
+            const float clipped = cfor::SignOfDriveSideForce(wanted) * (car.driveSideRest * most + drive.driveSideFrictionSlipBlend * size), limits = limit + most + most, requests = requested + size + size;
             limit = clips ? limits : limit; requested = clips ? requests : requested; wanted = clips ? clipped : wanted; sideSlips = sideSlips | clips;
             return drive.sideForceToDriveTorqueScale * wanted;
         };
@@ -835,6 +846,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         for (std::uint32_t i = 0u; i < 4u; ++i) { const float along = follow(i, wheels[i].realTime.damperAbsorb, wheels[i].realTime.maxReplacementY).y; if (circles) wheels[i].realTime.damperVelocity = along; }
         if (phase == CSceneVehicleCarBurnoutPhase_TimedSpin) { v.gearedDrive.burnoutExitStartTick = tick; phase = CSceneVehicleCarBurnoutPhase_ExitFade; }
     }
+    strange = strange | (faintest < (0x15f79688u << 1u) - 1u);   // (1e-25)
     if (circles | enters) {
         current.force = force; current.torque = torque;
         Circle(state, whole, speed, turn, ground, enters);

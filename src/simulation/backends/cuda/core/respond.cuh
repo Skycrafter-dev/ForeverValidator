@@ -2,6 +2,7 @@
 // contacts, the wheels follow with impulses, no scripts), the same operations in the same order. Contacts of wheels and of the body
 // go one way here: what they differ in is chosen, and the impulse is worked out at one place, where all cars of the warp meet.
 #pragma once
+#include <type_traits>
 #include "simulation/backends/cuda/cuda_collision_response.cuh"
 #include "simulation/backends/cuda/core/quick.cuh"
 namespace nearlist {
@@ -160,55 +161,65 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
         // AbsorbVehicle
         const bool any = (notes & Any) != 0u;
         const bool metal = material == static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Metal);
-        notes |= Any | (absorbs ? Answered : 0u);
         const float along = AlongNormal(normal, speed);
         const std::uint32_t kind = metal ? 1u : 0u;
-        bool hit = absorbs && along < 0.0f;
-        float restitution = -car.ofBody[kind];
-        GmVec3 hitNormal = normal, hitSpeed = speed, hitPoint = point;
-        if (absorbs && onWheel) {   // AbsorbWheel
-            const bool present = fabsf(normal.x) < 0.70710677f;
+        bool hit = along < 0.0f;
+        float restitution; GmVec3 hitNormal = normal, hitSpeed, hitPoint;
+        // AbsorbWheel. Nearly every contact is a wheel's that stands on something: its way is written out with that known, the others part from it at one place.
+        const auto onAWheel = [&](auto stands) __attribute__((always_inline)) {
+            constexpr bool present = decltype(stands)::value;
             auto &real = wheels[wheel].realTime;
             const std::uint32_t bit = 1u << wheel;
             const bool same = (notes >> Whose & 7u) == wheel;
             // ApplyWheelReplacement
             const bool out = back.y > 0.0f;
             const float held = absorbed - car.mostAbsorbed;
-            const bool holds = car.mostAbsorbed >= -cresp::ScalarEpsilon && held <= back.y;
+            const bool holds = (car.mostAbsorbed >= -cresp::ScalarEpsilon) & (held <= back.y);
             const float taken = holds ? held : back.y;
-            const bool blocked = !out || holds;
+            const bool blocked = !out | holds;
             real.contactPresent = present;
             real.latestContactPoint = point;
             float most = same ? atMost : 0.0f;
-            if (!same) atNormal = {0.0f, 0.0f, 0.0f};
+            atNormal = Either(same, atNormal, {0.0f, 0.0f, 0.0f});
             if (!same && (notes >> Moved & bit) != 0u) { most = real.maxReplacementY; if ((notes & bit) != 0u) atNormal = real.accumulatedContactNormal; }
-            notes = (notes & ~(7u << Whose)) | wheel << Whose | bit << Moved | (present ? 0u : Sideways);
-            const std::uint32_t noted = (notes & ~(bit << Turbos)) | bit | (turbo ? bit << Turbos : 0u);
-            notes = present ? noted : notes;
-            atNormal = Either(present, {normal.x + atNormal.x, normal.y + atNormal.y, normal.z + atNormal.z}, atNormal);
+            const std::uint32_t kept = notes & ~(7u << Whose) & ~(present ? bit << Turbos : 0u);
+            notes = kept | wheel << Whose | (bit << Moved | (present ? bit : 0u)) | (present && turbo ? bit << Turbos : 0u) | (Any | Answered | (present ? 0u : Sideways));
+            if (present) atNormal = {normal.x + atNormal.x, normal.y + atNormal.y, normal.z + atNormal.z};
             real.accumulatedContactNormal = atNormal;   // (where there is none yet: the zero that it would be set to in the end)
             if (present) real.contactMaterial = static_cast<EPlugSurfaceMaterialId>(material);
-            atMost = out && taken > most ? taken : most;
+            atMost = out & (taken > most) ? taken : most;
             if (atMost != 0.0f) real.maxReplacementY = atMost;
             if constexpr (Seen) {
                 if (present) ++real.contactNormalSampleCount;
                 else { real.rejectedNormalContactPoint = point; real.rejectedNormalContact = true; }
             }
-            if (out) back.y = back.y - taken;   // (the other two less a zero, whose sign ends in the car's place, which is never -0)
+            back.y = out ? back.y - taken : back.y;   // (the other two less a zero, whose sign ends in the car's place, which is never -0)
             // ApplyWheelImpulse
-            const float down = normal.y * along;
-            const bool whole = blocked || !(down < 0.0f);
-            const GmVec3 without = {speed.x, speed.y - down, speed.z};   // (less a zero: its sign counts only for a push of nothing, which is 'odd')
-            hit = hit & (!present | whole | (AlongNormal(normal, without) < 0.0f));
-            restitution = present ? -car.ofWheel[kind] : restitution;
-            hitSpeed = Either(present && !whole, without, speed);
-            hitPoint = present ? Either(whole, point, {car.rest[wheel].x, car.rest[wheel].y + -absorbed, car.rest[wheel].z}) : GmVec3{point.x, car.massCenter.y, point.z};
-        } else if (absorbs) {   // the body
+            if (present) {
+                const float down = normal.y * along;
+                const bool whole = blocked | !(down < 0.0f);
+                const GmVec3 without = {speed.x, speed.y - down, speed.z};   // (less a zero: its sign counts only for a push of nothing, which is 'odd')
+                hit = hit & (whole | (AlongNormal(normal, without) < 0.0f));
+                restitution = -car.ofWheel[kind];
+                hitSpeed = Either(whole, speed, without);
+                hitPoint = Either(whole, point, {car.rest[wheel].x, car.rest[wheel].y + -absorbed, car.rest[wheel].z});
+            } else {
+                restitution = -car.ofBody[kind]; hitSpeed = speed; hitPoint = {point.x, car.massCenter.y, point.z};
+            }
+        };
+        const bool wheels4 = absorbs & onWheel;
+        if (wheels4 & (fabsf(normal.x) < 0.70710677f)) onAWheel(std::true_type{});
+        else {
+            if (wheels4) onAWheel(std::false_type{});
+            else {
+                notes |= Any | (absorbs ? Answered | Body : 0u); hit = hit & absorbs; restitution = -car.ofBody[kind]; hitSpeed = speed; hitPoint = point;
+                back = Either(absorbs, back, {0.0f, 0.0f, 0.0f});
+            }
+        if (!onWheel & absorbs) {   // the body
             if (normal.y < -0.75f && car.geared != 0u) {
                 const float of = AlongNormal(normal, back);
                 back = {normal.x * of, normal.y * of, normal.z * of};
             }
-            notes |= Body;
             if (hit) {   // ApplyBodyContactImpulse
                 const GmVec3 straight = {normal.x * along, normal.y * along, along * normal.z};
                 GmVec3 beside = {speed.x - straight.x, speed.y - straight.y, speed.z - straight.z};
@@ -224,7 +235,7 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
                 hitNormal = {inverse * against.x, against.y * inverse, inverse * against.z};
             }
         }
-        back = Either(absorbs, back, {0.0f, 0.0f, 0.0f});
+        }
         Impulse(moving, rotation, position, inverseInertia, car, center, hit, odd, restitution, hitSpeed, hitNormal, hitPoint);
         // AddReplacement
         const GmVec3 next = cresp::LocalToWorldSideA(rotation, back);
