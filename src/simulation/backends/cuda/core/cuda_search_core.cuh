@@ -270,6 +270,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
         car.why = 0u;
+        car.triggers = cuda::race::CoreTriggers{};
+        car.triggers.words = words;
+        car.triggers.stride = stride;
         kept = CudaCarKept{};   // (another car's)
         has = true;
         if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive))) leaves();
@@ -386,13 +389,14 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
         a.resumeWords[stride + lane] = tickIndex;
         MoveCoreState<true>(words, stride, state);
+        if (car.triggers.events != 0u) car.triggers.Save();
         flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
         ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
         TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
         ResumeRecord<true> list(a.resumeWords, stride, lane, MineAt);
         list.Transfer(car.mine);
     }
-    if (has || (!waits && !empty && *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount)) *a.running = 1u;
+    if (has || (!waits && !empty && *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount)) { *a.running = 1u; *a.goesOn = 1u; }
 }
 
 const void *CudaCoreSearchKernel() { return reinterpret_cast<const void *>(SimulateSearchCoreKernel); }

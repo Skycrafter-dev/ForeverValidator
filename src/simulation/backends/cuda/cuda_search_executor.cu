@@ -4969,6 +4969,18 @@ __device__ void StoreCaptureState(
     captured.stuntEvents.count = state.stuntEvents.count;
 }
 
+// The present kernel runs for the core's rare ticks in every so many-th launch, or when one lane in so many waits for it.
+#if !defined(FOREVERVALIDATOR_CORE_COLD_LAUNCHES)
+#define FOREVERVALIDATOR_CORE_COLD_LAUNCHES 8
+#endif
+#if !defined(FOREVERVALIDATOR_CORE_COLD_SHARE)
+#define FOREVERVALIDATOR_CORE_COLD_SHARE 16
+#endif
+// How many it takes to a warp, at the most.
+#if !defined(FOREVERVALIDATOR_CORE_COLD_CARS)
+#define FOREVERVALIDATOR_CORE_COLD_CARS 4u
+#endif
+
 // The blocks of a batch's candidates, taken one after the other by the
 // launch's blocks, of which the GPU runs all at once: a slice goes on where
 // the one before stopped taking them, round and round until all are over. So
@@ -4985,6 +4997,9 @@ struct CandidatePool {
     // (CoreArguments), how many and then which, and each lane's candidate.
     const std::uint32_t *cold = nullptr;
     const std::uint32_t *who = nullptr;
+    // Fewer than so many wait for a later launch, as long as the core has others to go on with.
+    const std::uint32_t *coreGoesOn = nullptr;
+    std::uint32_t coldLeast = 0u;
 };
 
 // Every candidate's experimental::TemporalHistory, each in `wordStride` words
@@ -5676,10 +5691,13 @@ __global__ __launch_bounds__(
     return false;
     };
 
-    const std::uint32_t coldCount = pool.cold != nullptr ? *pool.cold : 0u;
+    std::uint32_t coldCount = pool.cold != nullptr ? *pool.cold : 0u;
     if (pool.cold != nullptr) {
-        pool.blocks = (coldCount + blockDim.x - 1u) / blockDim.x;
-        if (pool.blocks == 0u) return;
+        if (coldCount == 0u || (coldCount < pool.coldLeast && *pool.coreGoesOn != 0u)) return;
+        // (few to a warp: such ticks have little in common)
+        pool.blocks = min(coldCount, gridDim.x);
+        // (and no more than a few: a launch has to end in time)
+        coldCount = min(coldCount, pool.blocks * FOREVERVALIDATOR_CORE_COLD_CARS);
     }
     for (bool first = true;; first = false) {
         if (threadIdx.x == 0u) {
@@ -5712,6 +5730,7 @@ __global__ __launch_bounds__(
         if (block == UINT32_MAX) return;
         std::uint32_t lane = block * blockDim.x + threadIdx.x;
         if (pool.cold != nullptr) {
+            lane = block + threadIdx.x * pool.blocks;
             if (lane < coldCount && simulate(pool.cold[1u + lane])) paused = 1u;
             lane = UINT32_MAX;
         }
@@ -6630,6 +6649,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::Ground> coreGround;
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
+    std::uint32_t coreLaunches = 0u;   // of this batch
     DeviceAllocation<std::uint32_t> coreRecords;   // CoreArguments::resumeWords, and behind them who
     DeviceAllocation<std::uint32_t> carOrder;      // CoreArguments::order, and what its making needs
 
@@ -6677,7 +6697,7 @@ struct CudaSearchExecutor::Impl {
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) ||
-            !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !coreCold.Allocate(CoreLanes() + 4u + CoreWhys) ||
+            !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !coreCold.Allocate(CoreLanes() + 5u + CoreWhys) ||
             !coreRecords.Allocate(CoreLanes() * (CoreRecordWords() + 1u)) ||
             !carOrder.Allocate(CoreLanes() + cuda::carorder::ScratchWords) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7802,7 +7822,10 @@ struct CudaSearchExecutor::Impl {
         std::uint32_t *const coldCounts = coreCold.Get() + CoreLanes() + 1u;
         cudaError_t error = cudaMemsetAsync(coreCold.Get(), 0, sizeof(std::uint32_t));
         if (error == cudaSuccess) error = cudaMemsetAsync(coldCounts, 0, 2u * sizeof(std::uint32_t));
+        a.goesOn = a.whys + CoreWhys;
+        if (error == cudaSuccess) error = cudaMemsetAsync(a.goesOn, 0, sizeof(std::uint32_t));
         if (!resumed) {
+            coreLaunches = 0u;
             if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (1u + CoreWhys) * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.resumeWords, ResumeNotBegunByte, a.lanes * sizeof(std::uint32_t));
         }
@@ -7836,6 +7859,8 @@ struct CudaSearchExecutor::Impl {
         launch.pool.who = a.who;
         launch.pool.taken = coldCounts;
         launch.pool.takenBefore = coldCounts + 1u;
+        launch.pool.coreGoesOn = a.goesOn;
+        launch.pool.coldLeast = ++coreLaunches % FOREVERVALIDATOR_CORE_COLD_LAUNCHES == 0u ? 0u : a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
         return LaunchSimulation(launch, true, limits, running);
     }
 #endif
