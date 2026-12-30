@@ -94,6 +94,10 @@ namespace {
 #if !defined(FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS)
 #define FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS 1
 #endif
+// (0: each candidate drives for itself)
+#if !defined(FOREVERVALIDATOR_SEARCH_JOINS_ALIKE)
+#define FOREVERVALIDATOR_SEARCH_JOINS_ALIKE 1
+#endif
 #if !defined(FOREVERVALIDATOR_SEARCH_BLOCK_SIZE)
 #define FOREVERVALIDATOR_SEARCH_BLOCK_SIZE 32u
 #endif
@@ -4534,6 +4538,8 @@ struct StartKeys {
     }
 };
 
+#include "simulation/backends/cuda/cuda_alike_candidates.cuh"
+
 __global__ void CountStartsKernel(
         StartKeys starts,
         const bool *activeCandidates,
@@ -7253,6 +7259,10 @@ struct CudaSearchExecutor::Impl {
     // baseline's snapshots they then begin at (BaselineSnapshots): recorded
     // once the ticks spared are worth it, 0 of them before.
     DeviceAllocation<std::uint32_t> startTicks;
+    // AlikeCandidates' keys, drivers and table, and which candidates drive.
+    DeviceAllocation<std::uint32_t> alikeWords;
+    DeviceAllocation<bool> drivingCandidates;
+    bool sharesResults = false;   // (in this batch)
     DeviceAllocation<std::uint32_t> laneOrder;
     DeviceAllocation<std::uint32_t> startKeys;
     DeviceAllocation<std::uint32_t> startCounts;
@@ -7511,6 +7521,8 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(activeCandidates);
         ADD_BYTES(batchTally);
         ADD_BYTES(startTicks);
+        ADD_BYTES(alikeWords);
+        ADD_BYTES(drivingCandidates);
         ADD_BYTES(laneOrder);
         ADD_BYTES(startKeys);
         ADD_BYTES(startCounts);
@@ -7568,7 +7580,7 @@ struct CudaSearchExecutor::Impl {
                 sparseScratchEdits.Bytes() + editBacking.Bytes() +
                 eventCounts.Bytes() + mutationCounts.Bytes() +
                 statuses.Bytes() + activeCandidates.Bytes() +
-                startTicks.Bytes() + laneOrder.Bytes() + startKeys.Bytes() +
+                startTicks.Bytes() + alikeWords.Bytes() + drivingCandidates.Bytes() + laneOrder.Bytes() + startKeys.Bytes() +
                 scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
@@ -8114,7 +8126,8 @@ struct CudaSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextMutationCounts;
         DeviceAllocation<DeviceCandidateStatus> nextStatuses;
         DeviceAllocation<bool> nextActiveCandidates;
-        DeviceAllocation<std::uint32_t> nextStartTicks;
+        DeviceAllocation<std::uint32_t> nextStartTicks, nextAlikeWords;
+        DeviceAllocation<bool> nextDrivingCandidates;
         DeviceAllocation<std::uint32_t> nextLaneOrder;
         DeviceAllocation<std::uint32_t> nextStartKeys;
         DeviceAllocation<ChunkBest> nextChunkBests;
@@ -8182,6 +8195,8 @@ struct CudaSearchExecutor::Impl {
             !nextStatuses.Allocate(candidates) ||
             !nextActiveCandidates.Allocate(candidates) ||
             !nextStartTicks.Allocate(candidates) ||
+            !nextAlikeWords.Allocate(AlikeCandidates::Words(candidates)) ||
+            !nextDrivingCandidates.Allocate(candidates) ||
             !nextLaneOrder.Allocate(candidates) ||
             !nextStartKeys.Allocate(candidates) ||
             !nextCollisionScratch.Allocate(collisionTileSlots) ||
@@ -8237,6 +8252,8 @@ struct CudaSearchExecutor::Impl {
         statuses = std::move(nextStatuses);
         activeCandidates = std::move(nextActiveCandidates);
         startTicks = std::move(nextStartTicks);
+        alikeWords = std::move(nextAlikeWords);
+        drivingCandidates = std::move(nextDrivingCandidates);
         laneOrder = std::move(nextLaneOrder);
         startKeys = std::move(nextStartKeys);
         chunkBests = std::move(nextChunkBests);
@@ -8540,7 +8557,7 @@ struct CudaSearchExecutor::Impl {
             SparseCandidateEvents(launch.candidateCount),
             eventCounts.Get(),
             statuses.Get(),
-            activeCandidates.Get(),
+            launch.baseline ? activeCandidates.Get() : DrivingCandidates(),
             collisionScratch.Get(),
             shapeCollisionScratch.Get(),
             shapeWorldScratch.Get(),
@@ -8622,7 +8639,7 @@ struct CudaSearchExecutor::Impl {
         a.sparseCandidateEvents = SparseCandidateEvents(launch.candidateCount);
         a.eventCounts = eventCounts.Get();
         a.statuses = statuses.Get();
-        a.activeCandidates = activeCandidates.Get();
+        a.activeCandidates = DrivingCandidates();
         a.cancellation = cancellation.Get();
         a.limits = limits;
         a.running = running;
@@ -8760,6 +8777,50 @@ struct CudaSearchExecutor::Impl {
         return snapshots;
     }
 
+    // The candidates that drive: of those that are alike only one.
+    const bool *DrivingCandidates() const {
+        return sharesResults ? drivingCandidates.Get() : activeCandidates.Get();
+    }
+
+    // Finds the candidates that drive the same, and the tick from which each
+    // does not drive as the baseline.
+    void JoinAlike(std::uint32_t candidateCount) {
+        AlikeCandidates alike;
+        alike.baselineInputs = baselineInputs.Get();
+        alike.baselineInputCount = static_cast<std::uint32_t>(configuration.baselineInputs.size());
+        alike.candidateEvents = candidateEvents.Get();
+        alike.eventCapacity = static_cast<std::uint32_t>(configuration.maximumEventCount);
+        alike.candidateInputValues = candidateInputValues.Get();
+        alike.compactInputOffsets = compactInputOffsets.Get();
+        alike.compactRandomSteeringPipeline = compactRandomSteeringPipeline;
+        alike.compactEditPipeline = compactEditPipeline;
+        alike.sparseMutationPipeline = sparseMutationPipeline;
+        alike.sameInputs = Scripted() || SimulatesStunts();
+        alike.candidateEdits = CandidateEdits(candidateCount);
+        alike.sparseCandidateEvents = SparseCandidateEvents(candidateCount);
+        alike.eventCounts = eventCounts.Get();
+        alike.candidateCount = candidateCount;
+        alike.boundaryControls = mutableBoundaryControls.Get();
+        alike.mutableFromTimeMs = mutableFromTimeMs;
+        alike.tickDurationMs = configuration.tickDurationMs;
+        alike.tickCount = timelineTickCount;
+        alike.activeCandidates = activeCandidates.Get();
+        alike.startTicks = startTicks.Get();
+        const std::uint32_t places = AlikeCandidates::Places(candidateCount);
+        alike.keys = reinterpret_cast<std::uint64_t *>(alikeWords.Get());
+        alike.drivers = alikeWords.Get() + 2u * static_cast<std::size_t>(candidateCount);
+        alike.table = alike.drivers + candidateCount;
+        alike.tableMask = places - 1u;
+        alike.driving = drivingCandidates.Get();
+        const std::uint32_t blocks = (candidateCount - 1u) / GenerationBlockSize + 1u;
+        ReadCandidateControlsKernel<<<blocks, GenerationBlockSize>>>(alike);
+        // (a program that reads the attempt's number tells them apart)
+        sharesResults = !ProgramsReadSearch();
+        if (!sharesResults) return;
+        cudaMemsetAsync(alike.table, 0xff, places * sizeof(std::uint32_t));
+        JoinAlikeCandidatesKernel<<<blocks, GenerationBlockSize>>>(alike);
+    }
+
     void OrderLanes(const BaselineSnapshots &snapshots,
                     std::uint32_t candidateCount) {
         const std::uint32_t blocks =
@@ -8775,7 +8836,7 @@ struct CudaSearchExecutor::Impl {
         cudaMemsetAsync(startCounts.Get(), 0,
                         starts.Bins() * sizeof(std::uint32_t));
         CountStartsKernel<<<blocks, GenerationBlockSize>>>(
-                starts, activeCandidates.Get(), candidateCount,
+                starts, DrivingCandidates(), candidateCount,
                 candidateEvents.Get(),
                 static_cast<std::uint32_t>(configuration.maximumEventCount),
                 candidateInputValues.Get(), compactInputOffsets.Get(),
@@ -9197,6 +9258,8 @@ struct CudaSearchExecutor::Impl {
         if (fresh) {
         GenerateCandidates(firstCandidateId, slotCount, baseline);
         BaselineSnapshots snapshots;
+        sharesResults = false;
+        if (!baseline && FOREVERVALIDATOR_SEARCH_JOINS_ALIKE != 0) JoinAlike(slotCount);
         if (!baseline &&
             (snapshotCount > 1u ||
              FOREVERVALIDATOR_SEARCH_ORDERS_BY_STEERING != 0)) {
@@ -9275,12 +9338,6 @@ struct CudaSearchExecutor::Impl {
             }
         }
 #endif
-#if defined(CORE_SAYS_SAMPLES)
-        if (std::getenv("FOREVERVALIDATOR_CORE_SAMPLES")) for (std::uint32_t i = 0u; i <= slotCount; ++i) {
-            const DeviceSample &x = candidateBestSamples.Get()[i];
-            std::fprintf(stderr, "S %u %d %.17g %.17g %u %llu\n", i, int(x.valid), x.score, x.timeMs, x.evaluationTick, (unsigned long long)x.logicalOrder);
-        }
-#endif
         if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::FinishTime) {
             cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
@@ -9336,7 +9393,7 @@ struct CudaSearchExecutor::Impl {
                         SparseCandidateEvents(slotCount),
                         eventCounts.Get(),
                         statuses.Get(),
-                        activeCandidates.Get(),
+                        baseline ? activeCandidates.Get() : DrivingCandidates(),
                         collisionScratch.Get(),
                         shapeCollisionScratch.Get(),
                         shapeWorldScratch.Get(),
@@ -9369,6 +9426,18 @@ struct CudaSearchExecutor::Impl {
                 launchForShapes(std::false_type{});
             }
         }
+        if (sharesResults) {
+            ShareCandidateResultsKernel<<<(slotCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
+                    alikeWords.Get() + 2u * static_cast<std::size_t>(slotCount), eventCounts.Get(), slotCount, firstCandidateId, evaluationTickCount,
+                    candidateBestSamples.Get(), statuses.Get(),
+                    configuration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? finishRefinements.Get() : nullptr);
+        }
+#if defined(CORE_SAYS_SAMPLES)
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAMPLES")) for (std::uint32_t i = 0u; i <= slotCount; ++i) {
+            const DeviceSample &x = candidateBestSamples.Get()[i];
+            std::fprintf(stderr, "S %u %d %.17g %.17g %u %llu\n", i, int(x.valid), x.score, x.timeMs, x.evaluationTick, (unsigned long long)x.logicalOrder);
+        }
+#endif
         } else {
             cudaEventRecord(mutationsGenerated.Get());
             cudaEventRecord(simulationFinished.Get());
@@ -10590,6 +10659,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->statuses.Allocate(candidates) ||
             !impl->activeCandidates.Allocate(candidates) ||
             !impl->startTicks.Allocate(candidates) ||
+            !impl->alikeWords.Allocate(AlikeCandidates::Words(candidates)) ||
+            !impl->drivingCandidates.Allocate(candidates) ||
             !impl->laneOrder.Allocate(candidates) ||
             !impl->startKeys.Allocate(candidates) ||
             !impl->startCounts.Allocate(StartKeys::MostBins + 1u) ||
