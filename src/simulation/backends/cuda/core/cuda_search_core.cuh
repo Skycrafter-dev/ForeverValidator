@@ -153,9 +153,13 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 
 }  // namespace
 
-// How many ticks a warp of cars makes in its turn, before other cars have theirs.
+// How many ticks a warp of cars makes in its turn, before other cars have theirs, and how many substeps at the least: ticks of
+// one or two substeps are too short for what the change of cars costs.
 #if !defined(FOREVERVALIDATOR_CORE_TURN)
 #define FOREVERVALIDATOR_CORE_TURN 20
+#endif
+#if !defined(FOREVERVALIDATOR_CORE_ROUNDS)
+#define FOREVERVALIDATOR_CORE_ROUNDS 128
 #endif
 // How many cars of a warp have to be missing before it takes new ones.
 #if !defined(FOREVERVALIDATOR_CORE_REFILL)
@@ -346,7 +350,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             const bool ready = has && car.left == 0u;
             const std::uint32_t cars = __popc(__ballot_sync(Everyone, ready));
             bool begins = cars >= FOREVERVALIDATOR_CORE_START || !__any_sync(Everyone, has && car.left != 0u);
-            if (begins && cars != 0u && ticks++ >= (a.limits.ticks < FOREVERVALIDATOR_CORE_TURN ? a.limits.ticks : FOREVERVALIDATOR_CORE_TURN)) { stops = true; begins = false; }
+            if (begins && cars != 0u) {
+                stops = ticks >= a.limits.ticks || (ticks >= FOREVERVALIDATOR_CORE_TURN && round >= FOREVERVALIDATOR_CORE_ROUNDS);
+                begins = !stops;
+                ++ticks;
+            }
             if (ready && begins) {
                 const std::int64_t suffixTime = publicTime - a.mutableFromTimeMs;
                 while (hasNextEvent && nextEventTimeMs <= suffixTime) {
