@@ -2444,7 +2444,7 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
         speed = transposed_.Transform(linear_);
         if (!IsLateral &&
             FV_UNLIKELY(!MayBurnOut && touchCount != 0u &&
-                        !MayDrive(speed.Z()))) {
+                        !MayDrive(speed))) {
             return false;
         }
         feedbackImpulse_ = Vector::Zero();
@@ -3710,8 +3710,10 @@ GM_INLINE bool OptimizedCpuFlatCar::IsNearWater(void) const {
                                 worldBox.center.y + half);
 }
 
-// Whether a car on the ground stays out of a burnout, going forwards.
-GM_INLINE bool OptimizedCpuFlatCar::MayDrive(float speedZ) const {
+// Whether a car on the ground stays out of a burnout, going forwards. This asks
+// before the step caps the speed: a car faster than its cap may still slow down
+// to a burnout's speed.
+GM_INLINE bool OptimizedCpuFlatCar::MayDrive(Vector speed) const {
     const CSceneVehicleCar::SControls &controls = car_->controls;
     if (FV_LIKELY(!(controls.lowSpeedGateA > LowSpeedGateThreshold))) {
         return true;
@@ -3721,9 +3723,13 @@ GM_INLINE bool OptimizedCpuFlatCar::MayDrive(float speedZ) const {
     const float donutSpeed = burnout.donutSpeedLow < burnout.donutSpeedHigh
             ? burnout.donutSpeedHigh
             : burnout.donutSpeedLow;
+    const float speedZ = speed.Z();
     return !(speedZ < 0.0f) &&
            (!(controls.lowSpeedGateB > LowSpeedGateThreshold) ||
-            controls.forcedLowSpeedFriction || speedZ > donutSpeed);
+            controls.forcedLowSpeedFriction ||
+            (speedZ > donutSpeed &&
+             !(car_->linearSpeedCap * car_->linearSpeedCap <
+               Dot(speed, speed))));
 }
 
 // Circles are rare: the car's own methods work them out. They get what they ask
@@ -3914,7 +3920,7 @@ FV_E019_NOINLINE bool OptimizedCpuFlatCar::HitBumps(
         AbsorbWithWheel(index, contact, replacement);
     }
     if (burnouts != Burnouts::MayNotCome ||
-        FV_LIKELY(MayDrive(transposed_.Transform(linear_).Z()))) {
+        FV_LIKELY(MayDrive(transposed_.Transform(linear_)))) {
         return true;
     }
     linear_ = linear;
@@ -4078,7 +4084,7 @@ GM_INLINE bool OptimizedCpuFlatCar::HitBumpsTogether(std::uint32_t touching) {
     if (FV_UNLIKELY(!Vector::AreWithin(
                 {mostChange}, changeMost_, {mostLinear}, linearMost_,
                 {mostAngular}, angularMost_)) ||
-        FV_UNLIKELY(!MayDrive(transposed_.Transform(linearSpeed).Z()))) {
+        FV_UNLIKELY(!MayDrive(transposed_.Transform(linearSpeed)))) {
         return false;
     }
 

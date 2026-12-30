@@ -835,6 +835,18 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
     set_tests_properties(forevervalidator-script-car-growth PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(forevervalidator-speed-cap-burnout-tests
+        tests/speed_cap_burnout_tests.cpp)
+    target_link_libraries(forevervalidator-speed-cap-burnout-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-speed-cap-burnout-tests)
+    target_include_directories(forevervalidator-speed-cap-burnout-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-speed-cap-burnout
+             COMMAND forevervalidator-speed-cap-burnout-tests
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays/recorded-countdown.Replay.Gbx")
+    set_tests_properties(forevervalidator-speed-cap-burnout PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-sandbox-copies-tests
         tests/sandbox_copies_tests.cpp)
     target_link_libraries(forevervalidator-sandbox-copies-tests PRIVATE

@@ -539,7 +539,7 @@ private:
     void KeepWheelsOfStart(void);
     void KeepStart(float dt);
     void MoveWheels(__m128 heights) const;
-    bool MayDrive(float speedZ) const;
+    bool MayDrive(Vector speed) const;
     class ObjectsOfStep;
     void TryEnterForwardBurnout(const GmVec3 &linearSpeed,
                                 const OptimizedCpuWheels3 &normals);
