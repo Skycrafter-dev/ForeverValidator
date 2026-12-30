@@ -736,6 +736,7 @@ ValidationFailureReason ReplayReadReason(ReplayFileReadError error) {
     case ReplayFileReadError::MissingGhostBuffer:
         return ValidationFailureReason::ReplayMissingGhostBuffer;
     case ReplayFileReadError::MissingInputStream:
+    case ReplayFileReadError::NoRecordedInputs:
         return ValidationFailureReason::ReplayMissingInputStream;
     case ReplayFileReadError::TooManyInputActions:
         return ValidationFailureReason::ReplayTooManyInputActions;
@@ -4701,7 +4702,9 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
                     SandboxError(
                             PhysicsSandboxErrorCode::ReplayLoadingFailed,
-                            "sandbox scenario could not be decoded",
+                            readError == ReplayFileReadError::NoRecordedInputs
+                                    ? "sandbox replay has no recorded inputs"
+                                    : "sandbox scenario could not be decoded",
                             ReplayDecodeError(readError, identity)));
         }
         if (standaloneChallenge &&
