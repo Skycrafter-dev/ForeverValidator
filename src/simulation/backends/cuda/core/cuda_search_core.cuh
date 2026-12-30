@@ -347,7 +347,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             continue;
         }
         const CoreLook look{observer, judged};
-        car.Pass(scene, configuration, Constants().car, Constants().answer, memory, near, has, look);
+        car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, has, look);
         if (goes && !has) leaves();
         if (goes && has && car.left == 0u) {   // its tick is over
 #if defined(CORE_SAYS_SAMPLES)

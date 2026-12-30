@@ -6668,6 +6668,7 @@ struct CudaSearchExecutor::Impl {
         coreConstants = std::make_unique<CoreConstants>();
         std::memcpy(coreConstants->configuration, car.data(), packed.totalSize);
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
+        coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState);
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
         const nearlist::Built built = nearlist::MakeScene(scene.data());
