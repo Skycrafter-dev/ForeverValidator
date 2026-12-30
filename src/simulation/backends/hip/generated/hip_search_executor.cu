@@ -7278,6 +7278,7 @@ struct HipSearchExecutor::Impl {
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
         std::string ignored;
+        if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the kernel" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);

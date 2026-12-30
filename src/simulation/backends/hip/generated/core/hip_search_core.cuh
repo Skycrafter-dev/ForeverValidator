@@ -411,7 +411,15 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 // up; the next launch goes on behind the last one that had its turn, and makes a new order when all had theirs.
 // The cars of a warp go through the loop together, one substep a round. Each has its own attempt; one whose attempt is over takes
 // the next of the batch. When the turn is over the ticks that have begun are finished, and the cars wait in their records.
+#if defined(__HIP_PLATFORM_AMD__)
+// (one function that the kernel's entries share: they differ in nothing but the size of their scratch, see SafeScratchSize)
+#if !defined(FOREVERVALIDATOR_CORE_ENTRY_CALLS)
+#define FOREVERVALIDATOR_CORE_ENTRY_CALLS __noinline__
+#endif
+static __device__ FOREVERVALIDATOR_CORE_ENTRY_CALLS void SearchCore(const CoreArguments &a) {
+#else
 __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
+#endif
     constexpr std::uint32_t Everyone = 0xffffffffu;
     constexpr std::uint32_t StateWords = ResumeWords<HipCandidatePhysicsState>();
     constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<HipSearchInputEvent>() + ResumeWords<DeviceControlState>();
@@ -877,7 +885,22 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALID
                               *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps)) *a.running = 1u;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <std::size_t kShift>
+__global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
+    [[maybe_unused]] char shift[kShift != 0u ? kShift : 1u];
+    if constexpr (kShift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
+    SearchCore(a);
+}
+// The entry whose scratch has a safe size on this card, null if none has (the kernel there was takes the search then).
+const void *HipCoreSearchKernel() {
+    static const void *const entries[] = {reinterpret_cast<const void *>(&SimulateSearchCoreKernel<0u>), reinterpret_cast<const void *>(&SimulateSearchCoreKernel<64u>),
+                                          reinterpret_cast<const void *>(&SimulateSearchCoreKernel<128u>)};
+    return HipSafeScratchEntry(entries);
+}
+#else
 const void *HipCoreSearchKernel() { return reinterpret_cast<const void *>(SimulateSearchCoreKernel); }
+#endif
 
 hipError_t SetHipCoreConstants(const void *constants, std::size_t bytes) {
     return hipMemcpyToSymbolAsync(HIP_SYMBOL(coreConstants), constants, bytes, 0u, hipMemcpyHostToDevice, nullptr);
