@@ -27,6 +27,8 @@ union LaneState {
 struct NearMemory {
     nl::Scene scene;
     nl::Back *back;   // one for each block that runs at once
+    const nl::AnyShapes *any = nullptr;   // (of the wide core, as the next: the configuration with all of its tables)
+    const CudaPackedStaticConfigurationHeader *whole = nullptr;
 };
 
 struct NoLook {
@@ -98,6 +100,7 @@ struct Lane {
         }
         const bool listed = turn && mine.count != nl::NoList;
         nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
+        if constexpr (nl::AnyCar) search.any = memory.any;
         search.Publish(mine, pose, wheelY);
         __syncthreads();
         search.Run(mine, turn, pose, wheelY, lower, upper);
@@ -146,7 +149,8 @@ struct Lane {
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
-            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, firstConfiguration, state, kept, clipsFit, step, left == substeps) : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
+            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, memory.whole, memory.any, state, kept, clipsFit, step, left == substeps)
+                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole);
 #else
             const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
 #endif

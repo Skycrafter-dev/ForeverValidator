@@ -206,7 +206,7 @@ __device__ __noinline__ void TransferCoreRest(
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
 __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
-    if (!ValidPackedInputs(a.scene, a.configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
+    if (!ValidPackedInputs(a.scene, Constants().any.configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != cuda::facts::WheelCount(a.branchState->vehicle)) {
         a.statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
         return false;
@@ -302,7 +302,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
     const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
-    [[maybe_unused]] const auto *const whole = static_cast<const CudaPackedStaticConfigurationHeader *>(a.configuration);
+    [[maybe_unused]] const auto *const whole = static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration);
     const CudaSearchEvaluatorKind kind = a.evaluator->kind;
     const bool maximize = MaximizesScore(kind, a.evaluator->optionFlags);
     const bool holdVelocity = kind == CudaSearchEvaluatorKind::Velocity && (a.evaluator->optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
@@ -313,7 +313,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const std::int64_t evaluationEndTimeMs = a.evaluationStartTimeMs + static_cast<std::int64_t>(a.evaluationTickCount - 1u) * a.tickDurationMs;
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
-    const cuda::core::NearMemory memory{a.nearScene, a.nearBack};
+    const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr};
 
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more

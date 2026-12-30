@@ -15,8 +15,9 @@ struct CoreConstants {
     alignas(16) nearlist::Car car;
     alignas(16) nearlist::Answer answer;
     alignas(16) nearlist::Drive drive;
-    static constexpr std::size_t Room = 57u * 1024u;
-    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables
+    static constexpr std::size_t Room = 57u * 1024u - 448u;
+    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (for the wide core those that have room)
+    alignas(16) nearlist::AnyShapes any;             // (the wide core reads it)
 };
 static_assert(sizeof(CoreConstants) <= 65536u);
 
@@ -32,9 +33,7 @@ struct CoreArguments {
     // (the wide core's: the conditions, and what they and the programs may read of the search)
     const CudaSearchConditionInstruction *condition;
     std::uint32_t conditionInstructionCount;
-    // The whole configuration, and with race clips (or if it is too large for the constant memory) what the forces need of each of
-    // the car's sets of numbers.
-    const void *configuration;
+    // With race clips: what the forces need of each of the car's sets of numbers.
     const nearlist::Drive *clipDrives;
     double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
     std::uint32_t timelineTickCount;
