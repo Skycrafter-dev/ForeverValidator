@@ -20,6 +20,7 @@ __device__ __forceinline__ void SyncWarp() { if constexpr (StepWarps == 1u) __sy
 // The rounds of a block's warps. All that still go come to every meeting; one that has no more cars meets until all are there (Rest).
 struct Steps {
     std::uint32_t pass = 0u;   // (the same in all warps that still go)
+    bool away = false;         // the warp does something else this round (near.cuh, Depart)
     __device__ __forceinline__ static void All() { if constexpr (StepWarps != 1u) __syncthreads_or(1); }
     __device__ __forceinline__ static void Rest() { if constexpr (StepWarps != 1u) while (__syncthreads_or(0) != 0) {} }
 };

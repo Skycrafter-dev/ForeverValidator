@@ -8460,7 +8460,7 @@ struct CudaSearchExecutor::Impl {
         a.limits = limits;
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
-        const std::uint32_t blocks = CoreBlocks((a.lanes / CoreBlockSize + coreStep - 1u) / coreStep);
+        const std::uint32_t blocks = CoreBlocks(a.lanes / CoreBlockSize);   // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
         a.resumeWords = coreRecords.Get();
         a.recordWords = static_cast<std::uint32_t>(CoreRecordWords());
         a.who = coreRecords.Get() + a.lanes * (CoreRecordWords() + 1u);
@@ -8490,7 +8490,7 @@ struct CudaSearchExecutor::Impl {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.candidateCount,
-                    std::max(blocks * coreStep * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
+                    std::max(std::min(blocks * coreStep, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);

@@ -122,6 +122,35 @@ __device__ __forceinline__ void ClearCommon(Block *blocks) {
         __syncthreads();
     }
 }
+// A warp whose cars change (they are stored, or others are loaded) does that while the block's others find their contacts, and none waits for it: from Depart to Arrive it has no hits and takes none.
+__device__ __forceinline__ void ClearOld(Common &common, std::uint32_t set) {   // (nobody asks the last round's table any more, and the next round adds to it)
+    if (WarpLane() < StepWarps) common.end[set ^ 1u][WarpLane()] = 0u;
+    if (WarpLane() == 0u) common.helps[set ^ 1u] = 0u;
+}
+__device__ __forceinline__ void Depart(Block &b, Steps &steps) {
+    if constexpr (StepWarps != 1u) if (!steps.away) {
+        SyncWarp();
+        Steps::All();
+        ++steps.pass;
+        Steps::All();
+        ClearOld(*CommonOf(&b - (threadIdx.x >> 5u)), steps.pass & 1u);
+        steps.away = true;
+    }
+}
+__device__ __forceinline__ void Arrive(Block &b, Steps &steps) {
+    if constexpr (StepWarps != 1u) if (steps.away) {
+        Common &common = *CommonOf(&b - (threadIdx.x >> 5u));
+        for (;;) {
+            SyncWarp();
+            Steps::All();
+            if (common.again[steps.pass & 1u] != steps.pass) break;
+            ++steps.pass;
+            Steps::All();
+            ClearOld(common, steps.pass & 1u);
+        }
+        steps.away = false;
+    }
+}
 // What a car keeps of it from tick to tick.
 struct Mine {
     GmVec3 lower{1.0f, 1.0f, 1.0f}, upper{-1.0f, -1.0f, -1.0f};  // the region that the list is good for
@@ -736,14 +765,14 @@ struct Search {
     }
     // A hit, lane * 4096 + record; and a pair with its hit.
     std::uint32_t half = 0u;  // the first hit of the lanes from 16 on
-    std::uint32_t share = 0u, set = 0u;   // where this warp's part of the block's hits begins, and in which table their ends are
+    std::uint32_t share = 0u, every = 1u, set = 0u;   // this warp's part of the block's hits: its first, and every how manieth from there (a car's lie together, and one car's give more work than another's); and in which table their ends are
     bool alone = false;                   // (or it has its own alone)
     __device__ __forceinline__ std::uint32_t Hit(std::uint32_t i) const {
         if constexpr (StepWarps != 1u) {
             if (alone) return b.hit[i] | (i >= half ? 1u << 16u : 0u) | self << 17u;
             // (whose hits end behind it: one of 16, those that there are not end nowhere)
             const std::uint32_t (&end)[16] = common->end[set];
-            const std::uint32_t at = share + i;
+            const std::uint32_t at = share + i * every;
             std::uint32_t warp = 0u;
 #pragma unroll
             for (std::uint32_t k = 8u; k != 0u; k >>= 1u) if (end[warp + k - 1u] <= at) warp += k;
@@ -886,7 +915,7 @@ struct Search {
             const bool rests = next < parts;
             if (rests) PutAside();
             set = pass & 1u;
-            std::uint32_t *const end = common->end[set], *const old = common->end[set ^ 1u];
+            std::uint32_t *const end = common->end[set];
             if (lane >= self && lane < StepWarps) atomicAdd(end + lane, own);
             if (lane == 0u) {
                 common->half[self] = half;
@@ -894,17 +923,16 @@ struct Search {
                 if (rests) common->again[set] = pass;
             }
             Steps::All();
-            if (lane < StepWarps) old[lane] = 0u;   // (nobody asks it any more, and the next round adds to it)
-            if (lane == 0u) common->helps[set ^ 1u] = 0u;
+            ClearOld(*common, set);
             if (busy) {
                 if (!rests) meanwhile();
                 busy = false; turn = false;
             } else {
-                const std::uint32_t all = end[StepWarps - 1u], helps = common->helps[set], warps = __popc(helps), before = __popc(helps & ((1u << self) - 1u)), rounds = (all + 31u) >> 5u;
-                const std::uint32_t last = rounds * (before + 1u) / warps << 5u;
-                share = rounds * before / warps << 5u;
+                const std::uint32_t all = end[StepWarps - 1u], helps = common->helps[set];
+                share = __popc(helps & ((1u << self) - 1u));
+                every = __popc(helps);
                 NEAR_CLOCK(10);
-                Work<false>(share < all ? (last < all ? last : all) - share : 0u);
+                Work<false>(share < all ? (all - share + every - 1u) / every : 0u);
             }
             SyncWarp();
             Steps::All();

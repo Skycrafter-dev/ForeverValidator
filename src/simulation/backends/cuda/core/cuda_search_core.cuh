@@ -430,6 +430,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     nearlist::Steps steps;
 #if FOREVERVALIDATOR_CORE_STEP != 1
     nearlist::ClearCommon(reinterpret_cast<nearlist::Block *>(coreNears));
+    // (fewer warps of cars than all blocks have places: every block gets as many)
+    if ((threadIdx.x >> 5u) * gridDim.x + blockIdx.x >= a.lanes / CoreBlockSize) { nearlist::Steps::Rest(); return; }
 #endif
     constexpr std::uint32_t stride = 1u;   // (of a record's words)
     const std::uint32_t warps = a.order != nullptr ? *a.warps : a.lanes / CoreBlockSize;
@@ -454,6 +456,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const auto late = [&]() { return a.limits.time != 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time); };
     std::uint32_t warp = warps, idle = 0u, again = 0u;   // again: the warp had a turn in this round already
     for (;;) {
+    nearlist::Depart(near, steps);
     __threadfence();   // (what this warp wrote is there before another may take its cars)
     __syncwarp();
     if (nearlist::WarpLane() == 0u) {
@@ -677,6 +680,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
+                nearlist::Depart(near, steps);
                 if (!car.has && !car.waits && take()) { until = UINT32_MAX; load(); }
             }
             if (car.has && car.left == 0u && tickIndex == until) {
@@ -740,6 +744,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             if (car.stops || !__any_sync(Everyone, car.has || (!car.waits && !empty))) break;
             continue;
         }
+        nearlist::Arrive(near, steps);
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         const bool gone = car.goes && !car.has;
@@ -887,6 +892,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             ++tickIndex;
         }
     }
+    nearlist::Depart(near, steps);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
     if (car.has && until != UINT32_MAX) cold(until);
@@ -896,7 +902,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // (what the launches before this one left to do in the same round of turns counts too)
     if (nearlist::WarpLane() == 0u && (*reinterpret_cast<volatile std::uint32_t *>(a.goesOn) != 0u || *reinterpret_cast<volatile std::uint32_t *>(a.cold) != 0u ||
                               *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps)) *a.running = 1u;
-    steps.Rest();
+    nearlist::Arrive(near, steps);
+    nearlist::Steps::Rest();
 }
 
 const void *CudaCoreSearchKernel() { return reinterpret_cast<const void *>(SimulateSearchCoreKernel); }
