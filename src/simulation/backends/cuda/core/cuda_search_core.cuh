@@ -8,7 +8,7 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS 16
 #else
-#define FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS 4
+#define FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS 1   // (of eight warps, step.cuh)
 #endif
 #endif
 
@@ -416,12 +416,28 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #endif
 static __device__ FOREVERVALIDATOR_CORE_ENTRY_CALLS void SearchCore(const CoreArguments &a) {
 #else
-__global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
+#if FOREVERVALIDATOR_CORE_STEP != 1 && !defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+extern __shared__ __align__(16) unsigned char coreNears[];   // a nearlist::Block for each warp (given at the launch: a kernel's own may take 48 KB)
+#endif
+__global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
 #endif
     constexpr std::uint32_t Everyone = 0xffffffffu;
     constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>();
     constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<CudaSearchInputEvent>() + ResumeWords<DeviceControlState>();
+#if FOREVERVALIDATOR_CORE_STEP == 1
     __shared__ nearlist::Block near;
+#else
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+    __align__(16) __shared__ unsigned char coreNears[nearlist::SharedBytes];
+#endif
+    nearlist::Block &near = reinterpret_cast<nearlist::Block *>(coreNears)[threadIdx.x >> 5u];
+#endif
+    nearlist::Steps steps;
+#if FOREVERVALIDATOR_CORE_STEP != 1
+    nearlist::ClearCommon(reinterpret_cast<nearlist::Block *>(coreNears));
+    // (fewer warps of cars than all blocks have places: every block gets as many)
+    if ((threadIdx.x >> 5u) * gridDim.x + blockIdx.x >= a.lanes / CoreBlockSize) { nearlist::Steps::Rest(); return; }
+#endif
     constexpr std::uint32_t stride = 1u;   // (of a record's words)
     const std::uint32_t warps = a.order != nullptr ? *a.warps : a.lanes / CoreBlockSize;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
@@ -445,9 +461,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const auto late = [&]() { return a.limits.time != 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time); };
     std::uint32_t warp = warps, idle = 0u, again = 0u;   // again: the warp had a turn in this round already
     for (;;) {
+    nearlist::Depart(near, steps);
     __threadfence();   // (what this warp wrote is there before another may take its cars)
     __syncwarp();
-    if (threadIdx.x == 0u) {
+    if (nearlist::WarpLane() == 0u) {
         if (warp < warps) *reinterpret_cast<volatile std::uint32_t *>(a.busy + warp) = 2u * a.goesOn[1];
         warp = warps;
         // When all had their turn and there is time left, they have another one in the same order, those that are not at it still:
@@ -467,7 +484,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     __threadfence();
     if (warp >= warps) break;
     // (the record of the car at hand)
-    const std::uint32_t place = warp * CoreBlockSize + threadIdx.x, lane = a.order != nullptr ? a.order[place] : place;
+    const std::uint32_t place = warp * CoreBlockSize + nearlist::WarpLane(), lane = a.order != nullptr ? a.order[place] : place;
 
     // The car at hand.
     cuda::core::LaneState itsState;
@@ -668,6 +685,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
+                nearlist::Depart(near, steps);
                 if (!car.has && !car.waits && take()) { until = UINT32_MAX; load(); }
             }
             if (car.has && car.left == 0u && tickIndex == until) {
@@ -731,8 +749,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             if (car.stops || !__any_sync(Everyone, car.has || (!car.waits && !empty))) break;
             continue;
         }
+        nearlist::Arrive(near, steps);
         const CoreLook<decltype(car)> look{observer, judged, car};
-        car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, look);
+        car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         const bool gone = car.goes && !car.has;
         std::int64_t stuntPoints = -1;
         if constexpr (CoreWide) {
@@ -880,6 +899,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
     }
     if (drove != 0u) atomicAdd(a.whys + CoreDrove, drove);
+    nearlist::Depart(near, steps);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
     if (car.has && until != UINT32_MAX) cold(until);
@@ -887,8 +907,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     over = a.limits.ticks != 0u && late();
     }
     // (what the launches before this one left to do in the same round of turns counts too)
-    if (threadIdx.x == 0u && (*reinterpret_cast<volatile std::uint32_t *>(a.goesOn) != 0u || *reinterpret_cast<volatile std::uint32_t *>(a.cold) != 0u ||
+    if (nearlist::WarpLane() == 0u && (*reinterpret_cast<volatile std::uint32_t *>(a.goesOn) != 0u || *reinterpret_cast<volatile std::uint32_t *>(a.cold) != 0u ||
                               *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps)) *a.running = 1u;
+    nearlist::Arrive(near, steps);
+    nearlist::Steps::Rest();
 }
 
 #if defined(__HIP_PLATFORM_AMD__)

@@ -133,7 +133,8 @@ cudaError_t LaunchRuntimeKernelImpl(
         std::uint32_t blocks,
         std::uint32_t blockSize,
         std::tuple<Arguments...> &arguments,
-        std::index_sequence<Indices...>) {
+        std::index_sequence<Indices...>,
+        std::size_t sharedBytes = 0u) {
     std::array<void *, sizeof...(Arguments)> pointers{
             static_cast<void *>(&std::get<Indices>(arguments))...};
     return cudaLaunchKernel(
@@ -141,7 +142,7 @@ cudaError_t LaunchRuntimeKernelImpl(
             dim3(blocks, 1u, 1u),
             dim3(blockSize, 1u, 1u),
             pointers.data(),
-            0u,
+            sharedBytes,
             nullptr);
 }
 
@@ -7315,6 +7316,8 @@ struct CudaSearchExecutor::Impl {
     bool usesCore = false;
     bool gearedDrive = false;   // every car's (force model 6)
     SimulationKernelMetrics coreKernelMetrics;
+    std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
+    std::size_t CoreSharedBytes() const { return coreStep > 1u ? nearlist::SharedBytesOf(coreStep) : 0u; }
     std::unique_ptr<CoreConstants> coreConstants;
     std::uint64_t coreId = 0u;
     std::uint32_t coreRoot = 0u;
@@ -7415,11 +7418,11 @@ struct CudaSearchExecutor::Impl {
         coreId = ++searches;
         std::string ignored;
         if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
-        if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the kernel" : built.why);
+        if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
-            !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
+            !coreNear.Allocate(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7899,7 +7902,8 @@ struct CudaSearchExecutor::Impl {
             const void *kernel,
             const cudaDeviceProp &properties,
             SimulationKernelMetrics *metrics,
-            std::string *diagnostic) {
+            std::string *diagnostic,
+            std::uint32_t *warpsOfBlock = nullptr) {
         cudaFuncAttributes attributes{};
         cudaError_t error =
                 cudaFuncGetAttributes(&attributes, kernel);
@@ -7911,9 +7915,27 @@ struct CudaSearchExecutor::Impl {
             }
             return false;
         }
+        std::uint32_t blockSize = SimulationBlockSize;
+        std::size_t sharedBytes = 0u;
+        // (the core kernel: which of its versions the card runs is the
+        // driver's choice, and its blocks are as large as its bounds say;
+        // where they are not told, it is one warp)
+        if (warpsOfBlock != nullptr) {
+            const auto most = static_cast<std::uint32_t>(attributes.maxThreadsPerBlock);
+            *warpsOfBlock = most <= 16u * CoreBlockSize ? std::max(1u, most / CoreBlockSize) : 1u;
+#if defined(__HIPCC__)
+            *warpsOfBlock = 1u;
+#endif
+            blockSize = *warpsOfBlock * CoreBlockSize;
+            if (*warpsOfBlock > 1u) {
+                sharedBytes = nearlist::SharedBytesOf(*warpsOfBlock);
+                error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sharedBytes));
+            }
+        }
         int activeBlocks = 0;
-        error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &activeBlocks, kernel, SimulationBlockSize, 0u);
+        if (error == cudaSuccess) error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &activeBlocks, kernel, blockSize, sharedBytes);
+        if (error == cudaSuccess && activeBlocks == 0 && warpsOfBlock != nullptr) error = cudaErrorLaunchOutOfResources;   // (a multiprocessor has no room for a block)
         if (error != cudaSuccess) {
             if (diagnostic != nullptr) {
                 *diagnostic = CudaFailure(
@@ -7932,7 +7954,7 @@ struct CudaSearchExecutor::Impl {
                 properties.maxThreadsPerMultiProcessor == 0
                 ? 0.0
                 : static_cast<double>(
-                          activeBlocks * SimulationBlockSize) /
+                          activeBlocks * blockSize) /
                           properties.maxThreadsPerMultiProcessor;
         if (diagnostic != nullptr) {
             diagnostic->clear();
@@ -8657,7 +8679,7 @@ struct CudaSearchExecutor::Impl {
         a.limits = limits;
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
-        const std::uint32_t blocks = CoreBlocks(a.lanes / CoreBlockSize);
+        const std::uint32_t blocks = CoreBlocks(a.lanes / CoreBlockSize);   // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
         a.resumeWords = coreRecords.Get();
         a.recordWords = static_cast<std::uint32_t>(CoreRecordWords());
         a.who = coreRecords.Get() + a.lanes * (CoreRecordWords() + 1u);
@@ -8687,7 +8709,7 @@ struct CudaSearchExecutor::Impl {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.candidateCount,
-                    std::max(blocks * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
+                    std::max(std::min(blocks * coreStep, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
@@ -8706,8 +8728,8 @@ struct CudaSearchExecutor::Impl {
                 if (error != cudaSuccess) return error;
                 owners[here] = coreId;
             }
-            error = LaunchRuntimeKernelImpl(CoreKernel(), blocks, CoreBlockSize, arguments,
-                                            std::index_sequence_for<CoreArguments>{});
+            error = LaunchRuntimeKernelImpl(CoreKernel(), blocks, coreStep * CoreBlockSize, arguments,
+                                            std::index_sequence_for<CoreArguments>{}, CoreSharedBytes());
         }
         if (error != cudaSuccess) return error;
         launch.resumeWords = a.resumeWords;
