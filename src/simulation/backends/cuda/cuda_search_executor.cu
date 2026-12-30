@@ -541,8 +541,10 @@ public:
             std::uint32_t *runningDevice,
             std::uint32_t *runningHost,
             Launch &&launch,
-            Cancel &&cancel) {
+            Cancel &&cancel,
+            double mostScale = 4.0) {
         base_ = base;
+        mostScale_ = mostScale;
         milliseconds_ = milliseconds;
         scale_ = &scale;
         cudaError_t error = Queue(launch, false, Limits(), runningDevice, runningHost);
@@ -655,7 +657,7 @@ private:
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
                         milliseconds_ / milliseconds, 0.7, 1.4);
-                *scale_ = std::clamp(*scale_ * step, 1.0 / 64.0, 4.0);
+                *scale_ = std::clamp(*scale_ * step, 1.0 / 64.0, mostScale_);
             }
         }
         first_ = (first_ + 1u) % kSlots;
@@ -665,6 +667,7 @@ private:
     std::array<Slice, kSlots> slices_;
     SliceLimits base_;
     double milliseconds_ = 0.0;
+    double mostScale_ = 4.0;
     double *scale_ = nullptr;
     std::uint32_t *runningHost_ = nullptr;
     std::uint32_t first_ = 0u;
@@ -8373,6 +8376,11 @@ struct CudaSearchExecutor::Impl {
             return LaunchSimulation(simulation, resumed || recording, limits,
                                     running);
         };
+        double simulationMostScale = 4.0;
+#if FOREVERVALIDATOR_SEARCH_CORE
+        // (all of the core's blocks run at once; one that ends early had nothing left to do)
+        if (usesCore && pooled) simulationMostScale = 1.0;
+#endif
         SlicedLaunch simulationSlices;
         const cudaError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
@@ -8380,7 +8388,7 @@ struct CudaSearchExecutor::Impl {
                           configuration.launchMilliseconds,
                           simulationTimeScale, sliceRunning.Get(),
                           sliceRunningHost.Get(), launchSimulation,
-                          cancelRequested)
+                          cancelRequested, simulationMostScale)
                 : launchSimulation(false, SliceLimits{}, nullptr);
         if (simulationLaunch != cudaSuccess) {
             result.status = CudaSearchStatus::DeviceFailure;
