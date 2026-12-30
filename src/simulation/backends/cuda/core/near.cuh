@@ -486,6 +486,13 @@ struct Search {
     bool room = true;
     const AnyShapes *any = nullptr;   // (of the wide core)
     const Kind *kinds = nullptr;      // (the same: null, or one for each set of the car's numbers; the number of a car's is above its count of contacts)
+    // Whose a hit is: hit >> 12, the car's place in its warp; where warps share their hits (step.cuh) above its five bits its warp's in the block.
+    std::uint32_t self = 0u;          // the warp's place in its block
+    Common *common = nullptr;
+    __device__ __forceinline__ const float4 *PoseOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return (&b - self)[whose >> 5u].pose[whose & 31u]; else return b.pose[whose]; }
+    __device__ __forceinline__ std::uint32_t HeightsOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return (&b - self)[whose >> 5u].heights[whose & 31u]; else return b.heights[whose]; }
+    __device__ __forceinline__ auto &PlaceOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return (&b - self)[whose >> 5u].place[whose & 31u]; else return b.place[whose]; }
+    __device__ __forceinline__ Back *BackOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return back - self + (whose >> 5u); else return back; }
     template <bool Kinds> __device__ __forceinline__ const Car &CarOf(std::uint32_t whose) const { if constexpr (Kinds) return kinds[PlaceOf(whose).touches >> 16u].car; else return car; }
     template <bool Kinds> __device__ __forceinline__ const AnyShapes &AnyOf(std::uint32_t whose) const { if constexpr (Kinds) return kinds[PlaceOf(whose).touches >> 16u].any; else return *any; }
 #ifdef CORE_TIMES
@@ -507,13 +514,6 @@ struct Search {
     }
     __device__ __forceinline__ void Together() { self = threadIdx.x >> 5u; common = CommonOf(&b - self); }
     __device__ __forceinline__ void Alone() { alone = true; Together(); }
-    // Whose a hit is: hit >> 12, the car's place in its warp; where warps share their hits (step.cuh) above its five bits its warp's in the block.
-    std::uint32_t self = 0u;          // the warp's place in its block
-    Common *common = nullptr;
-    __device__ __forceinline__ const float4 *PoseOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return (&b - self)[whose >> 5u].pose[whose & 31u]; else return b.pose[whose]; }
-    __device__ __forceinline__ std::uint32_t HeightsOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return (&b - self)[whose >> 5u].heights[whose & 31u]; else return b.heights[whose]; }
-    __device__ __forceinline__ auto &PlaceOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return (&b - self)[whose >> 5u].place[whose & 31u]; else return b.place[whose]; }
-    __device__ __forceinline__ Back *BackOf(std::uint32_t whose) const { if constexpr (StepWarps != 1u) return back - self + (whose >> 5u); else return back; }
     // Where a car's shape is, by the exact code's own operations.
     template <bool Kinds>
     __device__ __forceinline__ GmIso4 ShapeWorld(std::uint32_t whose, const Shape &shape, std::uint32_t s) const {
