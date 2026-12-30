@@ -15,7 +15,7 @@ constexpr std::uint32_t ResumeLater = 3u;
 constexpr std::uint32_t ForkSlotBits = 20u, ForkTickBits = 24u;
 
 constexpr std::uint32_t CoreBlockSize = 32u;
-constexpr std::uint32_t CoreWhys = 8u;
+constexpr std::uint32_t CoreWhys = 8u, CoreDrove = 7u;   // (the last: the ticks that the core made itself)
 
 // What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
 // puts its own there first, if another's are there (LaunchCore).

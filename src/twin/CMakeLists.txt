@@ -576,7 +576,7 @@ add_test(NAME forevervalidator-twin-search COMMAND forevervalidator-twin-search-
 add_executable(forevervalidator-twin-search-device-tests "${TW_REPO_ROOT}/tests/twin/twin_search_device_tests.cpp")
 add_dependencies(forevervalidator-twin-search-device-tests tw_search_extract_device)
 target_include_directories(forevervalidator-twin-search-device-tests PRIVATE
-    "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS} "${TW_SRC}")
+    "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS} "${TW_SRC}/gpu" "${TW_SRC}")
 target_link_libraries(forevervalidator-twin-search-device-tests PRIVATE forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-search-device-tests)
 if(NOT MSVC)

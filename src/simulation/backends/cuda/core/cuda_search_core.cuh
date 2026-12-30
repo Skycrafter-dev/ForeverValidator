@@ -598,7 +598,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
 #if defined(CORE_SAYS_SAMPLES)
         ++coreCounts.why[car.why & 15u];
 #endif
-        atomicAdd(a.whys + (car.why < CoreWhys ? car.why : 0u), 1u);
+        atomicAdd(a.whys + (car.why < CoreDrove ? car.why : 0u), 1u);
         if (!CoreWide && (flags & CorePartial) != 0u) {   // (it reads whole records)
             const std::uint32_t *const rest = a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords;
             constexpr std::uint32_t RaceAt = 2u + offsetof(CudaCandidatePhysicsState, race) / 4u, RaceEnd = RaceAt + sizeof(state.race) / 4u;
@@ -717,7 +717,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     }
 
     car.stops = 0u;
-    std::uint32_t ticks = 0u;
+    std::uint32_t ticks = 0u, drove = 0u;
     for (std::uint32_t round = 0u;; ++round) {
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
@@ -812,6 +812,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         if (gone) leaves();
         if (car.goes && !gone && car.has && car.left == 0u) {   // its tick is over
+            ++drove;
 #if defined(CORE_SAYS_SAMPLES)
             SayCoreTick("core", slot, tickIndex, state);
             SayUnsaved(words, stride, state);
@@ -940,6 +941,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             ++tickIndex;
         }
     }
+    if (drove != 0u) atomicAdd(a.whys + CoreDrove, drove);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
     if (car.has && until != UINT32_MAX) cold(until);
