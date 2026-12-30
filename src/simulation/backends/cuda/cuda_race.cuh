@@ -213,8 +213,8 @@ struct ProgressBefore {
 class CoreTriggers {
 public:
     __device__ __forceinline__ CoreTriggers() {}
-    __device__ __forceinline__ void Reset(std::uint32_t *stateWords, std::uint32_t wordStride) {
-        words_ = stateWords; stride_ = wordStride; here_ = false; touched_ = false;
+    __device__ __forceinline__ void Reset(const std::uint32_t *stateWords) {   // (where the car's race is read when it is wanted)
+        words_ = stateWords; here_ = false; touched_ = false;
     }
     __device__ __forceinline__ void BeginTick() { touched_ = false; }
     __device__ __forceinline__ bool Touched() const { return touched_; }     // in this tick
@@ -227,7 +227,7 @@ public:
     }
     // Whether the contact ends the car's low speed friction.
     __device__ __noinline__ bool Touch(const CudaSceneActor *actor, std::uint32_t tickTimeMs) {
-        if (!here_) { Move<false>(); here_ = true; }
+        if (!here_) { Move(nullptr); here_ = true; }
         auto &car = its_.car;
         if (!touched_) {
             const ReplayRaceProgress &at = car.race.progress;
@@ -239,7 +239,7 @@ public:
         OnTriggerContact(car, *actor);
         return !car.vehicle.controls.forcedLowSpeedFriction;
     }
-    __device__ __noinline__ void Save() { Move<true>(); }
+    __device__ __noinline__ void Save(std::uint32_t *stateWords) { words_ = stateWords; Move(stateWords); }
 
 private:
     struct Car {   // (what OnTriggerContact reads and writes of a car)
@@ -251,18 +251,16 @@ private:
         Car car;
         __device__ __forceinline__ Its() {}
     };
-    template <bool Saving>
-    __device__ __forceinline__ void Move() {
+    __device__ __forceinline__ void Move(std::uint32_t *to) {   // (null: from the words)
         static_assert(sizeof(CudaRacePhysicsState) % 4u == 0u && offsetof(CudaCandidatePhysicsState, race) % 4u == 0u);
         auto *const race = reinterpret_cast<std::uint32_t *>(&its_.car.race);
 #pragma unroll(1)   // (rare, and long otherwise)
         for (std::uint32_t w = 0u; w < sizeof(CudaRacePhysicsState) / 4u; ++w) {
-            std::uint32_t &word = words_[(offsetof(CudaCandidatePhysicsState, race) / 4u + w) * static_cast<std::size_t>(stride_)];
-            if constexpr (Saving) word = race[w]; else race[w] = word;
+            const std::size_t at = offsetof(CudaCandidatePhysicsState, race) / 4u + w;
+            if (to != nullptr) to[at] = race[w]; else race[w] = words_[at];
         }
     }
-    std::uint32_t *words_;
-    std::uint32_t stride_;
+    const std::uint32_t *words_;
     bool here_, touched_;
     ProgressBefore before_;
     Its its_;

@@ -39,12 +39,51 @@ constexpr bool CoreScripted = false;
 __constant__ __align__(16) unsigned char coreConstants[sizeof(CoreConstants)];
 __device__ __forceinline__ const CoreConstants &Constants() { return *reinterpret_cast<const CoreConstants *>(coreConstants); }
 
+// The quads (16 bytes) of a record's state. own: a car's own from its first tick on: what the plain core changes, and its number and cursor. The others of
+// an attempt that began at a snapshot of the baseline stay there, where the warp's cars read the same ones (CorePartial), until the present kernel gets the
+// car. full: all of its members are at hand when a turn ends, so it is written in one piece.
+constexpr std::uint32_t CoreStateQuads = (2u + ResumeWords<CudaCandidatePhysicsState>() + 3u) / 4u;
+struct CoreQuads {
+    bool own[CoreStateQuads]{}, full[CoreStateQuads]{};
+    constexpr CoreQuads() {
+        bool there[16u * CoreStateQuads]{}, known[16u * CoreStateQuads]{};
+        const auto mark = [](bool *bytes, std::uint32_t offset, std::size_t size) { for (std::size_t b = 0u; b < size; ++b) bytes[8u + offset + b] = true; };
+#define CORE_ALL(offset, member) mark(there, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member));
+#define CORE_NEED(offset, member) mark(known, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member));
+#define CORE_HOT(offset, member) mark(known, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member)); own[(8u + offset) / 16u] = true;
+#include "simulation/backends/cuda/core/cuda_core_words.inc"
+        own[0] = own[(8u + offsetof(CudaCandidatePhysicsState, controlCursor)) / 16u] = true;
+        own[CoreStateQuads - 1u] = true;   // (the words after the state's begin in it)
+        for (std::uint32_t q = 0u; q < CoreStateQuads; ++q) {
+            full[q] = own[q] && q != CoreStateQuads - 1u;
+            for (std::uint32_t b = 0u; b < 16u; ++b) if (there[16u * q + b] && !known[16u * q + b]) full[q] = false;
+        }
+    }
+};
+inline constexpr CoreQuads coreQuads{};
+// In a record's flags: what is not its own is in its snapshot; its race is its own though.
+constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
+
 // Between a candidate's state at hand and its record. What does not live from one tick to the next is not written back.
-// its: the car's record, 16 bytes aligned; the state is behind its two first words.
+// its: the car's record, 16 bytes aligned; the state is behind its two first words. rest: the record that has the quads which are not its own.
 __device__ __forceinline__ std::uint32_t Component(const uint4 &q, std::uint32_t index) { return index == 0u ? q.x : index == 1u ? q.y : index == 2u ? q.z : q.w; }
 template <bool Saving>
-__device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidatePhysicsState &s) {
+__device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidatePhysicsState &s, const std::uint32_t *rest = nullptr) {
     uint4 quad{};   // (loads of 16 bytes: a car's words lie side by side)
+    std::uint32_t part[4]{};   // (and stores)
+    const auto put = [&](const auto &member, std::uint32_t offset) {
+        using T = std::remove_cv_t<std::remove_reference_t<decltype(member)>>;
+        const std::uint32_t c = (2u + offset / 4u) & 3u;
+        if constexpr (sizeof(T) == 8u) { std::uint64_t v; memcpy(&v, &member, 8u); part[c] = static_cast<std::uint32_t>(v); part[c + 1u] = static_cast<std::uint32_t>(v >> 32u); }
+        else if constexpr (std::is_same_v<T, float>) part[c] = __float_as_uint(member);
+        else if constexpr (std::is_same_v<T, CHmsCorpusId>) part[c] = member.Value();
+        else if constexpr (sizeof(T) == 4u) part[c] = static_cast<std::uint32_t>(member);
+        else {
+            const std::uint32_t shift = 8u * (offset & 3u), mask = ((1u << 8u * sizeof(T)) - 1u) << shift;
+            part[c] = (part[c] & ~mask) | (static_cast<std::uint32_t>(member) << shift & mask);
+        }
+    };
+    const auto flush = [&](std::uint32_t index) { reinterpret_cast<uint4 *>(its)[index] = {part[0], part[1], part[2], part[3]}; };
     const auto word = [&](std::uint32_t offset) -> std::uint32_t & { return its[2u + offset / 4u]; };
     const auto loaded = [&](std::uint32_t offset) { return Component(quad, (2u + offset / 4u) & 3u); };
     const auto load = [&](auto &member, std::uint32_t offset) {
@@ -64,16 +103,21 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
         else reinterpret_cast<unsigned char *>(&word(offset & ~3u))[offset & 3u] = static_cast<unsigned char>(member);
     };
     if constexpr (Saving && CoreWide) {   // (another kind of car changes other members, and a program may read them)
-#define CORE_ALL(offset, member) store(s.member, offset);
+#define CORE_QUAD(index) if (index != 0u) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
+#define CORE_ALL(offset, member) put(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
+        flush(CoreStateQuads - 1u);
     } else if constexpr (Saving) {
-#define CORE_HOT(offset, member) store(s.member, offset);
+#define CORE_QUAD(index) if constexpr (index != 0u && coreQuads.full[index == 0u ? 0u : index - 1u]) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
+#define CORE_NEED(offset, member) if constexpr (coreQuads.full[(8u + offset) / 16u]) put(s.member, offset);
+#define CORE_HOT(offset, member) if constexpr (coreQuads.full[(8u + offset) / 16u]) put(s.member, offset); else store(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     } else {
-#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
+#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
 #define CORE_ALL(offset, member) load(s.member, offset);
 #else
+#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(coreQuads.own[index] ? its : rest)[index];
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
         std::memset(static_cast<void *>(&s), 0xe7, sizeof s);
 #endif
@@ -129,6 +173,14 @@ __device__ __noinline__ void EndTickWithClips(const CudaPackedStaticConfiguratio
     cuda::race_clips::FinishStep(configuration, state, state.world.tickTimeMs);
 }
 
+__device__ __forceinline__ bool CoreOwnWord(std::uint32_t w) {   // (as a mask: no table in memory)
+    constexpr auto Bits = [](std::uint32_t at) { std::uint64_t bits = 0u; for (std::uint32_t q = 0u; q < 64u; ++q) if (at + q < CoreStateQuads && coreQuads.own[at + q]) bits |= std::uint64_t{1} << q; return bits; };
+    static_assert(CoreStateQuads <= 320u);
+    constexpr std::uint64_t M0 = Bits(0u), M1 = Bits(64u), M2 = Bits(128u), M3 = Bits(192u), M4 = Bits(256u);
+    const std::uint32_t q = w / 4u, k = q / 64u;
+    return ((k == 0u ? M0 : k == 1u ? M1 : k == 2u ? M2 : k == 3u ? M3 : M4) >> (q & 63u) & 1u) != 0u;
+}
+
 // What conditions and programs read of a car (ConditionSource, ShapesOfCar), besides its race and what no tick changes: from one state to another.
 __device__ __forceinline__ void CopyJudged(const CudaCandidatePhysicsState &from, CudaCandidatePhysicsState &to) {
 #define CORE_JUDGED(member) to.member = from.member
@@ -181,7 +233,7 @@ struct CoreRest {
         }
     }
 };
-template <bool Saving>
+template <bool Saving, bool Whole = CoreWide>
 __device__ __noinline__ void MoveCoreRest(
         std::uint32_t *its, CandidateInputCursor &inputCursor, CudaSearchInputEvent &nextEvent, DeviceControlState &controlState, DeviceSample &localBest,
         experimental::VelocityHold &velocityHold, std::uint32_t &evaluationIndex, std::uint32_t &flags) {
@@ -192,7 +244,7 @@ __device__ __noinline__ void MoveCoreRest(
     rest.template Move<B, sizeof nextEvent>(nextEvent);
     rest.template Move<C, sizeof controlState>(controlState);
     // (only programs as the target have more in it: the plain core leaves that as it was made)
-    rest.template Move<D, CoreWide ? sizeof localBest : offsetof(DeviceSample, objectiveScores)>(localBest);
+    rest.template Move<D, Whole ? sizeof localBest : offsetof(DeviceSample, objectiveScores)>(localBest);
     rest.template Move<E, sizeof velocityHold>(velocityHold);
     rest.template Move<F, 4u>(evaluationIndex);
     rest.template Move<F + 1u, 4u>(flags);
@@ -204,20 +256,6 @@ __device__ __forceinline__ CheckpointProgressBefore ProgressOf(const CudaCandida
 }
 __device__ __forceinline__ bool SameProgress(const CheckpointProgressBefore &a, const CheckpointProgressBefore &b) {
     return a.lapCheckpoints == b.lapCheckpoints && a.events == b.events && a.laps == b.laps && a.finishes == b.finishes;
-}
-
-// The rest of the tick loop, the words after the state's.
-template <typename Record>
-__device__ __noinline__ void TransferCoreRest(
-        Record &record, CandidateInputCursor &inputCursor, CudaSearchInputEvent &nextEvent, DeviceControlState &controlState, DeviceSample &localBest,
-        experimental::VelocityHold &velocityHold, std::uint32_t &evaluationIndex, std::uint32_t &flags) {
-    record.Transfer(inputCursor);
-    record.Transfer(nextEvent);
-    record.Transfer(controlState);
-    record.Transfer(localBest);
-    record.Transfer(velocityHold);
-    record.Transfer(evaluationIndex);
-    record.Transfer(flags);
 }
 
 // What a candidate's programs remember of its latest ticks: the present one, and the one of its record (kept: when it was written).
@@ -243,7 +281,6 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     std::uint32_t *const to = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane);
     const std::uint32_t snapshot = a.snapshots.count == 0u ? 0u : a.snapshots.At(slot);
     const std::uint32_t *const there = a.snapshots.words + static_cast<std::size_t>(snapshot) * a.snapshots.recordWords;
-    const std::uint32_t *const state = snapshot != 0u ? there + 2u : reinterpret_cast<const std::uint32_t *>(static_cast<const CudaCandidatePhysicsState *>(a.branchState));
     const std::uint32_t tickIndex = snapshot != 0u ? there[1] : 0u;
     if constexpr (CoreWide) if (a.temporalWords != nullptr) HistoryOf(a, slot)->Clear();
     if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
@@ -256,8 +293,20 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     cuda::core::StartScripts(a.scripts, slot);
 #endif
+    if (snapshot == 0u) {
+        const auto *const state = reinterpret_cast<const std::uint32_t *>(static_cast<const CudaCandidatePhysicsState *>(a.branchState));
+        for (std::uint32_t w = 0u; w + 1u < StateWords; w += 2u) *reinterpret_cast<std::uint64_t *>(to + 2u + w) = *reinterpret_cast<const std::uint64_t *>(state + w);
+        if (StateWords % 2u != 0u) to[1u + StateWords] = state[StateWords - 1u];
+    } else if constexpr (CoreWide) {
+        for (std::uint32_t q = 0u; q < CoreStateQuads; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(there)[q];
+    } else {
+#if defined(CORE_SAYS_SAMPLES)   // (whoever reads there what is not the car's own shall be seen)
+        std::memset(to, 0xe7, 16u * CoreStateQuads);
+#endif
+#define CORE_QUAD(index) if constexpr (coreQuads.own[index]) reinterpret_cast<uint4 *>(to)[index] = reinterpret_cast<const uint4 *>(there)[index];
+#include "simulation/backends/cuda/core/cuda_core_words.inc"
+    }
     to[1] = tickIndex;
-    for (std::uint32_t w = 0u; w < StateWords; ++w) to[2u + w] = state[w];
     to[2u + offsetof(CudaCandidatePhysicsState, candidateId) / 4u] = static_cast<std::uint32_t>(candidateId);
     CandidateInputCursor inputCursor(
             a.baselineInputs, a.baselineInputCount, a.candidateEvents == nullptr ? nullptr : a.candidateEvents + static_cast<std::uint64_t>(slot) * a.eventCapacity,
@@ -269,9 +318,8 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     experimental::VelocityHold velocityHold;
     std::uint32_t evaluationIndex = 0u, flags = (a.evaluator->conditionWindowsMetBefore & 0xffffu) << 8u;
     if (snapshot != 0u) {
-        ResumeRecord<false> from(const_cast<std::uint32_t *>(there), 1u, 0u, 2u + StateWords);
         CandidateInputCursor its = inputCursor;
-        TransferCoreRest(from, its, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        MoveCoreRest<false, true>(const_cast<std::uint32_t *>(there), its, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     }
     bool hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
     if (snapshot != 0u) {
@@ -285,9 +333,8 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
             localBest.mutation = true;
         }
     }
-    flags = (flags & ~1u) | (hasNextEvent ? 1u : 0u);
-    ResumeRecord<true> record(to, 1u, 0u, 2u + StateWords);
-    TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+    flags = (flags & ~1u) | (hasNextEvent ? 1u : 0u) | (!CoreWide && snapshot != 0u ? CorePartial : 0u);
+    MoveCoreRest<true, true>(to, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     return true;
 }
 
@@ -408,9 +455,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     double previousValues[CoreWide ? CudaSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreWide ? a.evaluator->conditionWindowCount : 0u;
 
-    const auto stateBool = [&](std::size_t offset) { return (words[(offset / 4u) * stride] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
+    const auto stateBool = [&](const std::uint32_t *of, std::size_t offset) { return (of[offset / 4u] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
     bool has = false;       // there is a car
     bool waits = false;     // it waits for the present kernel
+    [[maybe_unused]] constexpr std::uint32_t FlagsAt = BestAt + ResumeWords<DeviceSample>() + ResumeWords<experimental::VelocityHold>() + 1u;
     const auto ends = [&](const DeviceSample &best) {
         a.candidateBestSamples[slot + 1u] = best;
         a.resumeWords[lane] = ResumeOver;
@@ -435,7 +483,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         if constexpr (CoreWide) {
             flags = (flags & ~0xffff04u) | (targetDone ? 4u : 0u) | (windowsMet & 0xffffu) << 8u;
         }
-        if (car.triggers.Here()) car.triggers.Save();
+        if (car.triggers.Here()) { car.triggers.Save(words); flags |= CoreOwnRace; }
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         cuda::core::SaveScripts(scriptsAtHand);
 #endif
@@ -447,6 +495,16 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         ++coreCounts.why[car.why & 15u];
 #endif
         atomicAdd(a.whys + (car.why < CoreWhys ? car.why : 0u), 1u);
+        if (!CoreWide && (flags & CorePartial) != 0u) {   // (it reads whole records)
+            const std::uint32_t *const rest = a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords;
+            constexpr std::uint32_t RaceAt = 2u + offsetof(CudaCandidatePhysicsState, race) / 4u, RaceEnd = RaceAt + sizeof(state.race) / 4u;
+#pragma unroll 1
+            for (std::uint32_t w = 0u; w < 4u * CoreStateQuads; ++w) {
+                if (!CoreOwnWord(w) && ((flags & CoreOwnRace) == 0u || w < RaceAt || w >= RaceEnd)) its[w] = rest[w];
+            }
+            flags &= ~(CorePartial | CoreOwnRace);
+            its[FlagsAt] = its[FlagsAt] & ~(CorePartial | CoreOwnRace);
+        }
         a.resumeWords[lane] = ResumeCold | (last + 1u);
         a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
         has = false;
@@ -467,32 +525,40 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     };
     const auto load = [&]([[maybe_unused]] bool again = false) {   // (again: some ticks were made after the record was written, which do not count)
         tickIndex = firstTick = its[1];
-        MoveCoreState<false>(its, state);
         MoveCoreRest<false>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        // (the quads that are not the car's own, and its race)
+        const bool partial = !CoreWide && (flags & CorePartial) != 0u;
+        const std::uint32_t *const rest = partial ? a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords : its;
+        const std::uint32_t *const race = (flags & CoreOwnRace) != 0u ? its : rest;
+        MoveCoreState<false>(its, state, rest);
         if constexpr (CoreWide) {
             targetDone = (flags & 4u) != 0u;
             windowsMet = flags >> 8u & 0xffffu;
         }
-        if (!CoreScripted && (CoreWide || kind == CudaSearchEvaluatorKind::Distance)) {
-            ResumeRecord<false> whole(its, 1u, 0u, 2u);
-            whole.Transfer(judged);
+        if (!CoreScripted && CoreWide) {
+            CoreRest<false>{its}.template Move<2u, sizeof judged>(judged);
+        } else if (!CoreScripted && kind == CudaSearchEvaluatorKind::Distance) {   // (what else a distance reads is put there when it is measured)
+#if defined(CORE_SAYS_SAMPLES)
+            std::memset(static_cast<void *>(&judged), 0xe7, sizeof judged);
+#endif
+            CoreRest<false>{const_cast<std::uint32_t *>(race)}.template Move<2u + offsetof(CudaCandidatePhysicsState, race) / 4u, sizeof judged.race>(judged.race);
         }
         if constexpr (CoreWide) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
         hasNextEvent = (flags & 1u) != 0u;
         evaluatorReported = (flags & 2u) != 0u;
-        raceCompleted = stateBool(offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted));
+        raceCompleted = stateBool(race + 2u, offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted));
         eventCount = a.eventCounts[slot];
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
-        car.triggers.Reset(words, stride);
+        car.triggers.Reset(race + 2u);
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
 #endif
         has = true;
-        if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && raceCompleted)) cold(tickIndex);
+        if (!stateBool(rest + 2u, offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && raceCompleted)) cold(tickIndex);
     };
     // This tick is not one for the core. Its beginning is gone: the car drives up to there again from its record.
     const auto leaves = [&]() {

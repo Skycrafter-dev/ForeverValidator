@@ -8512,9 +8512,11 @@ struct CudaSearchExecutor::Impl {
 #endif
 
     std::uint32_t SimulationRecordWords() const {
-        return SimulatesStunts()
-                ? SimulationResumeWords<CudaSearchStuntState>()
-                : SimulationResumeWords<CudaCandidatePhysicsState>();
+        // (whole pieces of 16 bytes: the core reads snapshots so)
+        return ((SimulatesStunts()
+                         ? SimulationResumeWords<CudaSearchStuntState>()
+                         : SimulationResumeWords<CudaCandidatePhysicsState>()) +
+                3u) & ~3u;
     }
 
     // Whether a condition or a Custom target reads what is not the run's
