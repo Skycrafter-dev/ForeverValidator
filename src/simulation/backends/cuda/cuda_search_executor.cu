@@ -951,16 +951,6 @@ public:
         // (what was made in step k - 13 ... k - 1, and what is stored for
         // 13 neighbouring words)
         std::uint32_t made[13], kept[13];
-        const auto mixed = [](std::uint32_t value) {
-            return value ^ (value >> 27u);
-        };
-        const auto push = [](std::uint32_t (&window)[13], std::uint32_t last) {
-#pragma unroll
-            for (std::uint32_t index = 0u; index < 12u; ++index) {
-                window[index] = window[index + 1u];
-            }
-            window[12] = last;
-        };
 #pragma unroll
         for (std::uint32_t index = 0u; index < 13u; ++index) {
             made[index] = 0u;
@@ -971,35 +961,35 @@ public:
         // 1371501266.)
         std::uint32_t previous = 1371501266u + 4u;
         State(0u) = previous;
-        push(made, previous);
+        Push(made, previous);
 #pragma unroll 13
         for (std::uint32_t k = 1u; k < 306u; ++k) {
             // (made[2] is 0 before the 11th step)
-            previous = 1664525u * mixed(unchanged ^ (unchanged + made[2]) ^ previous) +
+            previous = 1664525u * Mixed(unchanged ^ (unchanged + made[2]) ^ previous) +
                        k + (k <= 4u ? seeds[k - 1u] : 0u);
             State(k) = previous;
-            push(made, previous);
+            Push(made, previous);
         }
 #pragma unroll 1
         for (std::uint32_t k = 306u; k < 318u; ++k) {
             const std::uint32_t from = k - 306u;
-            push(kept, State(from));
+            Push(kept, State(from));
             const std::uint32_t own =
                     unchanged + kept[12] - from -
                     (from == 0u ? 4u : from <= 4u ? seeds[from - 1u] : 0u) +
                     kept[1];
-            previous = 1664525u * mixed(own ^ (unchanged + made[2]) ^ previous) + k;
+            previous = 1664525u * Mixed(own ^ (unchanged + made[2]) ^ previous) + k;
             State(k) = previous;
-            push(made, previous);
+            Push(made, previous);
         }
 #pragma unroll 13
         for (std::uint32_t k = 318u; k < n; ++k) {
             const std::uint32_t from = k - 306u;
-            push(kept, State(from));
+            Push(kept, State(from));
             const std::uint32_t own = unchanged + kept[12] - from + kept[1];
-            previous = 1664525u * mixed(own ^ (kept[0] + made[2]) ^ previous) + k;
+            previous = 1664525u * Mixed(own ^ (kept[0] + made[2]) ^ previous) + k;
             State(k) = previous;
-            push(made, previous);
+            Push(made, previous);
         }
         // The second one. (kept: the words k + 306 ... k + 318)
 #pragma unroll
@@ -1008,39 +998,39 @@ public:
         }
 #pragma unroll 1
         for (std::uint32_t index = 306u; index < 318u; ++index) {
-            push(kept, State(index));
+            Push(kept, State(index));
         }
 #pragma unroll 13
         for (std::uint32_t k = 0u; k < 306u; ++k) {
-            push(kept, State(k + 318u));
+            Push(kept, State(k + 318u));
             const std::uint32_t own =
                     State(k) + (kept[12] - (k + 318u)) + kept[1];
             const std::uint32_t other =
                     (kept[0] + (k < 11u ? State(k + 613u) : 0u)) ^ made[2];
-            previous = 1566083941u * mixed(own + other + previous) - k;
+            previous = 1566083941u * Mixed(own + other + previous) - k;
             State(k) = previous;
-            push(made, previous);
+            Push(made, previous);
         }
 #pragma unroll 1
         for (std::uint32_t k = 306u; k < 318u; ++k) {
-            push(kept, State(k - 306u));
+            Push(kept, State(k - 306u));
             const std::uint32_t own =
                     (State(k) + (k < 317u ? State(k + 307u) : 0u)) ^
                     (kept[12] + (k - 306u)) ^ (k < 317u ? 0u : kept[1]);
-            previous = 1566083941u * mixed(own + (State(k + 306u) ^ made[2]) + previous) - k;
+            previous = 1566083941u * Mixed(own + (State(k + 306u) ^ made[2]) + previous) - k;
             State(k) = previous;
-            push(made, previous);
+            Push(made, previous);
         }
 #pragma unroll 13
         for (std::uint32_t k = 318u; k < Ahead; ++k) {
-            push(kept, State(k - 306u));
+            Push(kept, State(k - 306u));
             const std::uint32_t own =
                     State(k) ^ (kept[12] + (k - 306u)) ^ kept[1];
             previous = 1566083941u *
-                               mixed(own + (kept[0] ^ made[2]) + previous) -
+                               Mixed(own + (kept[0] ^ made[2]) + previous) -
                        k;
             State(k) = previous;
-            push(made, previous);
+            Push(made, previous);
         }
         // (a number takes the word 397 later: the steps after the first 16
         // numbers' are done if more are asked for)
@@ -1167,14 +1157,41 @@ private:
         return value;
     }
 
-    // A step of the second pass, from the 318th on.
+    // The next steps of the second pass, up to 52 of them.
     __device__ __noinline__ void Extend() {
-        const std::uint32_t k = made_++;
-        const std::uint32_t own = State(k) ^ (State(k - 306u) + (k - 306u)) ^
-                                  State(k - 317u);
-        const std::uint32_t argument =
-                own + (State(k - 318u) ^ State(k - 11u)) + State(k - 1u);
-        State(k) = 1566083941u * (argument ^ (argument >> 27u)) - k;
+        std::uint32_t made[13], kept[13];
+#pragma unroll 1
+        for (std::uint32_t index = 0u; index < 13u; ++index) {
+            made[index] = State(made_ - 13u + index);
+            kept[index] = State(made_ - 319u + index);
+        }
+        const std::uint32_t end = made_ + 52u < 624u ? made_ + 52u : 624u;
+        std::uint32_t previous = made[12];
+#pragma unroll 13
+        for (std::uint32_t k = made_; k < end; ++k) {
+            Push(kept, State(k - 306u));
+            previous = 1566083941u *
+                               Mixed((State(k) ^ (kept[12] + (k - 306u)) ^
+                                      kept[1]) +
+                                     (kept[0] ^ made[2]) + previous) -
+                       k;
+            State(k) = previous;
+            Push(made, previous);
+        }
+        made_ = end;
+    }
+
+    __device__ static std::uint32_t Mixed(std::uint32_t value) {
+        return value ^ (value >> 27u);
+    }
+
+    __device__ static void Push(std::uint32_t (&window)[13],
+                                std::uint32_t last) {
+#pragma unroll
+        for (std::uint32_t index = 0u; index < 12u; ++index) {
+            window[index] = window[index + 1u];
+        }
+        window[12] = last;
     }
 
     // (ahead_: the word at index as it was before)
@@ -5249,16 +5266,14 @@ constexpr std::uint32_t ResumeWords() {
 }
 
 // A candidate's state, all of it.
+// Its stunts come last in the record, so that all else has its place without
+// them too (the core's records).
 template <typename Record>
-__device__ void TransferSearchState(
-        Record &record, CudaCandidatePhysicsState &state) {
-    record.Transfer(state);
-}
+__device__ void TransferSearchStunts(Record &, CudaCandidatePhysicsState &) {}
 
 template <typename Record>
-__device__ void TransferSearchState(
+__device__ void TransferSearchStunts(
         Record &record, CudaSearchStuntState &state) {
-    record.Transfer(static_cast<CudaCandidatePhysicsState &>(state));
     record.Transfer(state.stunts);
     record.Transfer(state.stuntEvents.count);
 }
@@ -5303,7 +5318,7 @@ __device__ void TransferSimulationLoop(
         bool &targetDone,
         experimental::VelocityHold &velocityHold) {
     record.Transfer(tickIndex);
-    TransferSearchState(record, state);
+    record.Transfer(static_cast<CudaCandidatePhysicsState &>(state));
     record.Transfer(inputCursor);
     record.Transfer(nextEvent);
     record.Transfer(controlState);
@@ -5319,6 +5334,7 @@ __device__ void TransferSimulationLoop(
     evaluatorReported = (flags & 2u) != 0u;
     targetDone = (flags & 4u) != 0u;
     windowsMet = (flags >> 8u) & 0xffffu;
+    TransferSearchStunts(record, state);
 }
 
 // CaptureSearchWinnerStateKernel's: its state is the captured one.
@@ -7182,12 +7198,13 @@ struct CudaSearchExecutor::Impl {
         return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
     }
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
-    static bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) {
+    bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) const {
         const std::size_t lanes = CoreLanes(candidates);
         return cold.Allocate(lanes + 8u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
-    static constexpr std::size_t CoreRecordWords() {
-        return (SimulationResumeWords<CudaCandidatePhysicsState>() + 7u) / 8u * 8u;
+    // (with stunts, twice: as the record was saved, and as they are)
+    std::size_t CoreRecordWords() const {
+        return ((SimulatesStunts() ? CoreStuntsNow + CoreStuntWords : SimulationResumeWords<CudaCandidatePhysicsState>()) + 7u) / 8u * 8u;
     }
 
     // Whether the search is one that the core kernel can run, and what that
@@ -7201,14 +7218,14 @@ struct CudaSearchExecutor::Impl {
         };
         if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;
         if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0) return refuse("no slices");
-        if (SimulatesStunts()) return refuse("stunts");
         if (Scripted()) {
+            if (SimulatesStunts()) return refuse("scripts and stunts");
             if (packed.scripts.handlesContacts != 0u) return refuse("scripts that handle contacts");
             if (packed.scripts.changesBlocks != 0u) return refuse("scripts that change blocks");
             if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
-        coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
+        coreWide = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
                 packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive || TemporalWords() != 0u;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
@@ -8386,6 +8403,7 @@ struct CudaSearchExecutor::Impl {
         a.baselineTicks = baselineTicks.Get();
         a.evaluator = evaluator.Get();
         a.distanceBounds = distanceBounds.Get();
+        a.stunts = SimulatesStunts();
         a.condition = condition.Get();
         if (configuration.condition) {
             a.conditionInstructionCount = configuration.condition->plainInstructionCount;
@@ -8495,9 +8513,11 @@ struct CudaSearchExecutor::Impl {
 #endif
 
     std::uint32_t SimulationRecordWords() const {
-        return SimulatesStunts()
-                ? SimulationResumeWords<CudaSearchStuntState>()
-                : SimulationResumeWords<CudaCandidatePhysicsState>();
+        // (whole pieces of 16 bytes: the core reads snapshots so)
+        return ((SimulatesStunts()
+                         ? SimulationResumeWords<CudaSearchStuntState>()
+                         : SimulationResumeWords<CudaCandidatePhysicsState>()) +
+                3u) & ~3u;
     }
 
     // Whether a condition or a Custom target reads what is not the run's
