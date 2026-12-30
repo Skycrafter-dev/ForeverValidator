@@ -165,7 +165,9 @@ struct Lane {
     // is a car; false afterwards if this tick is not one for the core ('why' says why, and the state is worth nothing).
     template <typename Look>
     __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, bool &has, const Look &look) {
-        [[maybe_unused]] const race_scripts::NoRaceScripts scripts{};
+#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        const race_scripts::NoRaceScripts scripts{};
+#endif
         auto &body = state.body;
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
