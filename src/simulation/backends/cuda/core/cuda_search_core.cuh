@@ -684,7 +684,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     std::uint32_t forkAt = UINT32_MAX;   // where it leaves its record to another attempt
     std::uint32_t until = UINT32_MAX;   // the car goes on up to this tick only, which the present kernel has to make
-    bool pauses = false;                // (or for which a block of the map table is not there yet)
+    std::uint32_t pauses = 0u;          // (or one that waits for a later launch: CoreWaited, CoreRefused)
     const auto save = [&]() {
         constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
         std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
@@ -846,11 +846,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
                 nearlist::Depart(near, steps);
-                if (!car.has && !car.waits && take()) { until = UINT32_MAX; pauses = false; load(); }
+                if (!car.has && !car.waits && take()) { until = UINT32_MAX; pauses = 0u; load(); }
             }
             if (car.has && car.left == 0u && tickIndex == until) {
                 if (tickIndex != firstTick) save();
-                if (CoreByTable && pauses) { atomicAdd(a.whys + CoreWaited, 1u); *a.goesOn = 1u; car.has = false; car.waits = true; } else
+                if (CoreByTable && pauses != 0u) { atomicAdd(a.whys + pauses, 1u); *a.goesOn = 1u; car.has = false; car.waits = true; } else
                 cold(tickIndex);
             }
             if (car.has && car.left == 0u && tickIndex >= a.timelineTickCount) finishes();
@@ -889,7 +889,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #endif
                     ) {
                     car.why = 0u;
-                    pauses = false;
+                    pauses = 0u;
                     leaves();
                 } else {
                     car.judging = judges && !car.targetDone && publicTime >= a.evaluationStartTimeMs;
@@ -933,7 +933,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 state.vehicle.contacts.bodyContactNormalSum = {};
             }
         }
-        if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet; leaves(); }
+        if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u; leaves(); }
         if (car.goes && !gone && car.has && car.left == 0u) {   // its tick is over
             ++drove;
 #if defined(CORE_SAYS_SAMPLES)
@@ -1068,7 +1068,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     nearlist::Depart(near, steps);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
-    if (car.has && until != UINT32_MAX && !(CoreByTable && pauses)) cold(until);
+    if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) cold(until);
     if constexpr (CoreByTable) barren = __any_sync(Everyone, drove != 0u) ? 0u : barren + 1u;
     if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
     over = a.limits.ticks != 0u && late();

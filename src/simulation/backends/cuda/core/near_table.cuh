@@ -136,6 +136,9 @@ struct TableSearch : Search {
         const bool known = (most < TooMany << 24u) & (height == height) & ((cells.wheel[0] >> 24u) + (cells.wheel[1] >> 24u) + (cells.wheel[2] >> 24u) + (cells.wheel[3] >> 24u) <= MostWheels);   // (more of the wheels' pieces than there is room for at once: the other way)
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
         if (turn) ++(known ? byTable : byLists);
+#if defined(TABLE_SAYS)
+        if (turn && !known && !cells.waits) std::fprintf(stderr, "REFUSED at %.1f %.1f %.1f, blocks %u %u %u %u %u, names %u %u %u %u, eights %u, table from %.1f %.1f %.1f size %u %u %u\n", t.x, t.y, t.z, block[0], block[1], block[2], block[3], block[4], cells.wheel[0] >> 24u, cells.wheel[1] >> 24u, cells.wheel[2] >> 24u, cells.wheel[3] >> 24u, cells.body >> 24u, m.origin[0], m.origin[1], m.origin[2], m.size[0], m.size[1], m.size[2]);
+#endif
 #endif
         return known;
     }
