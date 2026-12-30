@@ -204,7 +204,8 @@ struct CudaSearchConditionWindow {
 
 inline constexpr std::uint32_t CudaSearchMaximumConditionWindows = 16u;
 // (PhysicsSandboxCudaMaximumPreviousValues)
-inline constexpr std::uint32_t CudaSearchMaximumPreviousValues = 8u;
+inline constexpr std::uint32_t CudaSearchMaximumPreviousValues = 32u;
+inline constexpr std::uint32_t VulkanSearchMaximumPreviousValues = 8u;
 
 struct CudaSearchConditionInstruction {
     CudaSearchConditionOpcode opcode = CudaSearchConditionOpcode::Constant;
@@ -215,7 +216,9 @@ struct CudaSearchConditionInstruction {
 };
 
 inline constexpr std::uint32_t CudaSearchMaximumScriptedObjectives = 16u;
-inline constexpr std::uint32_t CudaSearchMaximumScriptedInstructions = 256u;
+// (a drawn shape takes one a corner and a few)
+inline constexpr std::uint32_t CudaSearchMaximumScriptedInstructions = 2048u;
+inline constexpr std::uint32_t VulkanSearchMaximumScriptedInstructions = 256u;
 inline constexpr std::uint32_t CudaSearchMaximumCustomVolumeVertices = 256u;
 inline constexpr std::uint32_t CudaSearchMaximumDistanceTriangles = 1024u;
 inline constexpr std::uint32_t CudaSearchMaximumDistanceShapes = 16u;
@@ -273,8 +276,9 @@ struct CudaSearchEvaluatorConfiguration {
     std::uint32_t scriptedObjectiveCount = 0u;
     CudaSearchScriptedObjective
             scriptedObjectives[CudaSearchMaximumScriptedObjectives]{};
+    // (Vulkan's shaders read the program here, the others scriptedInstructions)
     CudaSearchConditionInstruction
-            scriptedInstructions[CudaSearchMaximumScriptedInstructions]{};
+            vulkanScriptedInstructions[VulkanSearchMaximumScriptedInstructions]{};
     std::uint32_t customVolumeVertexCount = 0u;
     double customVolumeVertices[CudaSearchMaximumCustomVolumeVertices][2]{};
     // Distance: triggers (map slot or -1 for a finish line, first
@@ -317,11 +321,8 @@ struct CudaSearchEvaluatorConfiguration {
     std::uint32_t conditionWindowCount = 0u;
     std::uint32_t conditionWindowsMetBefore = 0u;
     std::int64_t conditionWindowsEndMs = 0;
-    // The values the programs read as the previous tick left them (the
-    // Previous instructions'): read before each tick's step
-    // (ReadPreviousValues).
-    std::uint32_t previousValueCount = 0u;
-    CudaSearchConditionValue previousValues[CudaSearchMaximumPreviousValues]{};
+    std::uint32_t vulkanPreviousValueCount = 0u;   // (none on Vulkan)
+    CudaSearchConditionValue vulkanPreviousValues[VulkanSearchMaximumPreviousValues]{};
     // Append these host/device-only extensions after the Vulkan layout.
     std::uint32_t carTriggerExpressionCount = 0u;  // full bound range including the distance prefix
     std::int32_t distanceShapeWheels[CudaSearchMaximumDistanceShapes]{}; // -1 for chassis
@@ -339,6 +340,14 @@ struct CudaSearchEvaluatorConfiguration {
     std::uint32_t temporalReads[experimental::kMaximumTemporalPredicates]{};
     // By CudaRaceClipState::car, from 1.
     CudaSearchOtherCar otherCars[MaximumRaceCars - 1u]{};
+    // The values the programs read as the previous tick left them (the
+    // Previous instructions'): read before each tick's step
+    // (ReadPreviousValues).
+    std::uint32_t previousValueCount = 0u;
+    CudaSearchConditionValue previousValues[CudaSearchMaximumPreviousValues]{};
+    // the Custom target's lines, one after the other (scriptedObjectives)
+    CudaSearchConditionInstruction
+            scriptedInstructions[CudaSearchMaximumScriptedInstructions]{};
 };
 
 struct CudaSearchConditionConfiguration {

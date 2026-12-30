@@ -6945,6 +6945,8 @@ PromotePhysicsSandboxCudaSearchSession(
         if (const auto *scripted = std::get_if<
                     PhysicsSandboxCudaScriptedEvaluator>(
                             &configuration.evaluator)) {
+            const std::size_t most = useVulkan ? simulation::VulkanSearchMaximumScriptedInstructions
+                                               : simulation::CudaSearchMaximumScriptedInstructions;
             std::size_t instructionCount = 0u;
             if (scripted->objectives.empty() ||
                 scripted->objectives.size() >
@@ -6957,14 +6959,14 @@ PromotePhysicsSandboxCudaSearchSession(
             for (const auto &objective : scripted->objectives) {
                 instructionCount += objective.instructions.size();
                 if (objective.instructions.empty() ||
-                    instructionCount >
-                            simulation::CudaSearchMaximumScriptedInstructions ||
+                    instructionCount > most ||
                     !std::isfinite(objective.target) ||
                     static_cast<std::uint32_t>(objective.kind) > 2u) {
                     return PhysicsSandboxResult<
                             PhysicsSandboxCudaSearchSession>::Failure(
                             SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                        "scripted GPU target needs valid objectives and at most 256 total instructions"));
+                                        "scripted GPU target needs valid objectives and at most " + std::to_string(most) +
+                                                " total instructions"));
                 }
             }
             if (configuration.incumbent &&
@@ -7198,6 +7200,10 @@ PromotePhysicsSandboxCudaSearchSession(
             return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                     SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                 "car.prev values other than the position, speed and angles are not available on Vulkan"));
+        }
+        if (useVulkan) {
+            std::copy_n(internal.evaluator.scriptedInstructions, simulation::VulkanSearchMaximumScriptedInstructions,
+                        internal.evaluator.vulkanScriptedInstructions);
         }
 
         std::string diagnostic;

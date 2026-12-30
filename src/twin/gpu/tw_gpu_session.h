@@ -134,7 +134,7 @@ struct JudgeConfig {                 // per batch
 struct PreviousTick {
     float position[3], velocity[3], angular[3], quat[4];
     std::uint32_t counters[4];   // lap checkpoints, checkpoint events, laps, finishes
-    double values[8];   // the values the programs read as the previous tick's (CudaSearchMaximumPreviousValues)
+    double values[32];   // the values the programs read as the previous tick's (CudaSearchMaximumPreviousValues)
 };
 constexpr std::size_t kScriptedDoubles = 32u;   // a job's objective scores then metric values (16 each)
 // A candidate's judge without its identity (TickJudge: best sample, reported, evaluation index) and the previous
