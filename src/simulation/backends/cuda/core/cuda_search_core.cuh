@@ -413,11 +413,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     __shared__ nearlist::Block near;
 #else
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
-    __align__(16) __shared__ unsigned char coreNears[sizeof(nearlist::Block) * nearlist::StepWarps];
+    __align__(16) __shared__ unsigned char coreNears[nearlist::SharedBytes];
 #endif
     nearlist::Block &near = reinterpret_cast<nearlist::Block *>(coreNears)[threadIdx.x >> 5u];
 #endif
     nearlist::Steps steps;
+#if FOREVERVALIDATOR_CORE_STEP != 1
+    nearlist::ClearCommon(reinterpret_cast<nearlist::Block *>(coreNears));
+#endif
     constexpr std::uint32_t stride = 1u;   // (of a record's words)
     const std::uint32_t warps = a.order != nullptr ? *a.warps : a.lanes / CoreBlockSize;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;

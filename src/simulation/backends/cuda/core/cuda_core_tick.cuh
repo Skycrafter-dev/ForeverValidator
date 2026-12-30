@@ -96,7 +96,7 @@ struct Lane {
 #endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
-    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn) {
+    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, nl::Steps &steps, bool alive, bool turn) {
         const std::uint32_t thread = nl::WarpLane();
         nl::Back *const back = memory.back + nl::WarpAt();
         const auto &w = state.vehicle.wheels.values;
@@ -113,7 +113,7 @@ struct Lane {
         }
         const bool within = lower.x >= mine.lower.x && lower.y >= mine.lower.y && lower.z >= mine.lower.z && upper.x <= mine.upper.x && upper.y <= mine.upper.y && upper.z <= mine.upper.z;
         bool later = false;
-        if (__any_sync(0xffffffffu, turn && !within)) {
+        const auto makeLists = [&] {
             nl::Mine fresh;
             // All cars that are there, a way ahead; if that is too much for the warp's memory only what is next to the cars that
             // need it now; then half as many cars, those first that were held before, and so on.
@@ -134,11 +134,27 @@ struct Lane {
             if (crowd != 0u && (++tries & 15u) == 0u) --crowd;   // (now and then it tries more again)
             later = turn && attempt >= 2u && rank >= 32u >> (attempt - 1u);
             mine = fresh;
-            // (in step with other warps: they do not wait for this warp's lists, its cars have their contacts in the next round)
-            if constexpr (nl::StepWarps != 1u) if (crowd == 0u) { held = turn ? 1u : 0u; return Later; }
-        }
+        };
+        const bool lists = __any_sync(0xffffffffu, turn && !within);
+        bool room = true;
+        if constexpr (nl::StepWarps != 1u) {
+            // In step with the block's other warps: they do not wait for this one's lists, they find their contacts in the meantime. Its cars have theirs in the next round.
+            const bool kinds = nl::AnyCar && memory.kinds != nullptr;
+            nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
+            if constexpr (nl::AnyCar) search.any = memory.any;
+            search.Together();
+            if (!lists && !kinds) search.Publish(mine, pose, wheelY);
+            search.RunTogether(mine, turn, lower, upper, steps, lists || kinds, [&] {
+                if (lists) { makeLists(); if (crowd == 0u) return; }
+                const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
+                if (kinds) nl::RunKinds(scene, car, memory.kinds, memory.scene.ground, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
+                else nl::RunAlone(scene, car, search.any, memory.scene.ground, block, back, thread, list, turn, where, heights, its[0], its[1]);
+            });
+            if (lists && crowd == 0u) { held = turn ? 1u : 0u; return Later; }
+            room = search.room;
+        } else if (lists) makeLists();
         const bool listed = turn && mine.count != nl::NoList;
-        bool room;
+        if constexpr (nl::StepWarps == 1u) {
         if (nl::AnyCar && memory.kinds != nullptr) {
             const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
             room = nl::RunKinds(scene, car, memory.kinds, memory.scene.ground, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
@@ -149,6 +165,7 @@ struct Lane {
         nl::SyncWarp();
         search.Run(mine, turn, pose, wheelY, lower, upper);
         room = search.room;
+        }
         }
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = listed && room ? ordered : nl::NoList;
@@ -216,14 +233,13 @@ struct Lane {
             }
         }
         nl::SyncWarp();
-        steps.Meet(0u);
-        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has != 0u, left != 0u);
+        nl::Steps::All();
+        const std::uint32_t found = Contacts(scene, itsCar, memory, block, steps, has != 0u, left != 0u);
         if (left != 0u && found == nl::NoList) { left = 0u; has = 0u; }
         const bool answers = left != 0u && held == 0u;
         nl::Touches touches{&block, memory.back + nl::WarpAt(), &itsCar, found};
         touches.triggers = &triggers;
         __syncwarp();
-        steps.Meet(1u);
 #if defined(CORE_CHECK_CONTACTS)
             if (answers) {
                 auto its = std::make_unique<collision::CudaCollisionScratch>();

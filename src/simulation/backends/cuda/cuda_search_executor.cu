@@ -7177,7 +7177,7 @@ struct CudaSearchExecutor::Impl {
     bool gearedDrive = false;   // every car's (force model 6)
     SimulationKernelMetrics coreKernelMetrics;
     std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
-    std::size_t CoreSharedBytes() const { return coreStep > 1u ? coreStep * sizeof(nearlist::Block) : 0u; }
+    std::size_t CoreSharedBytes() const { return coreStep > 1u ? nearlist::SharedBytesOf(coreStep) : 0u; }
     std::unique_ptr<CoreConstants> coreConstants;
     std::uint64_t coreId = 0u;
     std::uint32_t coreRoot = 0u;
@@ -7768,7 +7768,7 @@ struct CudaSearchExecutor::Impl {
             *warpsOfBlock = most <= 16u * CoreBlockSize ? std::max(1u, most / CoreBlockSize) : 1u;
             blockSize = *warpsOfBlock * CoreBlockSize;
             if (*warpsOfBlock > 1u) {
-                sharedBytes = *warpsOfBlock * sizeof(nearlist::Block);
+                sharedBytes = nearlist::SharedBytesOf(*warpsOfBlock);
                 error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sharedBytes));
             }
         }
