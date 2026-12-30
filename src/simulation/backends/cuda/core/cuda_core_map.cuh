@@ -6,15 +6,18 @@ public:
     static constexpr std::uint32_t Batch = 256u, Polls = 3u, FirstRoom = 1024u;
     static constexpr std::size_t MostBytes = std::size_t{512} << 20, MostPlaces = std::size_t{1} << 24;
 
-    // start: where the attempts begin (of a map that is too large for one index, the part round it is taken).
-    bool Make(const void *scene, const nearlist::Built &near, const nearlist::Car &car, const float (&start)[3]) {
-        plan.Prepare(scene, near, car, nullptr);
-        if (!plan.good || Places() > MostPlaces) {
-            double region[6]; const double aside[3] = {800.0, 200.0, 800.0};
-            for (int a = 0; a < 3; ++a) { const double at = std::floor(double(start[a]) / nearlist::BlockSize) * nearlist::BlockSize; region[a] = at - aside[a]; region[3 + a] = at + aside[a]; }
-            plan = nearlist::MapFillPlan{};
-            plan.Prepare(scene, near, car, region);
+    // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
+    bool Make(const void *scene, const nearlist::Built &near, const nearlist::Car &car, const std::vector<GmVec3> &path) {
+        const double aside = path.size() > 1u ? 100.0 : 600.0;
+        double region[6] = {1.0e30, 1.0e30, 1.0e30, -1.0e30, -1.0e30, -1.0e30};
+        for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const double v = a == 0 ? at.x : a == 1 ? at.y : at.z, more = a == 1 ? 60.0 : aside; region[a] = std::min(region[a], v - more); region[3 + a] = std::max(region[3 + a], v + more); }
+        double all = 1.0;
+        for (int a = 0; a < 3; ++a) {
+            if (!(region[a] >= -1.0e6) || !(region[3 + a] <= 1.0e6)) return false;
+            region[a] = std::floor(region[a] / nearlist::BlockSize) * nearlist::BlockSize; region[3 + a] = std::ceil(region[3 + a] / nearlist::BlockSize) * nearlist::BlockSize; all *= (region[3 + a] - region[a]) / nearlist::BlockSize;
         }
+        if (all > double(MostPlaces)) return false;
+        plan.Prepare(scene, near, car, region);
         if (!plan.good || plan.pieces.empty() || plan.pieces.size() >= std::size_t{1} << 23) return false;
         std::size_t available = 0u, total = 0u;
         if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
@@ -38,6 +41,28 @@ public:
         return error == cudaSuccess;
     }
 
+    // Whether it is for this run, too.
+    bool Knows(const std::vector<GmVec3> &path) const {
+        const nearlist::MapTable &t = plan.maker.table;
+        for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const float v = a == 0 ? at.x : a == 1 ? at.y : at.z; if (!(v > t.origin[a] + 20.0f && v < t.origin[a] + nearlist::BlockSize * static_cast<float>(t.size[a]) - 20.0f)) return false; }
+        return true;
+    }
+    // The blocks that such a run goes through.
+    bool Fill(const std::vector<GmVec3> &path) {
+        const nearlist::MapTable &t = plan.maker.table;
+        std::vector<std::uint32_t> places;
+        for (std::size_t i = 0u; i < path.size(); ++i) for (std::uint32_t between = 0u; between < 4u; ++between) {
+            const GmVec3 &from = path[i], &to = path[std::min(i + 1u, path.size() - 1u)]; const float part = 0.25f * static_cast<float>(between);
+            const float v[3] = {from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part, from.z + (to.z - from.z) * part};
+            for (std::uint32_t side = 0u; side < 8u; ++side) {
+                std::uint32_t at[3]; bool in = true;
+                for (std::uint32_t a = 0u; a < 3u; ++a) { const float place = std::floor((v[a] - t.origin[a]) / nearlist::BlockSize - 0.5f) + static_cast<float>(side >> a & 1u); in = in && place > 0.0f && place + 1.0f < static_cast<float>(t.size[a]); at[a] = in ? static_cast<std::uint32_t>(place) : 0u; }
+                if (in) places.push_back(at[0] + t.size[0] * (at[1] + t.size[1] * at[2]));
+            }
+        }
+        if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+        return error == cudaSuccess;
+    }
     // Another session has it now.
     bool Begin() {
         for (Poll &poll : polls) poll.waits = false;
@@ -193,10 +218,14 @@ public:
 
     // make(map): fills a new one, false if there can be none.
     template <typename Maker>
-    void Take(const Key &key, Maker &&make) {
+    void Take(const Key &key, const std::vector<GmVec3> &path, Maker &&make) {
         const std::lock_guard<std::mutex> lock(Mutex());
         std::vector<One> &all = All();
-        for (One &one : all) if (one.key == key) { if (!one.busy && one.map != nullptr) { if (one.map->Begin()) { one.busy = true; mine = one.map.get(); } else one.map.reset(); } return; }
+        for (One &one : all) if (one.key == key) {
+            if (!one.busy && one.map != nullptr && !one.map->Knows(path)) break;   // (made anew)
+            if (!one.busy && one.map != nullptr) { if (one.map->Begin()) { one.busy = true; mine = one.map.get(); } else one.map.reset(); }
+            return;
+        }
         all.erase(std::remove_if(all.begin(), all.end(), [](const One &one) { return !one.busy; }), all.end());
         std::unique_ptr<CoreMap> map = std::make_unique<CoreMap>();
         if (!make(*map)) { map.reset(); static_cast<void>(cudaGetLastError()); }

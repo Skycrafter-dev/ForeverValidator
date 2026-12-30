@@ -7473,17 +7473,26 @@ struct CudaSearchExecutor::Impl {
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
+    // Where the baseline goes: from its snapshots, if there are any.
+    std::vector<GmVec3> BaselinePath() const {
+        std::vector<GmVec3> path{configuration.branchState.body.current.position};
+        for (std::uint32_t record = 1u; record < snapshotCount; ++record) {
+            GmVec3 at{};
+            if (cudaMemcpy(&at, snapshotWords.Get() + record * std::size_t{SimulationRecordWords()} + 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u, sizeof at, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+            path.push_back(at);
+        }
+        return path;
+    }
     // The table for a launch: made or taken over at a session's first one, when its own memory is all there.
     void PrepareCoreMap(nearlist::Scene &scene) {
         if (coreMapSource != nullptr) {
             const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
             const auto began = std::chrono::steady_clock::now();
-            coreMap.Take(source->key, [&](CoreMap &map) {
-                const GmVec3 &start = configuration.branchState.body.current.position;
-                return map.Make(source->scene.data(), source->built, coreConstants->car, {start.x, start.y, start.z});
-            });
+            const std::vector<GmVec3> path = BaselinePath();
+            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->scene.data(), source->built, coreConstants->car, path); });
+            if (coreMap.Get() != nullptr && !coreMap.Get()->Fill(path)) coreMap.Give(true);
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
-                std::fprintf(stderr, "map table: %s after %.1f ms\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+                std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);
             }
         }
         if (coreMap.Get() == nullptr) return;
