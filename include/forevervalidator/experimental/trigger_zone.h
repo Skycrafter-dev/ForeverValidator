@@ -14,6 +14,8 @@
 //   box:   its lowest corner, its highest corner
 //   shape: its origin, (its depth, 0, 0), then its corners in its plane from
 //          the origin, two numbers each, packed three numbers to an instruction
+//   turned box: its lowest and its highest corner from its center along its own
+//          axes, its center, then its x, y and z axes (unit vectors)
 
 #include <cmath>
 #include <cstdint>
@@ -29,12 +31,13 @@ namespace forevervalidator::experimental::trigger_zone {
 inline constexpr std::uint32_t kBox = 0u;
 // A shape in the xy, xz or yz plane: kShape plus 0, 1 or 2.
 inline constexpr std::uint32_t kShape = 1u;
+inline constexpr std::uint32_t kTurnedBox = 4u;
 inline constexpr std::uint32_t kMaximumCorners = 256u;
 // The ticks a program is judged on.
 inline constexpr double kTickMs = 10.0;
 
 FV_TRIGGER_ZONE_HD constexpr std::uint32_t DataInstructions(std::uint32_t kind, std::uint32_t corners) {
-    return kind == kBox ? 2u : 2u + (2u * corners + 2u) / 3u;
+    return kind == kBox ? 2u : kind == kTurnedBox ? 6u : 2u + (2u * corners + 2u) / 3u;
 }
 
 struct Point {
@@ -125,6 +128,20 @@ FV_TRIGGER_ZONE_HD inline Point Between(Point from, Point to, double fraction) {
             from.z + (to.z - from.z) * fraction};
 }
 
+// A point as a box sees it: along a turned one's own axes from its center.
+template<class Instruction>
+FV_TRIGGER_ZONE_HD inline Point InBox(const Instruction *zone, Point p) {
+    if (zone->x != static_cast<double>(kTurnedBox)) return p;
+    const double x = p.x - zone[3].x, y = p.y - zone[3].y, z = p.z - zone[3].z;
+    return {(x * zone[4].x + y * zone[4].y) + z * zone[4].z, (x * zone[5].x + y * zone[5].y) + z * zone[5].z,
+            (x * zone[6].x + y * zone[6].y) + z * zone[6].z};
+}
+
+template<class Instruction>
+FV_TRIGGER_ZONE_HD inline bool IsBox(const Instruction *zone) {
+    return zone->x == static_cast<double>(kBox) || zone->x == static_cast<double>(kTurnedBox);
+}
+
 FV_TRIGGER_ZONE_HD inline double Along(Point p, int axis) { return axis == 0 ? p.x : axis == 1 ? p.y : p.z; }
 
 // Where the step from `from` first meets the box (`from` is outside it).
@@ -189,7 +206,8 @@ FV_TRIGGER_ZONE_HD inline double NextCrossing(const Instruction *zone, Flat a, F
 
 template<class Instruction>
 FV_TRIGGER_ZONE_HD inline bool Contains(const Instruction *zone, Point p) {
-    if (zone->x == static_cast<double>(kBox)) {
+    if (detail::IsBox(zone)) {
+        p = detail::InBox(zone, p);
         return p.x >= zone[1].x && p.x <= zone[2].x && p.y >= zone[1].y && p.y <= zone[2].y &&
                p.z >= zone[1].z && p.z <= zone[2].z;
     }
@@ -201,7 +219,8 @@ FV_TRIGGER_ZONE_HD inline bool Contains(const Instruction *zone, Point p) {
 template<class Instruction>
 FV_TRIGGER_ZONE_HD inline double Distance(const Instruction *zone, Point p) {
     using namespace detail;
-    if (zone->x == static_cast<double>(kBox)) {
+    if (IsBox(zone)) {
+        p = InBox(zone, p);
         const double dx = AxisGap(p.x, zone[1].x, zone[2].x);
         const double dy = AxisGap(p.y, zone[1].y, zone[2].y);
         const double dz = AxisGap(p.z, zone[1].z, zone[2].z);
@@ -227,7 +246,7 @@ template<class Instruction>
 FV_TRIGGER_ZONE_HD inline bool Enters(const Instruction *zone, Point from, Point to, double *fraction) {
     using namespace detail;
     if (Contains(zone, from)) return false;
-    if (zone->x == static_cast<double>(kBox)) return BoxEntry(zone, from, to, fraction);
+    if (IsBox(zone)) return BoxEntry(zone, InBox(zone, from), InBox(zone, to), fraction);
     const Flat a = Project(zone, from), b = Project(zone, to);
     if (Larger(a.normal, b.normal) < 0.0 || Smaller(a.normal, b.normal) > zone[2].x) return false;
     // (most ticks are nowhere near it)
@@ -268,7 +287,7 @@ bool Whole(const Instruction *instructions, std::uint32_t count, const IsUse &is
                 static_cast<std::uint32_t>(instructions[i - back].value) != 0u) return false;
             continue;
         }
-        const bool box = use.x == static_cast<double>(kBox) && use.y == 0.0;
+        const bool box = (use.x == static_cast<double>(kBox) || use.x == static_cast<double>(kTurnedBox)) && use.y == 0.0;
         const bool shape = (use.x == kShape || use.x == kShape + 1u || use.x == kShape + 2u) && use.y >= 3.0 &&
                 use.y <= kMaximumCorners && use.y == static_cast<double>(static_cast<std::uint32_t>(use.y));
         if (!box && !shape) return false;
