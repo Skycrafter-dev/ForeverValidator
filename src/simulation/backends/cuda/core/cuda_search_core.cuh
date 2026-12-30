@@ -71,6 +71,7 @@ template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQua
 template <std::uint32_t K> struct CoreOwnMask { static constexpr std::uint64_t Bits = CoreOwnBits(64u * K); };
 // In a record's flags: what is not its own is in its snapshot; its race is its own though.
 constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
+constexpr std::uint32_t CoreForked = 32u;   // (the record is another attempt's up to here: GoOnFromFork)
 
 #if defined(CORE_SAYS_SAMPLES)
 // The stand-in for a card on the processor: what lies in an object before a part of it is loaded. Two runs with other values there (FOREVERVALIDATOR_CORE_FILL)
@@ -310,6 +311,77 @@ __device__ __noinline__ void CopyHistory(const CoreArguments &a, std::uint32_t s
     for (std::uint32_t i = 0u; i < a.temporalStride / 2u; ++i) to[i] = from[i];
 }
 
+// The inputs of a candidate that begins with another's record, as if it had driven up to there itself.
+__device__ __noinline__ bool TakeOwnInputs(
+        const CoreArguments &a, std::uint32_t slot, std::uint32_t tickIndex, CandidateInputCursor &inputCursor, CudaSearchInputEvent &nextEvent, DeviceControlState &controlState, DeviceSample &localBest) {
+    const std::uint32_t eventCount = a.eventCounts[slot];
+    bool hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
+    if (tickIndex == 0u) return hasNextEvent;
+    const std::int64_t doneTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex) * a.tickDurationMs - a.mutableFromTimeMs;
+    // (its inputs so far move the car as the other's, but need not be the same ones: what is held under them shows later)
+    controlState = *a.mutableBoundaryControls;
+    while (hasNextEvent && nextEvent.timeMs <= doneTime) {
+        ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);
+        hasNextEvent = inputCursor.Next(&nextEvent);
+    }
+    if (localBest.valid) {
+        localBest.candidateId = a.firstCandidateId + slot;
+        localBest.candidateSlot = slot;
+        localBest.eventCount = eventCount;
+        localBest.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + localBest.evaluationTick;
+        localBest.mutation = true;
+    }
+    return hasNextEvent;
+}
+__device__ __forceinline__ CandidateInputCursor OwnInputs(const CoreArguments &a, std::uint32_t slot) {
+    return CandidateInputCursor(
+            a.baselineInputs, a.baselineInputCount, a.candidateEvents == nullptr ? nullptr : a.candidateEvents + static_cast<std::uint64_t>(slot) * a.eventCapacity,
+            a.candidateInputValues, a.compactInputOffsets, a.compactRandomSteeringPipeline, a.compactEditPipeline, a.sparseMutationPipeline,
+            a.candidateEdits, a.sparseCandidateEvents, a.eventCounts[slot], slot, a.candidateCount);
+}
+
+// The tick in which the car at hand is next to leave its record to another attempt.
+__device__ __forceinline__ std::uint32_t NextFork(const CoreArguments &a, std::uint32_t slot) {
+    const std::uint32_t next = a.firstForks[slot];
+    if (next >= a.candidateCount) return UINT32_MAX;
+    const std::uint64_t fork = a.forks[next];
+    return fork >> (ForkSlotBits + ForkTickBits) == slot ? static_cast<std::uint32_t>(fork >> ForkSlotBits) & ((1u << ForkTickBits) - 1u) : UINT32_MAX;
+}
+// Leaves the record, which is as the car is now, to those that do something else from this tick on.
+__device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, const std::uint32_t *its, std::uint32_t slot, std::uint32_t tickIndex, std::uint32_t flagsAt) {
+    std::uint32_t next = NextFork(a, slot);
+    while (next == tickIndex) {
+        const std::uint32_t fork = a.firstForks[slot]++, lane = a.lanes - 1u - fork, other = static_cast<std::uint32_t>(a.forks[fork]) & ((1u << ForkSlotBits) - 1u);
+        std::uint32_t *const to = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane);
+#pragma unroll 8
+        for (std::uint32_t q = 0u; q < a.recordWords / 4u; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(its)[q];
+        to[flagsAt] |= CoreForked;
+        if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[other] = FinishCheckpointInvalidTick;
+        a.drivers[other] = other;
+        a.driving[other] = true;
+        __threadfence();
+        *reinterpret_cast<volatile std::uint32_t *>(a.resumeWords + lane) = ResumePaused;
+        *a.goesOn = 1u;
+        next = NextFork(a, slot);
+    }
+    return next;
+}
+// The first turn of such an attempt.
+__device__ __noinline__ void GoOnFromFork(const CoreArguments &a, std::uint32_t *its, std::uint32_t slot) {
+    CandidateInputCursor before = OwnInputs(a, slot), inputCursor = before;
+    CudaSearchInputEvent nextEvent{};
+    DeviceControlState controlState;
+    DeviceSample localBest;
+    experimental::VelocityHold velocityHold;
+    std::uint32_t evaluationIndex = 0u, flags = 0u;
+    MoveCoreRest<false, true>(its, before, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+    nextEvent = CudaSearchInputEvent{};
+    const bool hasNextEvent = TakeOwnInputs(a, slot, its[1], inputCursor, nextEvent, controlState, localBest);
+    its[2u + offsetof(CudaCandidatePhysicsState, candidateId) / 4u] = static_cast<std::uint32_t>(a.firstCandidateId + slot);
+    flags = (flags & ~(1u | CoreForked)) | (hasNextEvent ? 1u : 0u);
+    MoveCoreRest<true, true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+}
+
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
 __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
@@ -319,7 +391,6 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         return false;
     }
     constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>();
-    const std::uint32_t eventCount = a.eventCounts[slot];
     const std::uint64_t candidateId = a.firstCandidateId + slot;
     std::uint32_t *const to = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane);
     const std::uint32_t snapshot = a.snapshots.count == 0u ? 0u : a.snapshots.At(slot);
@@ -351,10 +422,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     }
     to[1] = tickIndex;
     to[2u + offsetof(CudaCandidatePhysicsState, candidateId) / 4u] = static_cast<std::uint32_t>(candidateId);
-    CandidateInputCursor inputCursor(
-            a.baselineInputs, a.baselineInputCount, a.candidateEvents == nullptr ? nullptr : a.candidateEvents + static_cast<std::uint64_t>(slot) * a.eventCapacity,
-            a.candidateInputValues, a.compactInputOffsets, a.compactRandomSteeringPipeline, a.compactEditPipeline, a.sparseMutationPipeline,
-            a.candidateEdits, a.sparseCandidateEvents, eventCount, slot, a.candidateCount);
+    CandidateInputCursor inputCursor = OwnInputs(a, slot);
     CudaSearchInputEvent nextEvent{};
     DeviceControlState controlState = *a.mutableBoundaryControls;
     DeviceSample localBest;
@@ -364,23 +432,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         CandidateInputCursor its = inputCursor;
         MoveCoreRest<false, true>(const_cast<std::uint32_t *>(there), its, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     }
-    bool hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
-    if (snapshot != 0u) {
-        const std::int64_t doneTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex) * a.tickDurationMs - a.mutableFromTimeMs;
-        // (its inputs so far move the car as the baseline's, but need not be the same ones: what is held under them shows later)
-        controlState = *a.mutableBoundaryControls;
-        while (hasNextEvent && nextEvent.timeMs <= doneTime) {
-            ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);
-            hasNextEvent = inputCursor.Next(&nextEvent);
-        }
-        if (localBest.valid) {
-            localBest.candidateId = candidateId;
-            localBest.candidateSlot = slot;
-            localBest.eventCount = eventCount;
-            localBest.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + localBest.evaluationTick;
-            localBest.mutation = true;
-        }
-    }
+    const bool hasNextEvent = TakeOwnInputs(a, slot, tickIndex, inputCursor, nextEvent, controlState, localBest);
     flags = (flags & ~1u) | (hasNextEvent ? 1u : 0u) | (!CoreWide && snapshot != 0u ? CorePartial : 0u);
     MoveCoreRest<true, true>(to, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     if (CoreWide && a.stunts) {
@@ -521,6 +573,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const auto finishes = [&]() {
         if (CoreWide && windowCount != 0u && !ConditionWindowsMet(*a.evaluator, windowsMet)) ends(DeviceSample{}); else ends(localBest);
     };
+    std::uint32_t forkAt = UINT32_MAX;   // where it leaves its record to another attempt
     std::uint32_t until = UINT32_MAX;   // the car goes on up to this tick only, which the present kernel has to make
     const auto save = [&]() {
         constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
@@ -563,11 +616,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     };
     // The batch's next attempt, into this lane's record.
     const auto take = [&]() -> bool {
-        while (!empty) {
+        while (!empty) {   // (one that begins with another's record has its lane)
             const std::uint32_t next = *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? atomicAdd(a.taken, 1u) : UINT32_MAX;
             if (next >= a.candidateCount) { empty = true; break; }
             slot = a.snapshots.count == 0u ? next : a.snapshots.order[next];
-            if (!a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot, lastImprovingTimeMs)) continue;
+            if ((a.parents != nullptr && a.parents[slot] != UINT32_MAX) || !a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot, lastImprovingTimeMs)) continue;
             a.who[lane] = slot;
             a.resumeWords[lane] = ResumePaused;
             return true;
@@ -614,6 +667,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         eventCount = a.eventCounts[slot];
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
+        forkAt = a.forks != nullptr ? NextFork(a, slot) : UINT32_MAX;
         car.triggers.Reset(race + 2u);
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
@@ -636,6 +690,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     {
         const std::uint32_t progress = a.resumeWords[lane];
         const bool waited = IsCold(progress), paused = progress == ResumePaused;
+        if (a.forks != nullptr) {
+            if (paused && (its[FlagsAt] & CoreForked) != 0u) GoOnFromFork(a, its, a.who[lane]);
+            if (progress == ResumeLater) car.waits = true;   // (it is another attempt's)
+        }
         if (*reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u) {
             // (what each had found so far)
             slot = a.who[lane];
@@ -677,6 +735,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             if (car.has && car.left == 0u && tickIndex >= a.timelineTickCount) finishes();
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
             if (car.has && !car.targetDone && car.left == 0u && tickIndex != 0u && static_cast<double>(publicTime - a.tickDurationMs) >= lastImprovingTimeMs) ends(DeviceSample{});
+            if (car.has && car.left == 0u && tickIndex == forkAt) {
+                if (tickIndex != firstTick) { save(); firstTick = tickIndex; }
+                forkAt = LeaveToOthers(a, its, slot, tickIndex, FlagsAt);
+            }
             const bool ready = car.has && car.left == 0u;
             bool begins = __any_sync(Everyone, ready);
             if (begins) {

@@ -9,8 +9,8 @@
 namespace forevervalidator::simulation::cuda::carorder {
 constexpr std::uint32_t SideBits = 8u, HeightBits = 2u, Cells = 1u << (2u * SideBits + HeightBits), ScratchWords = Cells + 1024u + 9u, BlockSize = 256u;
 struct Box { int low[3], high[3]; };   // in 1/16 m, as whole numbers: their least and most need no loop
-// The records: word 0 of record r at words[r], its word w at words[lanes + r * recordWords + w] (CoreRecordAt). Word 0: 0: a car that goes on; WaitingBit | tick: it waits for the other kernel; otherwise empty.
-constexpr std::uint32_t WaitingBit = 0x40000000u, WaitingMask = 0xc0000000u, WaitingCell = Cells - 3u, EmptyCell = Cells - 2u, AheadCell = Cells - 1u, TicksOfBin = 20u;
+// The records: word 0 of record r at words[r], its word w at words[lanes + r * recordWords + w] (CoreRecordAt). Word 0: 0: a car that goes on; WaitingBit | tick: it waits for the other kernel; LaterWord: not yet there; otherwise empty.
+constexpr std::uint32_t WaitingBit = 0x40000000u, WaitingMask = 0xc0000000u, WaitingCell = Cells - 3u, EmptyCell = Cells - 2u, AheadCell = Cells - 1u, TicksOfBin = 20u, LaterWord = 3u;
 // A round of turns, as counts on the GPU: the warps that had theirs; whether a car goes on after its turn; the cars that wait for
 // the other kernel; the rounds so far; the warps that this round has.
 struct Round {
@@ -78,7 +78,7 @@ __global__ inline void LastKernel(View v) {
 }
 // Hilbert's curve over the two widest ways, the third below it.
 __device__ __forceinline__ std::uint32_t CellOf(const View &v, std::uint32_t lane) {
-    if (const std::uint32_t its = v.words[lane]; its != 0u) return (its & WaitingMask) == WaitingBit ? WaitingCell : EmptyCell;
+    if (const std::uint32_t its = v.words[lane]; its != 0u) return (its & WaitingMask) == WaitingBit ? WaitingCell : its == LaterWord ? AheadCell : EmptyCell;
     if (v.Bin(lane) > *v.lastBin) return AheadCell;
     const Box box = *v.box;
     // The narrowest way gets the few bits below the curve: the height on most maps, not on all.
@@ -172,11 +172,12 @@ inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lane
     const auto tick = [&](std::uint32_t r) { return words[lanes + static_cast<std::size_t>(r) * recordWords + 1u]; };
     for (std::uint32_t i = 0u; i < lanes; ++i) if (words[i] == 0u) ticks.push_back(tick(i));
     std::sort(ticks.begin(), ticks.end());
-    const std::uint32_t last = ticks.size() > target ? ticks[target] : UINT32_MAX, cars = static_cast<std::uint32_t>(std::count_if(ticks.begin(), ticks.end(), [&](std::uint32_t t) { return t <= last; })), waiting = static_cast<std::uint32_t>(std::count_if(words, words + lanes, [](std::uint32_t w) { return (w & WaitingMask) == WaitingBit; }));
-    *round.warps = std::min(((*taken < attempts ? lanes - (static_cast<std::uint32_t>(ticks.size()) - cars) : cars + waiting) + 31u) / 32u, lanes / 32u);
+    const std::uint32_t last = ticks.size() > target ? ticks[target] : UINT32_MAX, cars = static_cast<std::uint32_t>(std::count_if(ticks.begin(), ticks.end(), [&](std::uint32_t t) { return t <= last; })), waiting = static_cast<std::uint32_t>(std::count_if(words, words + lanes, [](std::uint32_t w) { return (w & WaitingMask) == WaitingBit; })),
+                        later = static_cast<std::uint32_t>(std::count(words, words + lanes, LaterWord));
+    *round.warps = std::min(((*taken < attempts ? lanes - later - (static_cast<std::uint32_t>(ticks.size()) - cars) : cars + waiting) + 31u) / 32u, lanes / 32u);
     if (cars < ticks.size()) *round.goesOn = 1u;
     static std::uint32_t turn = 0u; ++turn;
-    const auto key = [&](std::uint32_t r) { const std::uint32_t w = words[r]; return w == 0u ? (tick(r) <= last ? 0u : 3u) : (w & WaitingMask) == WaitingBit ? 1u : 2u; };
+    const auto key = [&](std::uint32_t r) { const std::uint32_t w = words[r]; return w == 0u ? (tick(r) <= last ? 0u : 3u) : (w & WaitingMask) == WaitingBit ? 1u : w == LaterWord ? 3u : 2u; };
     for (std::uint32_t i = 0u; i < lanes; ++i) order[i] = i;
     std::sort(order, order + lanes, [&](std::uint32_t a, std::uint32_t b) { return key(a) != key(b) ? key(a) < key(b) : (a * 2654435761u + turn) % 1021u < (b * 2654435761u + turn) % 1021u; });
     return cudaSuccess;

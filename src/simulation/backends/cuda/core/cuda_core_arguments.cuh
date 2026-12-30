@@ -10,6 +10,10 @@ constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) 
 constexpr std::uint32_t CoreStuntsAt = SimulationResumeWords<CudaCandidatePhysicsState>(), CoreStuntWords = ResumeWords<CudaStuntState>() + 1u;
 constexpr std::uint32_t CoreStuntsNow = (CoreStuntsAt + CoreStuntWords + 7u) / 8u * 8u;
 
+// A candidate's word 0 as long as another one drives its beginning.
+constexpr std::uint32_t ResumeLater = 3u;
+constexpr std::uint32_t ForkSlotBits = 20u, ForkTickBits = 24u;
+
 constexpr std::uint32_t CoreBlockSize = 32u;
 constexpr std::uint32_t CoreWhys = 8u;
 
@@ -122,6 +126,13 @@ struct CoreArguments {
     // the cars that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;
     std::uint32_t *goesOn;   // set when the core itself has more to do; behind it the rounds of turns so far
+    // Attempts that begin with another's record, in the tick from which they do something else (SharedBeginnings; none: null). forks: the leaving car's
+    // number, the tick and the other's number (ForkSlotBits, ForkTickBits), sorted; fork k's lane is the k-th from the last, with ResumeLater in its word 0.
+    const std::uint64_t *forks;
+    std::uint32_t *firstForks;   // for each attempt: its next one
+    const std::uint32_t *parents;   // (none: UINT32_MAX)
+    std::uint32_t *drivers;
+    bool *driving;
     std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (cuda_core_tick.cuh: why)
 };
 static_assert(sizeof(CoreArguments) <= 4096u);
