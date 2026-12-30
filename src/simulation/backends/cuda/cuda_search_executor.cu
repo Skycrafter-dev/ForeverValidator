@@ -61,7 +61,7 @@
 #if FOREVERVALIDATOR_SEARCH_CORE
 // The most cars that are under way at once (about 5 KB each).
 #if !defined(FOREVERVALIDATOR_CORE_CARS)
-#define FOREVERVALIDATOR_CORE_CARS (1u << 18u)
+#define FOREVERVALIDATOR_CORE_CARS (1u << 17u)
 #endif
 #include "simulation/backends/cuda/core/cuda_core_kernel.h"
 #include "simulation/backends/cuda/core/cuda_core_tick.cuh"
@@ -7063,13 +7063,13 @@ const void *CudaScriptWinnerKernel() {
 // best does not improve on a later one: a batch's answer is the same whether
 // it was run ahead or not. (Only the reported times differ.)
 #if !defined(FOREVERVALIDATOR_SEARCH_AHEAD)
-#define FOREVERVALIDATOR_SEARCH_AHEAD 131072   // attempts in one run at most (0: never ahead)
+#define FOREVERVALIDATOR_SEARCH_AHEAD 262144   // attempts in one run at most (0: never ahead)
 #endif
 struct SearchAhead {
     // Batches of one size, one after the other, before any is run ahead: a
     // caller that tries sizes out measures each for itself.
     static constexpr std::uint32_t SettledAfter = 8u;
-    static constexpr double LongestMilliseconds = 400.0;
+    static constexpr double LongestMilliseconds = 1000.0;
     static constexpr double LeastGain = 1.08;
 
     // The run at hand: attempts first.. in slots 0..slots-1.
@@ -7127,7 +7127,7 @@ struct SearchAhead {
         const bool follows = size == count && from == next;
         if (!follows || (alike < SettledAfter && Settled().load(std::memory_order_relaxed) != count) || mostSlots / 2u < count) return count;
         // What a promotion drops is never much more than what was gone through since the last.
-        const std::uint32_t growth = lastMilliseconds < 0.4 * LongestMilliseconds ? 4u : 2u;
+        const std::uint32_t growth = lastMilliseconds < 0.15 * LongestMilliseconds ? 4u : 2u;
         std::uint64_t slots = std::min<std::uint64_t>(mostSlots, since * (growth - 1u));
         if (lastSlots != 0u) slots = std::min<std::uint64_t>(slots, std::uint64_t{lastSlots} * growth);
         if (stretch > since) slots = std::min(slots, stretch - since);
@@ -7166,6 +7166,7 @@ struct CudaSearchExecutor::Impl {
     std::uint64_t residentBytes = 0u;
     std::uint64_t winnerSelectionBytes = 0u;
     std::uint64_t bytesPerCandidate = 0u;
+    std::uint64_t bytesPerSlot = 0u, bytesPerMade = 0u;   // (its parts: what every candidate needs, and those made at once)
     std::uint64_t initialUploadBytes = 0u;
     bool baselineEvaluated = false;
     bool baselineInputsCanonical = false;
@@ -7568,6 +7569,9 @@ struct CudaSearchExecutor::Impl {
                 scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
+        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes();
+        bytesPerMade = making / GenerationWorkers(configuration.maximumBatchSize) + 1u;
+        bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
 
     // The scratch memory of one lane; a lane alone holds a whole tile's.
@@ -7963,7 +7967,7 @@ struct CudaSearchExecutor::Impl {
 
     // Device memory for so many attempts, about.
     std::uint64_t BatchBytes(std::uint32_t candidateCount) const {
-        std::uint64_t bytes = std::uint64_t{candidateCount} * bytesPerCandidate + std::uint64_t{ScratchLanes(candidateCount)} * LaneBytes(collisionShapeCount);
+        std::uint64_t bytes = std::uint64_t{candidateCount} * bytesPerSlot + std::uint64_t{GenerationWorkers(candidateCount)} * bytesPerMade + std::uint64_t{ScratchLanes(candidateCount)} * LaneBytes(collisionShapeCount);
 #if FOREVERVALIDATOR_SEARCH_CORE
         if (usesCore) bytes += CoreLanes(candidateCount) * (CoreRecordWords() + 4u) * sizeof(std::uint32_t);
 #endif
@@ -8060,6 +8064,7 @@ struct CudaSearchExecutor::Impl {
         const std::size_t candidates = candidateCount;
         const std::size_t eventSlots =
                 static_cast<std::size_t>(eventSlots64);
+        const std::size_t scratchSlots = static_cast<std::size_t>(GenerationWorkers(candidateCount)) * configuration.maximumEventCount;
         const std::size_t compactValueSlots =
                 static_cast<std::size_t>(compactValueSlots64);
         const std::size_t winnerSlots =
@@ -8161,11 +8166,11 @@ struct CudaSearchExecutor::Impl {
             !nextSparseReferences.Allocate(
                     sparseMutationPipeline ? eventSlots : 0u) ||
             !nextSparseSnapshotReferences.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? scratchSlots : 0u) ||
             !nextSparseEdits.Allocate(
                     sparseMutationPipeline ? eventSlots : 0u) ||
             !nextSparseScratchEdits.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? scratchSlots : 0u) ||
             !nextEditBacking.Allocate(
                     editStorageAliasesTemporary
                             ? 0u : nextEditStorageBytes) ||
@@ -8360,7 +8365,7 @@ struct CudaSearchExecutor::Impl {
 
     // How many candidates are made at a time.
     static std::uint32_t GenerationWorkers(std::uint32_t candidates) {
-        return std::min(candidates, 16384u);
+        return sparse_events::ScratchStride(candidates);
     }
 
     // The launches that make a batch's candidates.
@@ -10447,6 +10452,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         }
         const std::size_t eventSlots =
                 static_cast<std::size_t>(candidateEvents);
+        const std::size_t scratchSlots = static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
         const std::size_t winnerSampleSlots =
                 static_cast<std::size_t>(winnerSampleCount);
         // (the counts above are those of a lane for every candidate)
@@ -10567,11 +10573,11 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->sparseReferences.Allocate(
                     impl->sparseMutationPipeline ? eventSlots : 0u) ||
             !impl->sparseSnapshotReferences.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
             !impl->sparseEdits.Allocate(
                     impl->sparseMutationPipeline ? eventSlots : 0u) ||
             !impl->sparseScratchEdits.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
             !impl->editBacking.Allocate(
                     impl->editStorageAliasesTemporary
                             ? 0u

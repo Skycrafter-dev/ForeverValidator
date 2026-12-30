@@ -39,6 +39,25 @@ FOREVERVALIDATOR_SPARSE_HD inline std::uint64_t Offset(
             candidate;
 }
 
+// The snapshot and the scratch edits serve a candidate only while it is made:
+// they are there for so many candidates, that many made side by side at most.
+constexpr std::uint32_t MadeAtOnce = 16384u;   // (a power of two)
+static_assert((MadeAtOnce & (MadeAtOnce - 1u)) == 0u);
+
+FOREVERVALIDATOR_SPARSE_HD inline std::uint32_t ScratchStride(
+        std::uint32_t candidateStride) {
+    return candidateStride < MadeAtOnce ? candidateStride : MadeAtOnce;
+}
+
+FOREVERVALIDATOR_SPARSE_HD inline std::uint64_t ScratchOffset(
+        const Storage &storage,
+        std::uint32_t candidate,
+        std::uint32_t ordinal) {
+    return static_cast<std::uint64_t>(ordinal) *
+                    ScratchStride(storage.candidateStride) +
+            (candidate & (MadeAtOnce - 1u));
+}
+
 FOREVERVALIDATOR_SPARSE_HD inline bool IsSparseReference(
         std::uint32_t reference) {
     return (reference & SparseReferenceBit) != 0u;
@@ -88,7 +107,7 @@ FOREVERVALIDATOR_SPARSE_HD inline Event LoadScratchEdit(
         const Storage &storage,
         std::uint32_t candidate,
         std::uint32_t editIndex) {
-    return storage.scratchEdits[Offset(storage, candidate, editIndex)];
+    return storage.scratchEdits[ScratchOffset(storage, candidate, editIndex)];
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline void StoreScratchEdit(
@@ -96,7 +115,7 @@ FOREVERVALIDATOR_SPARSE_HD inline void StoreScratchEdit(
         std::uint32_t candidate,
         std::uint32_t editIndex,
         const Event &event) {
-    storage.scratchEdits[Offset(storage, candidate, editIndex)] = event;
+    storage.scratchEdits[ScratchOffset(storage, candidate, editIndex)] = event;
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline Event EventForReference(
@@ -187,7 +206,7 @@ public:
         return SnapshotEventForReference(
                 baseline_, storage_, candidate_,
                 storage_.snapshotReferences[
-                        Offset(storage_, candidate_, ordinal)]);
+                        ScratchOffset(storage_, candidate_, ordinal)]);
     }
 
     FOREVERVALIDATOR_SPARSE_HD bool SetAt(
@@ -388,7 +407,7 @@ public:
 
         for (std::uint32_t index = 0u; index < rangeBegin; ++index) {
             storage_.snapshotReferences[
-                    Offset(storage_, candidate_, index)] =
+                    ScratchOffset(storage_, candidate_, index)] =
                     LoadReference(storage_, candidate_, index);
         }
         std::uint32_t input = rangeBegin;
@@ -404,7 +423,7 @@ public:
                     state = event.value;
                 }
                 storage_.snapshotReferences[
-                        Offset(storage_, candidate_, output++)] = reference;
+                        ScratchOffset(storage_, candidate_, output++)] = reference;
             }
 
             const std::uint32_t groupBegin = input;
@@ -456,7 +475,7 @@ public:
                     return false;
                 }
                 storage_.snapshotReferences[
-                        Offset(storage_, candidate_, output++)] =
+                        ScratchOffset(storage_, candidate_, output++)] =
                         index == steeringOrdinal
                         ? replacementReference
                         : LoadReference(storage_, candidate_, index);
@@ -466,7 +485,7 @@ public:
                     return false;
                 }
                 storage_.snapshotReferences[
-                        Offset(storage_, candidate_, output++)] =
+                        ScratchOffset(storage_, candidate_, output++)] =
                         replacementReference;
             }
         }
@@ -475,14 +494,14 @@ public:
                 return false;
             }
             storage_.snapshotReferences[
-                    Offset(storage_, candidate_, output++)] =
+                    ScratchOffset(storage_, candidate_, output++)] =
                     LoadReference(storage_, candidate_, input++);
         }
         for (std::uint32_t index = 0u; index < output; ++index) {
             StoreReference(
                     storage_, candidate_, index,
                     storage_.snapshotReferences[
-                            Offset(storage_, candidate_, index)]);
+                            ScratchOffset(storage_, candidate_, index)]);
         }
         count_ = output;
         return true;
@@ -558,7 +577,7 @@ public:
                 snapshotReference = SparseReference(snapshotEditCount++);
             }
             storage_.snapshotReferences[
-                    Offset(storage_, candidate_, index)] =
+                    ScratchOffset(storage_, candidate_, index)] =
                     snapshotReference;
         }
         return count_;
@@ -785,7 +804,7 @@ public:
             if (takeSnapshot) {
                 const std::uint32_t snapshotReference =
                         storage_.snapshotReferences[
-                                Offset(
+                                ScratchOffset(
                                         storage_, candidate_,
                                         snapshotIndex++)];
                 if (!IsSparseReference(snapshotReference)) {
