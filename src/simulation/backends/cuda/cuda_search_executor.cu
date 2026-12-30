@@ -7069,7 +7069,7 @@ struct SearchAhead {
     // Batches of one size, one after the other, before any is run ahead: a
     // caller that tries sizes out measures each for itself.
     static constexpr std::uint32_t SettledAfter = 8u;
-    static constexpr double LongestMilliseconds = 1000.0;
+    static constexpr double LongestMilliseconds = 1200.0;
     static constexpr double LeastGain = 1.08;
 
     // The run at hand: attempts first.. in slots 0..slots-1.
@@ -7127,9 +7127,12 @@ struct SearchAhead {
         const bool follows = size == count && from == next;
         if (!follows || (alike < SettledAfter && Settled().load(std::memory_order_relaxed) != count) || mostSlots / 2u < count) return count;
         // What a promotion drops is never much more than what was gone through since the last.
-        const std::uint32_t growth = lastMilliseconds < 0.15 * LongestMilliseconds ? 4u : 2u;
+        const std::uint32_t growth = lastMilliseconds < 0.125 * LongestMilliseconds ? 4u : 2u;
         std::uint64_t slots = std::min<std::uint64_t>(mostSlots, since * (growth - 1u));
-        if (lastSlots != 0u) slots = std::min<std::uint64_t>(slots, std::uint64_t{lastSlots} * growth);
+        if (lastSlots != 0u) {
+            const double room = lastMilliseconds > 0.0 ? LongestMilliseconds / lastMilliseconds : growth;
+            slots = std::min<std::uint64_t>(slots, static_cast<std::uint64_t>(lastSlots * std::clamp(room, 1.0, double(growth))));
+        }
         if (stretch > since) slots = std::min(slots, stretch - since);
         if (perBaseline != 0u) slots = std::min(slots, perBaseline - from % perBaseline);
         slots = std::min(slots, std::numeric_limits<std::uint64_t>::max() - from);
