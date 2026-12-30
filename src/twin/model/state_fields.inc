@@ -20,7 +20,7 @@
 //                                      scene_vehicle_car_feedback.cpp:791-801)
 //        SIGN    f32 in {-1, 0, +1} -> i8
 //        FSLDS   (dyna.force_scale, dyna.linear_damping) pair -> grounded flag
-//        SLOTS   256-slot bitset    -> 64-slot bitset (high words must be 0)
+//        SLOTS   256-slot bitset    -> 64-slot bitset (high words must be 0, or race::TwRaceMap::moreSlots)
 //        FINLO   race.finish_ns     -> lower bound ns (u64 as 2 words)
 //        FINPR   race.finish_ns     -> present flag
 //        SPAWN   12-word iso        -> index into the world's spawn table

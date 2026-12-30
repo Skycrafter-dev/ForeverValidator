@@ -69,7 +69,7 @@ struct ReplayRaceProgress {
 };
 struct CudaCheckpointSlots {
     static constexpr std::size_t WordBits = 32u;
-    static constexpr std::size_t WordCount = 2u;   // the twin's slots (race::kMaxSlots = 64)
+    static constexpr std::size_t WordCount = 2u + race::kMoreSlotWords;   // the twin's slots (race::kMaxSlotsWithMore)
     std::uint32_t words[WordCount];
 };
 struct WheelRealTime {
@@ -227,6 +227,8 @@ __device__ inline void ReadScripts(const model::TwinState &s, const dev::Scripte
 __device__ __forceinline__ void ReadRace(const model::TwinState &s, std::uint32_t cpLastSlot, const JudgeConfig &c, CudaCandidatePhysicsState &state) {
     state.race.checkpointSlotsPassed.words[0] = s.cpSlots[0];
     state.race.checkpointSlotsPassed.words[1] = s.cpSlots[1];
+    for (std::uint32_t w = 0u; w < race::kMoreSlotWords; ++w)
+        state.race.checkpointSlotsPassed.words[2u + w] = c.requiredCheckpoints >= race::kMaxSlots ? race::detail::MoreSlotWord(s, w) : 0u;
     state.race.replayPlayMode = c.playMode;
     ReplayRaceProgress &r = state.race.progress;
     r.checkpointCount = s.cpCount;

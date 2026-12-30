@@ -264,6 +264,7 @@ race::TwRaceMap WorldPackView::RaceMap() const {
     m.spawns = spawns.ptr;
     m.spawnCount = static_cast<std::uint32_t>(spawns.size());
     m.requiredCps = header ? header->requiredCps : 0u;
+    m.moreSlots = m.requiredCps + 1u > race::kMaxSlots;
     m.requiredLaps = header ? header->requiredLaps : 1u;
     m.shortcutMode = header && (header->raceFlags & kRaceShortcutMode) != 0u;
     return m;

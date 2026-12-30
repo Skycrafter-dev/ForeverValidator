@@ -319,6 +319,7 @@ struct EvaluationView {
     const float (*wheelRestPoses)[12] = nullptr;
     const CudaSearchOtherCar *otherCars = nullptr;   // CudaSearchEvaluatorConfiguration::otherCars
     const tw::model::TwinRaceClips *clips = nullptr;   // of a map with clips or blocks that move
+    bool moreSlots = false;                            // race::TwRaceMap::moreSlots
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
     std::optional<std::uint32_t> stuntsScore;
 };
@@ -499,6 +500,8 @@ public:
         race.lastAcceptedBlockId = cpLastSlot;   // a slot (twin_search::SearchCheckpointEventAccepted)
         state.race.checkpointSlotsPassed.words[0] = s.cpSlots[0];
         state.race.checkpointSlotsPassed.words[1] = s.cpSlots[1];
+        for (std::uint32_t w = 0u; view->moreSlots && w < tw::race::kMoreSlotWords; ++w)
+            state.race.checkpointSlotsPassed.words[2u + w] = tw::race::detail::MoreSlotWord(s, w);
     }
     static GmVec3 LocalSpeed(const CHmsDyna::CHmsStateDyna &frame) {
         const auto dot = [](const GmVec3 &a, const GmVec3 &b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
@@ -949,6 +952,7 @@ public:
             worker->view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
             worker->view.otherCars = config_.evaluator.otherCars;
             worker->view.clips = Clips();
+            worker->view.moreSlots = MoreSlots();
             if (delegate_) {
                 auto physics = std::make_unique<FvPhysics>();
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
@@ -1447,6 +1451,7 @@ private:
     };
     // The words of one attempt's history (0: no program reads the latest ticks).
     // The map's clips and blocks that move, null when it has none.
+    bool MoreSlots() const { return twinWorld_ && twinWorld_->Internal().packs->race.moreSlots; }
     const tw::model::TwinRaceClips *Clips() const { return twinWorld_ ? twinWorld_->Internal().model.clips : nullptr; }
     std::uint32_t TemporalWords() const {
         const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
@@ -2218,6 +2223,7 @@ private:
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         view.otherCars = config_.evaluator.otherCars;
         view.clips = Clips();
+        view.moreSlots = MoreSlots();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         judge.Start(*view.state);
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -2657,6 +2663,7 @@ private:
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         view.otherCars = config_.evaluator.otherCars;
         view.clips = Clips();
+        view.moreSlots = MoreSlots();
         if (scriptStart_) {
             TwinScriptPhysics physics(twinWorld_, scriptStart_, nullptr);
             if (!physics.Begin(error)) return false;

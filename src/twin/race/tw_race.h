@@ -94,6 +94,10 @@ enum : std::uint8_t {  // engine/game/block_race_role.h
 constexpr std::uint16_t kNoSlot = 0xFFFFu;
 constexpr std::uint16_t kNoSpawn = 0xFFFFu;
 constexpr std::uint32_t kMaxSlots = 64u;  // cpSlots is a u64 bitset: requiredCps + 1 <= 64
+// A map with more, and without clips, moving blocks and scripts, keeps the further slots where TwinState::raceClips is
+// (which such a map never reads or writes): TwRaceMap::moreSlots.
+constexpr std::uint32_t kMoreSlotWords = sizeof(model::RaceClipState) / 4u;
+constexpr std::uint32_t kMaxSlotsWithMore = kMaxSlots + 32u * kMoreSlotWords;
 
 struct TwTrigger {             // one per race-trigger corpus, in FV installation order (= trigger id)
     std::uint8_t role;         // kRole*
@@ -121,11 +125,12 @@ struct TwRaceMap {
     bool clearFreewheelOnCurrentTransformContact = true;  // FV parity backends (R3.5.1)
     bool shortcutMode = false;        // EChallengePlayMode::Shortcut (R3.9), not used by Stadium Race
     std::uint32_t raceClockMs = 0u;   // ReplaySimulationDefinition::raceClockMs
+    bool moreSlots = false;           // requiredCps + 1 > kMaxSlots (kMoreSlotWords)
 };
 
 // Checks the limits the compact state imposes (slot bitset, u16 indices).
 TW_HD inline bool TwRaceMapValid(const TwRaceMap &m) {
-    if (m.requiredCps + 1u > kMaxSlots || m.spawnCount == 0u || m.spawnCount > 0xFFFEu) return false;
+    if (m.requiredCps + 1u > (m.moreSlots ? kMaxSlotsWithMore : kMaxSlots) || m.spawnCount == 0u || m.spawnCount > 0xFFFEu) return false;
     for (std::uint32_t i = 0; i < m.triggerCount; ++i) {
         const TwTrigger &t = m.triggers[i];
         if (t.role > kRoleStartFinish) return false;
@@ -313,6 +318,23 @@ TW_HD inline bool SlotPassed(const TwinState &s, std::uint32_t slot) {
     return (s.cpSlots[(slot >> 5) & 1u] >> (slot & 31u)) & 1u;
 }
 TW_HD inline void SetSlot(TwinState &s, std::uint32_t slot) { s.cpSlots[(slot >> 5) & 1u] |= 1u << (slot & 31u); }
+// The same on a map with moreSlots.
+TW_HD inline std::uint32_t MoreSlotWord(const TwinState &s, std::uint32_t word) {
+    std::uint32_t more[kMoreSlotWords];
+    std::memcpy(more, &s.raceClips, sizeof more);
+    return word < kMoreSlotWords ? more[word] : 0u;
+}
+TW_HD inline bool SlotPassed(const TwRaceMap &m, const TwinState &s, std::uint32_t slot) {
+    if (!m.moreSlots || slot < kMaxSlots) return SlotPassed(s, slot);
+    return (MoreSlotWord(s, (slot - kMaxSlots) >> 5) >> (slot & 31u)) & 1u;
+}
+TW_HD inline void SetSlot(const TwRaceMap &m, TwinState &s, std::uint32_t slot) {
+    if (!m.moreSlots || slot < kMaxSlots) return SetSlot(s, slot);
+    std::uint32_t more[kMoreSlotWords];
+    std::memcpy(more, &s.raceClips, sizeof more);
+    more[((slot - kMaxSlots) >> 5) % kMoreSlotWords] |= 1u << (slot & 31u);
+    std::memcpy(&s.raceClips, more, sizeof more);
+}
 
 TW_HD inline void ClearFreewheel(TwinState &s, TwRaceEvents &ev) {
     s.freewheel = 0u;
@@ -334,10 +356,10 @@ TW_HD inline void Record(const TwinState &s, TwRaceEvents &ev, std::uint32_t ind
 TW_HD inline bool InternalOnCheckpoint(const TwRaceMap &m, TwinState &s, std::uint32_t index, std::uint32_t slot,
                                  std::uint32_t spawn, TwRaceEvents &ev) {
     const std::uint32_t size = m.requiredCps + 1u;
-    if (index >= size || slot >= size || slot >= kMaxSlots || SlotPassed(s, slot)) return false;
+    if (index >= size || slot >= size || slot >= (m.moreSlots ? kMaxSlotsWithMore : kMaxSlots) || SlotPassed(m, s, slot)) return false;
     Record(s, ev, index, slot, slot == m.requiredCps);
     s.acceptedEvents = static_cast<std::uint16_t>(s.acceptedEvents + 1u);
-    SetSlot(s, slot);
+    SetSlot(m, s, slot);
     if (index != m.requiredCps) {
         s.lapCpCount = static_cast<std::uint16_t>(s.lapCpCount + 1u);
         s.cpCount = static_cast<std::uint16_t>(s.cpCount + 1u);
@@ -383,6 +405,7 @@ TW_HD inline void OnFinishLine(const TwRaceMap &m, TwinState &s, TwRaceEvents &e
         return;
     }
     s.cpSlots[0] = s.cpSlots[1] = 0u;  // ResetCheckpointSlots: new lap
+    if (m.moreSlots) std::memset(&s.raceClips, 0, sizeof s.raceClips);
     s.lapCpCount = 0u;
 }
 

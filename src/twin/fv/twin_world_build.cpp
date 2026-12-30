@@ -198,6 +198,10 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         if (diag) *diag = "twin race map: limits exceeded (TwRaceMapValid)";
         return false;
     }
+    if (out->race.moreSlots && (!out->clipCars.empty() || out->clips.blocks != nullptr || scripts != nullptr)) {
+        if (diag) *diag = "twin race map: more than " + std::to_string(tw::race::kMaxSlots - 1u) + " checkpoints on a map with clips, moving blocks or scripts";
+        return false;
+    }
     out->spawnIsos.resize(out->view.spawns.size());
     for (std::size_t i = 0; i < out->view.spawns.size(); ++i)
         std::memcpy(out->spawnIsos[i].data(), out->view.spawns[i].iso, sizeof out->spawnIsos[i]);
