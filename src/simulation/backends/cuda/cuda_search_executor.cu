@@ -5258,6 +5258,11 @@ __device__ void StoreCaptureState(
 #if !defined(FOREVERVALIDATOR_CORE_COLD_SHARE)
 #define FOREVERVALIDATOR_CORE_COLD_SHARE 16
 #endif
+// How many cars a round of turns is for, in halves of what the card drives at once: those that are least far in the race (and
+// a quarter of all at the least). 3: x1.09 on a RTX 5060 against rounds for all; 2: x1.08, 4: x1.05, 1: x0.97.
+#if !defined(FOREVERVALIDATOR_CORE_ABREAST)
+#define FOREVERVALIDATOR_CORE_ABREAST 3u
+#endif
 // How many it takes to a warp, at the most.
 #if !defined(FOREVERVALIDATOR_CORE_COLD_CARS)
 #define FOREVERVALIDATOR_CORE_COLD_CARS 4u
@@ -5295,7 +5300,8 @@ struct CandidatePool {
     const std::uint32_t *who = nullptr;
     // The core's round of turns (CoreArguments). Fewer than coldLeast wait for a later one, as long as the core has others to go on with.
     const std::uint32_t *coreTurns = nullptr, *coreGoesOn = nullptr, *coreRounds = nullptr;
-    std::uint32_t coreWarps = 0u, coldLeast = 0u;
+    const std::uint32_t *coreWarps = nullptr;
+    std::uint32_t coldLeast = 0u;
 };
 
 // The order that groups of 32 are made in between two slices: cars that take
@@ -6060,7 +6066,7 @@ __global__ __launch_bounds__(
 
     std::uint32_t coldCount = pool.cold != nullptr ? *pool.cold : 0u;
     if (pool.cold != nullptr) {
-        if (coldCount == 0u || *pool.coreTurns < pool.coreWarps ||
+        if (coldCount == 0u || (pool.coreWarps != nullptr && *pool.coreTurns < *pool.coreWarps) ||
             (coldCount < pool.coldLeast && *pool.coreGoesOn != 0u && *pool.coreRounds % FOREVERVALIDATOR_CORE_COLD_ROUNDS != 0u)) return;
         // (few to a warp: such ticks have little in common)
         pool.blocks = min(coldCount, gridDim.x);
@@ -7035,7 +7041,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     static bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) {
         const std::size_t lanes = CoreLanes(candidates);
-        return cold.Allocate(lanes + 7u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
+        return cold.Allocate(lanes + 8u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
     static constexpr std::size_t CoreRecordWords() {
         return (SimulationResumeWords<CudaCandidatePhysicsState>() + 7u) / 8u * 8u;
@@ -8238,9 +8244,10 @@ struct CudaSearchExecutor::Impl {
         std::uint32_t *const coldCounts = coreCold.Get() + CoreLanes() + 1u;
         cudaError_t error = cudaMemsetAsync(coldCounts, 0, 2u * sizeof(std::uint32_t));
         a.goesOn = a.whys + CoreWhys;
-        std::uint32_t *const rounds = a.goesOn + 1u;
+        std::uint32_t *const rounds = a.goesOn + 1u, *const warps = rounds + 1u;
+        a.warps = warps;
         if (!resumed) {
-            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (4u + CoreWhys) * sizeof(std::uint32_t));
+            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (5u + CoreWhys) * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.resumeWords, ResumeNotBegunByte, a.lanes * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.busy, 0, a.lanes / CoreBlockSize * sizeof(std::uint32_t));
         }
@@ -8253,7 +8260,8 @@ struct CudaSearchExecutor::Impl {
         } else if (error == cudaSuccess) {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
-                    carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds}, carOrder.Get() + CoreLanes());
+                    carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.candidateCount,
+                    std::max(blocks * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
@@ -8284,7 +8292,7 @@ struct CudaSearchExecutor::Impl {
         launch.pool.coreGoesOn = a.goesOn;
         launch.pool.coreTurns = a.turns;
         launch.pool.coreRounds = rounds;
-        launch.pool.coreWarps = a.lanes / CoreBlockSize;
+        launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
         return LaunchSimulation(launch, true, limits, running);
     }

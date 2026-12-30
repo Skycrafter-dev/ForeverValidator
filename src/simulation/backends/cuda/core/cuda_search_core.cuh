@@ -291,7 +291,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<CudaSearchInputEvent>() + ResumeWords<DeviceControlState>();
     __shared__ nearlist::Block near;
     constexpr std::uint32_t stride = 1u;   // (of a record's words)
-    const std::uint32_t warps = a.lanes / CoreBlockSize;
+    const std::uint32_t warps = a.order != nullptr ? *a.warps : a.lanes / CoreBlockSize;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
     const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
@@ -320,7 +320,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         // When all had their turn and there is time left, they have another one in the same order, those that are not at it still:
         // a launch's blocks end together. (Not when there is little left to do: a new order fills the warps then.)
         const bool more = FOREVERVALIDATOR_CORE_MORE != 0 && a.limits.time != 0u && idle < 2u;
-        for (std::uint32_t tries = 0u; !over && tries < 8u && warp == warps; ++tries) {
+        for (std::uint32_t tries = 0u; !over && warps != 0u && tries < 8u && warp == warps; ++tries) {
             const std::uint32_t turn = *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps || more ? atomicAdd(a.turns, 1u) : UINT32_MAX;
             if (turn == UINT32_MAX || (turn >= warps && !more)) break;
             const std::uint32_t one = static_cast<std::uint32_t>((turn + static_cast<std::uint64_t>(a.goesOn[1]) * 0x9e3779b1u) % warps);

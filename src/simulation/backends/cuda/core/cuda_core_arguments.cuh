@@ -92,6 +92,7 @@ struct CoreArguments {
     std::uint32_t *taken;
     const std::uint32_t *order;
     std::uint32_t *turns;
+    const std::uint32_t *warps;   // how many of them this round has: the first ones of the order
     std::uint32_t *busy;   // for each warp: it is having its turn
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which
