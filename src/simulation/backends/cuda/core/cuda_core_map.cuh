@@ -61,7 +61,7 @@ public:
         Do(cudaMemcpy(wheelCells.Get() + nearlist::RimBlock * nearlist::WheelCells, refused.data(), nearlist::WheelCells * 4u, cudaMemcpyHostToDevice));
         { std::vector<nearlist::BodyCell> none(nearlist::FirstBlock * nearlist::BodyCells, nearlist::BodyCell{{{0, 0, 0, 1}, {0, 0, 0, 1}}, nearlist::TooMany << 24u, 0u, {}}); for (std::size_t i = 0u; i < nearlist::BodyCells; ++i) none[nearlist::EmptyBlock * nearlist::BodyCells + i].all = 0u;
             Do(cudaMemcpy(bodyCells.Get(), none.data(), none.size() * sizeof none[0], cudaMemcpyHostToDevice)); }
-        nobody = static_cast<std::uint32_t>(2u * count);
+        nobody = static_cast<std::uint32_t>(count);
         Do(cudaMemcpy(faces.Get(), plan.faces.data(), faces.Bytes(), cudaMemcpyHostToDevice));
         reached = plan.Reached(); plan.Rims(around.surfaces, reached);
         plan.pieces = {}; plan.flat = {}; plan.names = {}; plan.faces = {};
@@ -194,10 +194,12 @@ private:
     void Do(cudaError_t now) { if (error == cudaSuccess) error = now; }
 
     void Clear() {
-        made = madeKnown = nearlist::FirstBlock; empty = 0u; full = again = false; usedNow[0] = usedNow[1] = 0u; ++cleared; there.assign(Places(), false);
+        made = madeKnown = nearlist::FirstBlock; empty = 0u; full = again = false; usedNow[0] = 4u; usedNow[1] = 0u; ++cleared; there.assign(Places(), false);
         std::vector<std::uint32_t> none(Places(), 0u);
         for (std::size_t at = 0u; at < none.size(); ++at) if (reached[at]) { if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock; } else { none[at] = nearlist::EmptyBlock; there[at] = true; ++empty; }   // (no car is to wait for these)
-        Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemset(used.Get(), 0, sizeof usedNow)); Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
+        Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemcpy(used.Get(), usedNow, sizeof usedNow, cudaMemcpyHostToDevice));
+        const std::uint32_t four[4] = {nobody, nobody, nobody, nobody};   // (what an empty cell names)
+        Do(cudaMemcpy(lists.Get(), four, sizeof four, cudaMemcpyHostToDevice)); Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
     }
     void Forget() { Do(LaunchMapForget(bricks.Get(), static_cast<std::uint32_t>(bricks.Count()))); }
 

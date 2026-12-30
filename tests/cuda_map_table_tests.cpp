@@ -91,13 +91,14 @@ bool Check(V place, bool other, std::uint64_t poses, float shorter, Counts &coun
         }
         const GmVec3 t = Rounded(body);
         // near_table.cuh, LookUp: the block and the cell.
-        std::uint32_t block[3], in = 0u;
+        std::uint32_t block[3], inside[3];
         for (int k = 0; k < 3; ++k) {
             const float place1 = (std::fma(asked[2], Axis(r.basisZ, k), std::fma(asked[1], Axis(r.basisY, k), std::fma(asked[0], Axis(r.basisX, k), Axis(t, k)))) - table.origin[k]) * (static_cast<float>(1u << bits) / BlockSize);
             const std::uint32_t cell = std::min(static_cast<std::uint32_t>(std::fmax(place1, 0.0f)), (table.size[k] << bits) - 1u);
             block[k] = cell >> bits;
-            in |= (cell & low) << static_cast<std::uint32_t>(k) * bits;
+            inside[k] = cell & low;
         }
+        const std::uint32_t in = wheel ? CellOf(inside[0], inside[1], inside[2]) : inside[0] | inside[1] << BodyBits | inside[2] << 2u * BodyBits;
         const std::uint32_t number = block[0] + table.size[0] * (block[1] + table.size[1] * block[2]);
         if (plan.Rim(number)) continue;
         candidates.clear();

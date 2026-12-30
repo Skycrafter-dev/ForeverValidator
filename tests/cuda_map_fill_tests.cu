@@ -92,7 +92,7 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
     a.bodyLists = card.Room<std::uint32_t>(8u * std::size_t(a.most[1]));
     a.boxes = card.Room<PieceBox>(8u * std::size_t(a.most[1]));
     a.used = card.Room<std::uint32_t>(2u);
-    a.nobody = static_cast<std::uint32_t>(plan.pieces.size()) << 1u;
+    a.nobody = static_cast<std::uint32_t>(plan.pieces.size());
     for (int k = 0; k < 3; ++k) { a.size[k] = table.size[k]; a.origin[k] = table.origin[k]; }
     a.reach = plan.reach;
     a.wanted = card.Up(wanted);
@@ -103,7 +103,8 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
     a.others = card.Room<std::uint64_t>(wanted.size() * CellsOfBlock);
     for (const FillWanted &one : wanted) a.crowded += one.count > FewCandidates ? 1u : 0u;
     crowded += a.crowded;
-    if (gFailed) return false;
+    const std::uint32_t four[4] = {a.nobody, a.nobody, a.nobody, a.nobody}, start[2] = {4u, 0u};
+    if (gFailed || !Good(cudaMemcpy(a.lists, four, sizeof four, cudaMemcpyHostToDevice), "copy to the card") || !Good(cudaMemcpy(a.used, start, sizeof start, cudaMemcpyHostToDevice), "copy to the card")) return false;
 
     FillNamesOf<FewCandidates, 1u><<<a.blocks, FillThreads>>>(a);
     if (a.crowded != 0u) FillNamesOf<MostCandidates, CrowdedParts><<<a.blocks * CrowdedParts, FillThreads>>>(a);
@@ -131,7 +132,7 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
         its.clear();
         plan.Candidates(w.at, its);
         for (std::uint32_t c = 0u; c < WheelCells; ++c) {
-            const std::uint32_t word = wheelCells[std::size_t(w.number) * WheelCells + c], count = word >> 24u, first = word & 0xffffffu;
+            const std::uint32_t word = wheelCells[std::size_t(w.number) * WheelCells + c], count = word >> 24u, first = 4u * (word & 0xffffffu);
             if (count == TooMany) {   // (its cars ask the lists: right only when it has too many)
                 ++refused;
                 if (its.size() <= MostCandidates && (FillListOf(plan, its, xyz, false, c, list), list.size() <= MostWheelNames)) fault("refusal", b, c);
@@ -139,8 +140,9 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
             }
             FillListOf(plan, its, xyz, false, c, list);
             names += list.size();
-            bool same = list.size() == count && first + count <= lists.size();
-            for (std::uint32_t i = 0u; same && i < count; ++i) same = lists[first + i] == (list[i] << 1u | (plan.pieces[list[i]].kind & 1u));
+            bool same = list.size() == count;
+            if (count == 1u) same = same && (word & 0xffffffu) == list[0];   // (a piece alone stands in its cell)
+            else for (std::uint32_t i = 0u; same && i < (count + 3u & ~3u); ++i) same = first + i < lists.size() && lists[first + i] == (i < count ? list[i] : a.nobody);
             if (!same) fault("wheel's list", b, c);
         }
         for (std::uint32_t c = 0u; c < BodyCells; ++c) {
@@ -171,15 +173,15 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
             got.clear();
             const std::uint32_t parts[4] = {few[0], few[1], few[2], eights - few[0] - few[1] - few[2]};
             for (std::uint32_t part = 0u; part < 4u; ++part) for (const std::uint32_t end = at + 8u * parts[part]; at < end; ++at) {
-                const std::uint32_t entry = bodyLists[at], piece = (entry & 0x07ffffffu) >> 1u;
-                if (entry == a.nobody) continue;
+                const std::uint32_t piece = bodyLists[at];
+                if (piece == a.nobody) continue;
                 if (piece >= plan.pieces.size()) { fault("name", b, c); continue; }
                 got.push_back(piece);
                 const FillLocal local = FillLocalOf(plan.pieces[piece], xyz);
                 const std::uint32_t is = FillBehind(local, floor, plan.reach.slack);
                 behind += is != 0u;
                 const PieceBox box = BoxOf(local, plan.reach.slack);
-                if (FillPart(is) != part || entry != plan.maker.Entry(piece)) fault("part or entry", b, c);
+                if (FillPart(is) != part) fault("part", b, c);
                 if (box.low != boxes[at].low || box.high != boxes[at].high) fault("box", b, c);
             }
             bodyNames += got.size();
