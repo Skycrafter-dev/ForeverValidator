@@ -66,9 +66,16 @@ def main():
                         todo = []
                     sink.write(line)
                     sink.flush()
+                    if time.time() > deadline and current in todo and current != todo[-1]:
+                        ended = "out of time"
+                        process.kill()
+                        break
                 code = process.wait()
                 if ended is None and code == 0:
                     break
+                if ended == "out of time":
+                    todo = todo[todo.index(current) + 1:]
+                    continue
                 sink.write(json.dumps({"engine": engine, "map": spec.split("=")[0], "kind": current or "*", "status": ended or "crashed",
                                        "message": ("exit %d " % code) + "".join(errors)[-600:]}) + "\n")
                 sink.flush()
