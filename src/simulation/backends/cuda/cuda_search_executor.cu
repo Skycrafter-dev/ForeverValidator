@@ -66,6 +66,10 @@ namespace {
 #if !defined(FOREVERVALIDATOR_SEARCH_STOPS_EARLY)
 #define FOREVERVALIDATOR_SEARCH_STOPS_EARLY 1
 #endif
+// (see StartKeys)
+#if !defined(FOREVERVALIDATOR_SEARCH_ORDERS_BY_STEERING)
+#define FOREVERVALIDATOR_SEARCH_ORDERS_BY_STEERING 1
+#endif
 // (see DistanceBounds)
 #if !defined(FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS)
 #define FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS 1
@@ -4300,25 +4304,145 @@ __global__ void SelectOrderedWinnerKernel(
                     : candidateCount - tally->firstImprovingFromEnd + 1u];
 }
 
-// The candidates of a batch in the order of the snapshots they begin at
-// (BaselineSnapshots::order), those without a change last: counted, summed
-// and placed. Neighbours with the same one come in any order.
+// The order of a batch's candidates (BaselineSnapshots::order): by the
+// snapshots they begin at, and those that begin at the same one by how far
+// aside of the baseline their own steering takes them soon after. The 32
+// neighbours that run in step then stay near each other for longer and meet
+// the same ground; it changes no result. Those without a change come last.
+struct StartKeys {
+    static constexpr std::uint32_t MostBins = 16384u;
+    static constexpr std::uint32_t MostSteps = 256u;
+    // So long after the start the steering is followed, in ms: a change made
+    // earlier turns the car for longer, and counts by the time left.
+    static constexpr float Followed = 1500.0f;
+
+    BaselineSnapshots snapshots;
+    std::uint32_t steps = 1u;   // of steering, for each snapshot
+    std::uint32_t tickDurationMs = 0u;
+    const DeviceControlState *boundaryControls = nullptr;
+    const CudaSearchInputEvent *baselineInputs = nullptr;
+    std::uint32_t baselineInputCount = 0u;
+
+    // (the last bin: no change)
+    __host__ __device__ std::uint32_t Bins() const {
+        return snapshots.count * steps + 1u;
+    }
+    static std::uint32_t Steps(std::uint32_t snapshots) {
+        std::uint32_t steps = 1u;
+        while (FOREVERVALIDATOR_SEARCH_ORDERS_BY_STEERING != 0 &&
+               steps < MostSteps && 2u * steps * snapshots < MostBins) {
+            steps *= 2u;
+        }
+        return steps;
+    }
+
+    // The steering over that time, each moment's times what is left of it.
+    template <typename Next>
+    __device__ float Aside(float from, Next &&next) const {
+        DeviceControlState controls = *boundaryControls;
+        const float end = from + Followed;
+        float at = from;
+        float sum = 0.0f;
+        const auto until = [&](float time) {
+            if (!(time > at)) return;
+            sum += ControlsFromState(controls).steering * (time - at) *
+                    (end - 0.5f * (time + at));
+            at = time;
+        };
+        CudaSearchInputEvent event{};
+        while (next(&event)) {
+            const float time = static_cast<float>(event.timeMs);
+            if (time >= end) break;
+            until(time);
+            ApplyControlEvent(controls, event);
+        }
+        until(end);
+        return sum;
+    }
+
+    __device__ std::uint32_t Key(std::uint32_t slot, bool active,
+                                 CandidateInputCursor &inputs) const {
+        if (!active) return snapshots.count * steps;
+        const std::uint32_t snapshot = snapshots.At(slot);
+        if (steps == 1u) return snapshot;
+        const float from = static_cast<float>(
+                snapshot * snapshots.interval * tickDurationMs);
+        std::uint32_t index = 0u;
+        const float baseline = Aside(from, [&](CudaSearchInputEvent *event) {
+            if (index >= baselineInputCount) return false;
+            *event = baselineInputs[index++];
+            return true;
+        });
+        const float own = Aside(from, [&](CudaSearchInputEvent *event) {
+            return inputs.Next(event);
+        });
+        // (finer for small differences: most are)
+        const float most = Followed * Followed;
+        const float share = fminf(fabsf(own - baseline) / most, 1.0f);
+        const float half = 0.5f * static_cast<float>(steps);
+        const float step = half +
+                (own < baseline ? -sqrtf(share) : sqrtf(share)) *
+                        (half - 1.0f);
+        const std::uint32_t whole = step > 0.0f
+                ? static_cast<std::uint32_t>(step) : 0u;
+        return snapshot * steps + (whole < steps ? whole : steps - 1u);
+    }
+};
+
 __global__ void CountStartsKernel(
-        BaselineSnapshots snapshots,
+        StartKeys starts,
         const bool *activeCandidates,
         std::uint32_t candidateCount,
+        const CudaSearchInputEvent *candidateEvents,
+        std::uint32_t eventCapacity,
+        const std::int32_t *candidateInputValues,
+        const std::uint32_t *compactInputOffsets,
+        bool compactRandomSteeringPipeline,
+        bool compactEditPipeline,
+        bool sparseMutationPipeline,
+        cuda::candidate_events::CoalescedEditStorage candidateEdits,
+        sparse_events::Storage sparseCandidateEvents,
+        const std::uint32_t *eventCounts,
+        std::uint32_t *keys,
         std::uint32_t *counts) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
-    atomicAdd(counts + (activeCandidates[slot] ? snapshots.At(slot)
-                                               : snapshots.count), 1u);
+    CandidateInputCursor inputs(
+            starts.baselineInputs, starts.baselineInputCount,
+            candidateEvents == nullptr
+                    ? nullptr
+                    : candidateEvents +
+                              static_cast<std::uint64_t>(slot) * eventCapacity,
+            candidateInputValues, compactInputOffsets,
+            compactRandomSteeringPipeline, compactEditPipeline,
+            sparseMutationPipeline, candidateEdits, sparseCandidateEvents,
+            eventCounts[slot], slot, candidateCount);
+    const std::uint32_t key =
+            starts.Key(slot, activeCandidates[slot], inputs);
+    keys[slot] = key;
+    atomicAdd(counts + key, 1u);
 }
 
+// One block: how many are in front of each bin.
+constexpr std::uint32_t SumBlockSize = 32u;
 __global__ void SumStartsKernel(
         std::uint32_t *counts, std::uint32_t countCount) {
-    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    __shared__ std::uint32_t sums[SumBlockSize];
+    const std::uint32_t each = (countCount + SumBlockSize - 1u) / SumBlockSize;
+    const std::uint32_t begin = threadIdx.x * each;
+    const std::uint32_t end =
+            begin + each < countCount ? begin + each : countCount;
+    std::uint32_t sum = 0u;
+    for (std::uint32_t index = begin; index < end; ++index) {
+        sum += counts[index];
+    }
+    sums[threadIdx.x] = sum;
+    __syncthreads();
     std::uint32_t before = 0u;
-    for (std::uint32_t index = 0u; index < countCount; ++index) {
+    for (std::uint32_t lane = 0u; lane < threadIdx.x; ++lane) {
+        before += sums[lane];
+    }
+    for (std::uint32_t index = begin; index < end; ++index) {
         const std::uint32_t own = counts[index];
         counts[index] = before;
         before += own;
@@ -4326,16 +4450,13 @@ __global__ void SumStartsKernel(
 }
 
 __global__ void PlaceStartsKernel(
-        BaselineSnapshots snapshots,
-        const bool *activeCandidates,
+        const std::uint32_t *keys,
         std::uint32_t candidateCount,
         std::uint32_t *places,
         std::uint32_t *order) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
-    order[atomicAdd(places + (activeCandidates[slot] ? snapshots.At(slot)
-                                                     : snapshots.count),
-                    1u)] = slot;
+    order[atomicAdd(places + keys[slot], 1u)] = slot;
 }
 
 __global__ void GenerateSearchCandidatesKernel(
@@ -6648,6 +6769,7 @@ struct CudaSearchExecutor::Impl {
     // once the ticks spared are worth it, 0 of them before.
     DeviceAllocation<std::uint32_t> startTicks;
     DeviceAllocation<std::uint32_t> laneOrder;
+    DeviceAllocation<std::uint32_t> startKeys;
     DeviceAllocation<std::uint32_t> startCounts;
     DeviceAllocation<std::uint32_t> snapshotWords;
     DeviceAllocation<std::uint32_t> snapshotRunning;
@@ -6765,6 +6887,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(batchTally);
         ADD_BYTES(startTicks);
         ADD_BYTES(laneOrder);
+        ADD_BYTES(startKeys);
         ADD_BYTES(startCounts);
         ADD_BYTES(snapshotWords);
         ADD_BYTES(snapshotRunning);
@@ -6807,7 +6930,7 @@ struct CudaSearchExecutor::Impl {
                 sparseScratchEdits.Bytes() + editBacking.Bytes() +
                 eventCounts.Bytes() + mutationCounts.Bytes() +
                 statuses.Bytes() + activeCandidates.Bytes() +
-                startTicks.Bytes() + laneOrder.Bytes() +
+                startTicks.Bytes() + laneOrder.Bytes() + startKeys.Bytes() +
                 simulationResume.Bytes() + scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
@@ -7301,6 +7424,7 @@ struct CudaSearchExecutor::Impl {
         DeviceAllocation<bool> nextActiveCandidates;
         DeviceAllocation<std::uint32_t> nextStartTicks;
         DeviceAllocation<std::uint32_t> nextLaneOrder;
+        DeviceAllocation<std::uint32_t> nextStartKeys;
         DeviceAllocation<ChunkBest> nextChunkBests;
         DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
                 nextCollisionScratch;
@@ -7363,6 +7487,7 @@ struct CudaSearchExecutor::Impl {
             !nextActiveCandidates.Allocate(candidates) ||
             !nextStartTicks.Allocate(candidates) ||
             !nextLaneOrder.Allocate(candidates) ||
+            !nextStartKeys.Allocate(candidates) ||
             !nextCollisionScratch.Allocate(collisionTileSlots) ||
             !nextShapeCollisionScratch.Allocate(
                     shapeCollisionTileSlots) ||
@@ -7412,6 +7537,7 @@ struct CudaSearchExecutor::Impl {
         activeCandidates = std::move(nextActiveCandidates);
         startTicks = std::move(nextStartTicks);
         laneOrder = std::move(nextLaneOrder);
+        startKeys = std::move(nextStartKeys);
         chunkBests = std::move(nextChunkBests);
         if (newLanes) {
             collisionScratch = std::move(nextCollisionScratch);
@@ -7747,8 +7873,9 @@ struct CudaSearchExecutor::Impl {
         BaselineSnapshots snapshots;
         snapshots.words = snapshotWords.Get();
         snapshots.recordWords = SimulationRecordWords();
-        snapshots.interval = snapshotInterval;
-        snapshots.count = snapshotCount;
+        snapshots.interval = std::max(1u, snapshotInterval);
+        // (one: all begin at the branch)
+        snapshots.count = std::max(1u, snapshotCount);
         snapshots.lastTick = lastStartTick;
         snapshots.startTicks = startTicks.Get();
         snapshots.order = laneOrder.Get();
@@ -7759,14 +7886,30 @@ struct CudaSearchExecutor::Impl {
                     std::uint32_t candidateCount) {
         const std::uint32_t blocks =
                 (candidateCount - 1u) / GenerationBlockSize + 1u;
-        cudaMemsetAsync(startCounts.Get(), 0, startCounts.Bytes());
+        StartKeys starts;
+        starts.snapshots = snapshots;
+        starts.steps = StartKeys::Steps(snapshots.count);
+        starts.tickDurationMs = configuration.tickDurationMs;
+        starts.boundaryControls = mutableBoundaryControls.Get();
+        starts.baselineInputs = baselineInputs.Get();
+        starts.baselineInputCount = static_cast<std::uint32_t>(
+                configuration.baselineInputs.size());
+        cudaMemsetAsync(startCounts.Get(), 0,
+                        starts.Bins() * sizeof(std::uint32_t));
         CountStartsKernel<<<blocks, GenerationBlockSize>>>(
-                snapshots, activeCandidates.Get(), candidateCount,
-                startCounts.Get());
-        SumStartsKernel<<<1u, 1u>>>(startCounts.Get(), snapshots.count + 1u);
+                starts, activeCandidates.Get(), candidateCount,
+                candidateEvents.Get(),
+                static_cast<std::uint32_t>(configuration.maximumEventCount),
+                candidateInputValues.Get(), compactInputOffsets.Get(),
+                compactRandomSteeringPipeline, compactEditPipeline,
+                sparseMutationPipeline, CandidateEdits(candidateCount),
+                SparseCandidateEvents(candidateCount), eventCounts.Get(),
+                startKeys.Get(), startCounts.Get());
+        SumStartsKernel<<<1u, SumBlockSize>>>(startCounts.Get(),
+                                              starts.Bins());
         PlaceStartsKernel<<<blocks, GenerationBlockSize>>>(
-                snapshots, activeCandidates.Get(), candidateCount,
-                startCounts.Get(), laneOrder.Get());
+                startKeys.Get(), candidateCount, startCounts.Get(),
+                laneOrder.Get());
     }
 
     // Memory for the baseline's snapshots; false: none are kept (the
@@ -7784,12 +7927,10 @@ struct CudaSearchExecutor::Impl {
         if (!snapshotWords.Allocate(
                     static_cast<std::size_t>(records) *
                     SimulationRecordWords()) ||
-            !snapshotRunning.Allocate(records) ||
-            !startCounts.Allocate(records + 1u)) {
+            !snapshotRunning.Allocate(records)) {
             static_cast<void>(cudaGetLastError());
             snapshotWords.Reset();
             snapshotRunning.Reset();
-            startCounts.Reset();
             return false;
         }
         UpdateResidentBytes();
@@ -8085,7 +8226,9 @@ struct CudaSearchExecutor::Impl {
         cudaEventRecord(winnerInitialized.Get());
         GenerateCandidates(firstCandidateId, candidateCount, baseline);
         BaselineSnapshots snapshots;
-        if (!baseline && snapshotCount > 1u) {
+        if (!baseline &&
+            (snapshotCount > 1u ||
+             FOREVERVALIDATOR_SEARCH_ORDERS_BY_STEERING != 0)) {
             snapshots = Snapshots();
             OrderLanes(snapshots, candidateCount);
         }
@@ -9385,6 +9528,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->activeCandidates.Allocate(candidates) ||
             !impl->startTicks.Allocate(candidates) ||
             !impl->laneOrder.Allocate(candidates) ||
+            !impl->startKeys.Allocate(candidates) ||
+            !impl->startCounts.Allocate(StartKeys::MostBins + 1u) ||
             !impl->batchTally.Allocate(1u) ||
             !impl->poolTaken.Allocate(2u) ||
             !impl->reducedBest.Allocate(1u) ||
