@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -7566,18 +7567,23 @@ struct CudaSearchExecutor::Impl {
         }
         return path;
     }
-    // The table for a launch: made or taken over at a session's first one, when its own memory is all there.
-    void PrepareCoreMap(nearlist::MapTable &to) {
+    // The table is made or taken over at a session's first batch, when its own memory is all there: before the first slice is measured, whose launch it would lengthen otherwise.
+    template <typename Cancelled>
+    void MakeCoreMap(const Cancelled &cancelled) {
         if (coreMapSource != nullptr) {
             const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
             const auto began = std::chrono::steady_clock::now();
             const std::vector<GmVec3> path = BaselinePath();
             coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->scene.data(), source->made->built, coreConstants->car, path); });
-            if (coreMap.Get() != nullptr && !coreMap.Get()->Fill(path)) coreMap.Give(true);
+            if (coreMap.Get() != nullptr && !coreMap.Get()->Fill(path, cancelled)) coreMap.Give(true);
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
                 std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);
             }
         }
+    }
+    // The table for a launch, with the blocks that cars have asked for.
+    void PrepareCoreMap(nearlist::MapTable &to) {
+        MakeCoreMap([] { return false; });   // (made already)
         if (coreMap.Get() == nullptr) return;
         if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(cudaGetLastError()); return; }
         to = coreMap.Get()->Table();
@@ -9608,6 +9614,9 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_SEARCH_CORE
         // (all of the core's blocks run at once; one that ends early had nothing left to do)
         if (usesCore && pooled) simulationMostScale = 1.0;
+#endif
+#if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
+        if (usesCore && pooled) MakeCoreMap(cancelRequested);
 #endif
         const cudaError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
