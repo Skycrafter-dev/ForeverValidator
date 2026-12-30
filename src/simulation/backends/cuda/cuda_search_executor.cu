@@ -6712,15 +6712,18 @@ struct CudaSearchExecutor::Impl {
         if (TemporalWords() != 0u) return refuse("a history of states");
         coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
-                packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive || packed.totalSize > CoreConstants::Room;
+                packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive ||
+                (packed.fakeContactTextureRgb.count != 0u ? std::size_t{packed.fakeContactTextureRgb.offset} : packed.totalSize) > CoreConstants::Room;   // (the texture comes last: CoreConfiguration)
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         CudaPackedSceneHeader head{};
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
         if (cudaMemcpy(scene.data(), configuration.deviceScene, head.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
+        std::size_t kept = packed.totalSize;
+        CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
-        if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
+        if (!clips && (coreWide ? packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) : kept) > CoreConstants::Room) return refuse("a large configuration");
         if (coreScripted) {   // (the contacts' materials are the core's own table)
             const auto *numbers = reinterpret_cast<const CudaScriptTuning *>(reinterpret_cast<const char *>(car.data()) + packed.scripts.tunings.offset);
             for (std::uint32_t i = 0u; i < packed.scripts.tunings.count; ++i) {
@@ -6728,7 +6731,7 @@ struct CudaSearchExecutor::Impl {
             }
         }
         coreConstants = std::make_unique<CoreConstants>();
-        std::memcpy(coreConstants->configuration, car.data(), std::min<std::size_t>(packed.totalSize, CoreConstants::Room));
+        std::memcpy(coreConstants->configuration, car.data(), std::min<std::size_t>(kept, CoreConstants::Room));
         nearlist::AnyShapes *const any = coreWide ? &coreConstants->any : nullptr;
         if (!nearlist::MakeCar(car.data(), coreConstants->car, any)) return refuse("the car");
         // (the cars that race clips put in its place have to look the same to the contacts)

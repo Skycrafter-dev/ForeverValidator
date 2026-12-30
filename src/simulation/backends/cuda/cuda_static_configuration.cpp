@@ -978,9 +978,7 @@ bool AppendCar(const CudaHostStaticConfiguration &car,
                          packed.collisionShapes) &&
            AppendSection(car.materials, bytes, packed.materials) &&
            AppendSection(car.materialIndexByNaturalId, bytes,
-                         packed.materialIndexByNaturalId) &&
-           AppendSection(car.fakeContactTextureRgb, bytes,
-                         packed.fakeContactTextureRgb);
+                         packed.materialIndexByNaturalId);
 }
 
 }  // namespace
@@ -1081,6 +1079,17 @@ bool PackCudaStaticConfiguration(
                             bytes, shapesOfSetup.back())) {
                     return false;
                 }
+            }
+        }
+        // The textures come last: they are most of the bytes and hardly ever
+        // read, and the search core keeps only what is before them in
+        // constant memory (core/cuda_core_arguments.cuh).
+        for (std::size_t index = 0u; index < cars.size(); ++index) {
+            const CudaHostStaticConfiguration &car =
+                    index == 0u ? source : source.otherCars[index - 1u];
+            if (!AppendSection(car.fakeContactTextureRgb, bytes,
+                               cars[index].fakeContactTextureRgb)) {
+                return false;
             }
         }
         for (CudaPackedStaticConfigurationHeader &car : cars) {

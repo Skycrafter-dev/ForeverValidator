@@ -135,6 +135,7 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
     for (int i = 0; i < static_cast<int>(count); ++i) {
         const auto &s = shapes[i]; Shape &o = car.shape[i];
         GmVec3 half = s.localBounds.halfExtents;
+        if (!(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
         const bool sphere = s.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere);
         if (s.traversalOrder != static_cast<std::uint32_t>(i)) return false;
         if (any == nullptr) {
