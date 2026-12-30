@@ -447,13 +447,13 @@ __device__ __forceinline__ Pair Cosine(const Pair &square) {
     return result;
 }
 
-// atan2(y, x) for x > 0 and a y that is neither next to 0 nor next to
-// infinity against it.
-__device__ __forceinline__ bool Arctangent(float y, float x, float *result) {
+// The angle whose tangent is y / x, for x > 0 and y > 0 of which none is next
+// to 0 or next to infinity against the other.
+__device__ __forceinline__ bool ArctangentPair(float y, float x, Pair *result) {
 #if !FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY
     return false;
 #endif
-    const float absoluteY = fabsf(y);
+    const float absoluteY = y;
     const bool steep = absoluteY > x;
     const float small = steep ? x : absoluteY;
     const float large = steep ? absoluteY : x;
@@ -508,7 +508,34 @@ __device__ __forceinline__ bool Arctangent(float y, float x, float *result) {
         sum = {rest90.high,
                rest90.low + (-4.371138828673793e-08f - sum.low)};
     }
-    if (!Round(sum, result)) return false;
+    *result = sum;
+    return true;
+}
+
+// atan2(y, x) for x > 0.
+__device__ __forceinline__ bool Arctangent(float y, float x, float *result) {
+    Pair angle;
+    if (!ArctangentPair(fabsf(y), x, &angle) || !Round(angle, result)) return false;
+    *result = copysignf(*result, y);
+    return true;
+}
+
+// atan2(y, x) for all y and x that are not next to 0 against each other. Both
+// are taken times a power of two that brings the greater one to 1 to 2: no
+// rounding. The angle on the other side is as far from pi, which only makes the
+// error less of it.
+__device__ __forceinline__ bool ArctangentAround(float y, float x, float *result) {
+    const float absoluteY = fabsf(y), absoluteX = fabsf(x);
+    const float large = absoluteY > absoluteX ? absoluteY : absoluteX;
+    if (!(large >= 1.0e-18f && large <= 1.0e18f)) return false;
+    const float scale = __uint_as_float(0x7f000000u - (__float_as_uint(large) & 0x7f800000u));
+    Pair angle;
+    if (!ArctangentPair(absoluteY * scale, absoluteX * scale, &angle)) return false;
+    if (signbit(x)) {
+        const Pair rest = SumOrdered(3.1415927410125732f, -angle.high);
+        angle = {rest.high, rest.low + (-8.742277657347586e-08f - angle.low)};
+    }
+    if (!Round(angle, result)) return false;
     *result = copysignf(*result, y);
     return true;
 }
@@ -579,24 +606,36 @@ __device__ inline float DivideRounded(float left, float right) {
 }
 
 
-__device__ inline float Atan2(float y, float x) {
+namespace detail {
+
+// (in binary64 alone)
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float Atan2Wide(float y, float x) {
     if (isnan(x) || isnan(y)) {
-        return detail::QuietNaN();
+        return QuietNaN();
     }
     if (y != 0.0f && x != 0.0f &&
         isfinite(y) && isfinite(x)) {
-        const detail::AtanApproximation approximation =
-                detail::Atan2Approximation(
+        const AtanApproximation approximation =
+                Atan2Approximation(
                         static_cast<double>(y),
                         static_cast<double>(x));
         float result = 0.0f;
-        if (detail::CertifiedFloatRound(
+        if (CertifiedFloatRound(
                     approximation, &result)) {
             return result;
         }
     }
-    return FromDouble(detail::Atan2(
+    return FromDouble(Atan2(
             static_cast<double>(y), static_cast<double>(x)));
+}
+
+}  // namespace detail
+
+__device__ inline float Atan2(float y, float x) {
+    float quick;
+    if (y != 0.0f && x != 0.0f && pair::ArctangentAround(y, x, &quick)) return quick;
+    return detail::Atan2Wide<>(y, x);
 }
 
 // (Acos and Exp: only for the burnout in a circle)
@@ -627,7 +666,7 @@ __device__ FOREVERVALIDATOR_GPU_RARE float AsinWide(float value) {
     }
     const float positive = 1.0f + value;
     const float negative = 1.0f - value;
-    return Atan2(value, Sqrt(positive * negative));
+    return Atan2Wide<>(value, Sqrt(positive * negative));
 }
 
 }  // namespace detail
