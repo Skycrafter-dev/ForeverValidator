@@ -64,7 +64,7 @@
 #if FOREVERVALIDATOR_SEARCH_CORE
 // The most cars that are under way at once (about 5 KB each).
 #if !defined(FOREVERVALIDATOR_CORE_CARS)
-#define FOREVERVALIDATOR_CORE_CARS (1u << 18u)
+#define FOREVERVALIDATOR_CORE_CARS (1u << 17u)
 #endif
 #include "simulation/backends/hip/generated/core/hip_core_kernel.h"
 #include "simulation/backends/hip/generated/core/hip_core_tick.cuh"
@@ -96,6 +96,10 @@ namespace {
 // (see DistanceBounds)
 #if !defined(FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS)
 #define FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS 1
+#endif
+// (0: each candidate drives for itself)
+#if !defined(FOREVERVALIDATOR_SEARCH_JOINS_ALIKE)
+#define FOREVERVALIDATOR_SEARCH_JOINS_ALIKE 1
 #endif
 #if !defined(FOREVERVALIDATOR_SEARCH_BLOCK_SIZE)
 #define FOREVERVALIDATOR_SEARCH_BLOCK_SIZE 32u
@@ -4269,6 +4273,23 @@ __global__ void TallySearchBatchKernel(
     }
 }
 
+// What the host needs of each attempt that was run ahead (SearchAhead), a
+// word each: the bits, and above them its count of mutations.
+constexpr std::uint32_t SlotFailed = 1u, SlotNeedsScriptMemory = 2u, SlotActive = 4u, SlotImproves = 8u, SlotBits = 4u;
+__global__ void TellSearchSlotsKernel(
+        const DeviceSample *samples, const std::uint32_t *mutationCounts, const DeviceCandidateStatus *statuses,
+        const bool *activeCandidates, std::uint32_t candidateCount, bool maximize, bool scripted, std::uint32_t *facts) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= candidateCount) return;
+    std::uint32_t fact = mutationCounts[slot] << SlotBits;
+    if (statuses[slot] != DeviceCandidateStatus::Success) fact |= SlotFailed;
+    if (statuses[slot] == DeviceCandidateStatus::ScriptMemoryExceeded) fact |= SlotNeedsScriptMemory;
+    if (activeCandidates[slot]) fact |= SlotActive;
+    const DeviceSample &candidate = samples[slot + 1u];
+    if (candidate.valid && (scripted ? StrictlyDominates(candidate, samples[0]) : StrictlyBetter(candidate, samples[0], maximize))) fact |= SlotImproves;
+    facts[slot] = fact;
+}
+
 // (as StrictlyBetter, between two valid ones)
 __device__ __forceinline__ bool ScoredBetter(
         double score, std::uint32_t eventCount,
@@ -4519,6 +4540,8 @@ struct StartKeys {
         return snapshot * steps + (whole < steps ? whole : steps - 1u);
     }
 };
+
+#include "simulation/backends/hip/generated/hip_alike_candidates.cuh"
 
 __global__ void CountStartsKernel(
         StartKeys starts,
@@ -5117,6 +5140,8 @@ __device__ __forceinline__ void GenerateSearchCandidate(
 // room for all of them.
 __global__ void GenerateSearchCandidatesKernel(
         const std::uint32_t workers,
+        const std::uint32_t firstSlot,   // (a launch makes one for each worker: a large batch in one would hold the card for long)
+        const std::uint32_t endSlot,
         const HipSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         std::uint32_t immutableTailInputCount,
@@ -5160,7 +5185,7 @@ __global__ void GenerateSearchCandidatesKernel(
         const std::uint32_t *cancellation) {
     const std::uint32_t worker = blockIdx.x * blockDim.x + threadIdx.x;
     if (worker >= workers) return;
-    for (std::uint32_t slot = worker; slot < candidateCount; slot += workers) {
+    for (std::uint32_t slot = firstSlot + worker; slot < endSlot; slot += workers) {
         GenerateSearchCandidate(
                 slot, worker, workers, baselineInputs, baselineInputCount, immutableTailInputCount, modifiers, modifierCount, segments, segmentCount, changedSegmentCount, smoothWeights, mutableBoundaryControls, tickDurationMs, firstCandidateId, candidateCount, baseline, legacyMutationPipeline, baselineInputsCanonical, compactRandomSteeringPipeline, compactEditPipeline, sparseMutationPipeline, directDeletionPipeline, directExistingEventPipeline, eventCapacity, compactInputIndices, compactInputCount, candidateInputValues, candidateBestSamples, randomStateWords, candidateEvents, temporaryEvents, passBaselineEvents, eligibleIndices, sharedEligibleIndices, sharedEligibleCount, candidateEdits, sparseCandidateEvents, eventCounts, mutationCounts, statuses, activeCandidates, startTicks, cancellation);
     }
@@ -5414,6 +5439,10 @@ __device__ void StoreCaptureState(
 #endif
 #if !defined(FOREVERVALIDATOR_CORE_COLD_SHARE)
 #define FOREVERVALIDATOR_CORE_COLD_SHARE 16
+#endif
+// With the core, scratch memory for the present kernel is there for one in so many of the blocks that the GPU runs at once.
+#if !defined(FOREVERVALIDATOR_CORE_SCRATCH_SHARE)
+#define FOREVERVALIDATOR_CORE_SCRATCH_SHARE 4u
 #endif
 // How many cars a round of turns is for, in halves of what the card drives at once: those that are least far in the race (and
 // a quarter of all at the least). 3: x1.09 on a RTX 5060 against rounds for all; 2: x1.08, 4: x1.05, 1: x0.97.
@@ -5766,7 +5795,9 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     }
     if (!resumed && snapshot != 0u) {
         // What the record has of the baseline's own: the candidate and its
-        // inputs so far (the same ones).
+        // inputs so far (they move the car as the baseline's, but need not be
+        // the same ones: what is held under them shows later).
+        controlState = *mutableBoundaryControls;
         state.candidateId = static_cast<std::uint32_t>(candidateId);
         inputCursor = ownInputs();
         hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
@@ -5775,6 +5806,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 static_cast<std::int64_t>(tickIndex) * tickDurationMs -
                 mutableFromTimeMs;
         while (hasNextEvent && nextEvent.timeMs <= doneTime) {
+            ApplyControlEvent(controlState, nextEvent, mutableFromTimeMs);
             hasNextEvent = inputCursor.Next(&nextEvent);
         }
         if (localBest.valid) {
@@ -6900,6 +6932,7 @@ __global__ void FinalizeSearchBatchKernel(
         const DeviceCandidateStatus *statuses,
         const DeviceBatchTally *tally,
         std::uint32_t candidateCount,
+        std::uint32_t slotCount,   // of the arrays: the batch, and what was run ahead of it
         std::uint32_t eventCapacity,
         std::uint32_t evaluationTickCount,
         bool baseline,
@@ -6917,7 +6950,7 @@ __global__ void FinalizeSearchBatchKernel(
     DeviceBatchSummary result;
     const DeviceSample winner = *reducedBest;
     const bool orderedWinner = orderedAdmission && !baseline &&
-            winner.valid && winner.candidateSlot < candidateCount;
+            winner.valid && winner.candidateSlot < slotCount;
     result.admittedCandidateCount = orderedWinner ? winner.candidateSlot + 1u : candidateCount;
     if (tally->scriptMemoryExceeded != 0u) {
         result.status = HipSearchStatus::ScriptMemoryExceeded;
@@ -6947,7 +6980,7 @@ __global__ void FinalizeSearchBatchKernel(
     }
 
     if (winner.valid &&
-        winner.candidateSlot < candidateCount) {
+        winner.candidateSlot < slotCount) {
         const std::uint32_t slot = winner.candidateSlot;
         const DeviceSample candidateBest =
                 candidateBestSamples[slot + 1u];
@@ -6971,7 +7004,7 @@ __global__ void FinalizeSearchBatchKernel(
                     compactRandomSteeringPipeline,
                     compactEditPipeline, sparseMutationPipeline,
                     candidateEdits, sparseCandidateEvents,
-                    eventCounts[slot], slot, candidateCount);
+                    eventCounts[slot], slot, slotCount);
             for (std::uint32_t index = 0u;
                  index < eventCounts[slot]; ++index) {
                 if (!inputCursor.Next(globalBestInputs + index)) {
@@ -7063,6 +7096,104 @@ const void *HipScriptWinnerKernel() {
 
 #else
 
+// Running ahead. One attempt's ticks follow one another, so a batch takes as
+// long as its longest attempt even if the GPU is almost empty; a small batch
+// therefore runs the attempts after it as well, as many as are worth it, and
+// the next calls only choose their best among them. An attempt's result
+// follows from its number and the baseline, and what does not improve on a
+// best does not improve on a later one: a batch's answer is the same whether
+// it was run ahead or not. (Only the reported times differ.)
+#if !defined(FOREVERVALIDATOR_SEARCH_AHEAD)
+#define FOREVERVALIDATOR_SEARCH_AHEAD 262144   // attempts in one run at most (0: never ahead)
+#endif
+struct SearchAhead {
+    // Batches of one size, one after the other, before any is run ahead: a
+    // caller that tries sizes out measures each for itself.
+    static constexpr std::uint32_t SettledAfter = 8u;
+    static constexpr double LongestMilliseconds = 1200.0;
+    static constexpr double LeastGain = 1.08;
+
+    // The run at hand: attempts first.. in slots 0..slots-1.
+    std::uint64_t first = 0u;
+    std::uint32_t slots = 0u;
+    std::vector<std::uint32_t> facts;
+
+    // The calls so far.
+    std::uint64_t next = 0u;        // the attempt after the last batch
+    std::uint64_t since = 0u;       // attempts since this session began, or the numbers jumped
+    std::uint64_t stretch = 0u;     // how many followed one another before a jump (0: none jumped)
+    std::uint32_t size = 0u;
+    std::uint32_t alike = 0u;
+
+    // What the runs of so many attempts gave.
+    std::uint32_t lastSlots = 0u;
+    double lastMilliseconds = 0.0;
+    std::uint32_t mostSlots = Most();
+
+    static std::uint32_t Most() {
+        static const std::uint32_t most = [] {
+            const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_AHEAD");
+            return said != nullptr ? static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)) : std::uint32_t{FOREVERVALIDATOR_SEARCH_AHEAD};
+        }();
+        return most;
+    }
+    // The size that the last search came to stay at: the next session, if it
+    // starts from a promoted best, need not wait again.
+    bool goesOn = false;   // (such a session)
+    static std::atomic<std::uint32_t> &Settled() {
+        static std::atomic<std::uint32_t> settled{0u};
+        return settled;
+    }
+
+    void Drop() { slots = 0u; }
+    bool Holds(std::uint64_t from, std::uint32_t count) const {
+        return slots != 0u && from >= first && from - first <= slots && count <= slots - (from - first);
+    }
+    void Called(std::uint64_t from, std::uint32_t count) {
+        if (size != 0u && from != next) {
+            stretch = since;
+            since = 0u;
+        }
+        if (count != size) {
+            if (size != 0u) Settled().store(0u, std::memory_order_relaxed);   // (sizes are tried out)
+            size = count;
+            alike = 0u;
+            lastSlots = 0u;
+            mostSlots = Most();
+        }
+        if (++alike >= SettledAfter) Settled().store(count, std::memory_order_relaxed);
+        next = from + count;
+        since += count;
+    }
+    // How many attempts to run for a batch, before Called.
+    std::uint32_t Slots(std::uint64_t from, std::uint32_t count, std::uint64_t perBaseline) const {
+        const bool follows = size == count && from == next;
+        if (!follows || (alike < SettledAfter && !(goesOn && Settled().load(std::memory_order_relaxed) == count)) || mostSlots / 2u < count) return count;
+        // What a promotion drops is never much more than what was gone through since the last.
+        const std::uint32_t growth = lastMilliseconds < 0.125 * LongestMilliseconds ? 4u : 2u;
+        std::uint64_t slots = std::min<std::uint64_t>(mostSlots, since * (growth - 1u));
+        if (lastSlots != 0u) {
+            const double room = lastMilliseconds > 0.0 ? LongestMilliseconds / lastMilliseconds : growth;
+            slots = std::min<std::uint64_t>(slots, static_cast<std::uint64_t>(lastSlots * std::clamp(room, 1.0, double(growth))));
+        }
+        if (stretch > since) slots = std::min(slots, stretch - since);
+        if (perBaseline != 0u) slots = std::min(slots, perBaseline - from % perBaseline);
+        slots = std::min(slots, std::numeric_limits<std::uint64_t>::max() - from);
+        return slots < 2u * std::uint64_t{count} ? count : static_cast<std::uint32_t>(slots / count * count);
+    }
+    void Ran(std::uint32_t count, std::uint32_t slotsRun, double milliseconds) {
+        if (lastSlots != 0u && slotsRun > lastSlots && lastMilliseconds > 0.0) {
+            const double gain = (slotsRun / milliseconds) / (lastSlots / lastMilliseconds);
+            if (gain < LeastGain && slotsRun >= lastSlots / 2u * 3u) mostSlots = lastSlots;
+        }
+        if (milliseconds > LongestMilliseconds && slotsRun > count) {
+            mostSlots = std::min(mostSlots, std::max(count, static_cast<std::uint32_t>(slotsRun * (LongestMilliseconds / milliseconds))));
+        }
+        lastSlots = slotsRun;
+        lastMilliseconds = milliseconds;
+    }
+};
+
 struct HipSearchExecutor::Impl {
     struct SimulationKernelMetrics {
         std::uint32_t registersPerThread = 0u;
@@ -7081,6 +7212,7 @@ struct HipSearchExecutor::Impl {
     std::uint64_t residentBytes = 0u;
     std::uint64_t winnerSelectionBytes = 0u;
     std::uint64_t bytesPerCandidate = 0u;
+    std::uint64_t bytesPerSlot = 0u, bytesPerMade = 0u;   // (its parts: what every candidate needs, and those made at once)
     std::uint64_t initialUploadBytes = 0u;
     bool baselineEvaluated = false;
     bool baselineInputsCanonical = false;
@@ -7164,6 +7296,10 @@ struct HipSearchExecutor::Impl {
     // baseline's snapshots they then begin at (BaselineSnapshots): recorded
     // once the ticks spared are worth it, 0 of them before.
     DeviceAllocation<std::uint32_t> startTicks;
+    // AlikeCandidates' keys, drivers and table, and which candidates drive.
+    DeviceAllocation<std::uint32_t> alikeWords;
+    DeviceAllocation<bool> drivingCandidates;
+    bool sharesResults = false;   // (in this batch)
     DeviceAllocation<std::uint32_t> laneOrder;
     DeviceAllocation<std::uint32_t> startKeys;
     DeviceAllocation<std::uint32_t> startCounts;
@@ -7179,6 +7315,13 @@ struct HipSearchExecutor::Impl {
     // How many candidates have scratch memory at once (ScratchLanes), and
     // CandidatePool's count and lists: the lanes twice, the order, the keys.
     std::uint32_t scratchLanes = 0u;
+    // What the caller reserved. The memory may hold more attempts
+    // (configuration.maximumBatchSize): those run ahead.
+    std::uint32_t askedBatchSize = 0u;
+    SearchAhead ahead;
+    DeviceAllocation<std::uint32_t> aheadFacts;
+    // The global best as the last batch gave it, if it did.
+    std::optional<HipSearchBest> knownBest;
     DeviceAllocation<std::uint32_t> poolTaken;
     DeviceAllocation<std::uint32_t> poolLanes;
     DeviceAllocation<DeviceSample> reducedBest;
@@ -7350,6 +7493,11 @@ struct HipSearchExecutor::Impl {
         launch.start = scriptStart.Get();
         return launch;
     }
+    // What the session would hold without anything run ahead.
+    std::uint64_t AskedBytes() const {
+        const std::uint64_t more = BatchBytes(configuration.maximumBatchSize) - BatchBytes(askedBatchSize);
+        return more < residentBytes ? residentBytes - more : residentBytes;
+    }
     // The words of the scripts for so many candidates.
     std::size_t ScriptWords(std::size_t candidates) const {
         return Scripted() ? candidates * ScriptPlaces().words : 0u;
@@ -7412,12 +7560,15 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(activeCandidates);
         ADD_BYTES(batchTally);
         ADD_BYTES(startTicks);
+        ADD_BYTES(alikeWords);
+        ADD_BYTES(drivingCandidates);
         ADD_BYTES(laneOrder);
         ADD_BYTES(startKeys);
         ADD_BYTES(startCounts);
         ADD_BYTES(snapshotWords);
         ADD_BYTES(snapshotRunning);
         ADD_BYTES(poolTaken);
+        ADD_BYTES(aheadFacts);
         ADD_BYTES(poolLanes);
         ADD_BYTES(reducedBest);
         ADD_BYTES(chunkBests);
@@ -7468,10 +7619,13 @@ struct HipSearchExecutor::Impl {
                 sparseScratchEdits.Bytes() + editBacking.Bytes() +
                 eventCounts.Bytes() + mutationCounts.Bytes() +
                 statuses.Bytes() + activeCandidates.Bytes() +
-                startTicks.Bytes() + laneOrder.Bytes() + startKeys.Bytes() +
+                startTicks.Bytes() + alikeWords.Bytes() + drivingCandidates.Bytes() + laneOrder.Bytes() + startKeys.Bytes() +
                 scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
+        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes();
+        bytesPerMade = making / GenerationWorkers(configuration.maximumBatchSize) + 1u;
+        bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
 
     // The scratch memory of one lane; a lane alone holds a whole tile's.
@@ -7675,8 +7829,13 @@ struct HipSearchExecutor::Impl {
         const std::uint64_t blocks = (static_cast<std::uint64_t>(candidates) +
                                       SimulationBlockSize - 1u) /
                 SimulationBlockSize;
+        std::uint32_t most = ResidentBlocks();
+#if FOREVERVALIDATOR_SEARCH_CORE
+        // (the core has no use for it, and leaves few ticks to the present kernel. It is by far the most of a session's memory: 1.6 GB on a RTX 5060)
+        if (usesCore) most = std::max(1u, most / FOREVERVALIDATOR_CORE_SCRATCH_SHARE);
+#endif
         return static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(blocks, ResidentBlocks()) *
+                std::min<std::uint64_t>(blocks, most) *
                 SimulationBlockSize);
     }
 
@@ -7844,12 +8003,53 @@ struct HipSearchExecutor::Impl {
     bool ReserveBatchCapacity(
             std::uint32_t candidateCount,
             std::string *diagnostic) {
-        if (candidateCount <= configuration.maximumBatchSize) {
-            if (diagnostic != nullptr) {
-                diagnostic->clear();
-            }
-            return true;
+        if (candidateCount > configuration.maximumBatchSize) {
+            // (what runs ahead gives its memory back first)
+            if (configuration.maximumBatchSize > askedBatchSize) static_cast<void>(ResizeBatchCapacity(askedBatchSize, nullptr));
+            if (!ResizeBatchCapacity(candidateCount, diagnostic)) return false;
+        } else if (diagnostic != nullptr) {
+            diagnostic->clear();
         }
+        askedBatchSize = std::max(askedBatchSize, candidateCount);
+        return true;
+    }
+
+    // Device memory for so many attempts, about.
+    std::uint64_t BatchBytes(std::uint32_t candidateCount) const {
+        std::uint64_t bytes = std::uint64_t{candidateCount} * bytesPerSlot + std::uint64_t{GenerationWorkers(candidateCount)} * bytesPerMade + std::uint64_t{ScratchLanes(candidateCount)} * LaneBytes(collisionShapeCount);
+#if FOREVERVALIDATOR_SEARCH_CORE
+        if (usesCore) bytes += CoreLanes(candidateCount) * (CoreRecordWords() + 4u) * sizeof(std::uint32_t);
+#endif
+        return bytes;
+    }
+
+    // The most attempts, up to as many, that the session has or gets memory
+    // for without taking more than half of what the card has free: another
+    // session, or another program, finds as much as this one took.
+    std::uint32_t ReserveAhead(std::uint32_t candidateCount, std::uint32_t wanted) {
+        if (wanted <= configuration.maximumBatchSize) return wanted;
+        std::size_t available = 0u, total = 0u;
+        if (hipMemGetInfo(&available, &total) != hipSuccess) return candidateCount;
+        const std::uint64_t held = BatchBytes(configuration.maximumBatchSize), unused = CardFreeMemory(available), room = (unused + held) / 2u;
+        // (and it stays free what an allocation has to leave, and beside it the kernel's own stacks: a caller that looks at the free memory
+        // before each batch must not take the batch for too large)
+        const std::uint64_t lanes = std::min<std::uint64_t>(candidateCount, std::uint64_t{simulationKernelMetrics.activeBlocksPerMultiprocessor} * SimulationBlockSize * multiprocessorCount);
+        const std::uint64_t kept = std::max<std::uint64_t>(std::uint64_t{512} << 20, total / 100u * 15u) + lanes * simulationKernelMetrics.localBytesPerThread / 20u * 23u + (std::uint64_t{64} << 20);
+        const auto fits = [&](std::uint32_t attempts) {
+            const std::uint64_t bytes = BatchBytes(attempts), more = bytes > held ? (bytes - held) / 20u * 23u : 0u;
+            return bytes <= room && more + kept <= unused;
+        };
+        while (wanted > configuration.maximumBatchSize && !fits(wanted)) wanted = wanted / 2u / candidateCount * candidateCount;
+        if (wanted < candidateCount) return candidateCount;
+        if (wanted <= configuration.maximumBatchSize || ResizeBatchCapacity(wanted, nullptr)) return wanted;
+        ahead.mostSlots = configuration.maximumBatchSize;
+        return configuration.maximumBatchSize / candidateCount * candidateCount;
+    }
+
+    bool ResizeBatchCapacity(
+            std::uint32_t candidateCount,
+            std::string *diagnostic) {
+        ahead.Drop();
         const std::uint64_t eventSlots64 =
                 static_cast<std::uint64_t>(candidateCount) *
                 configuration.maximumEventCount;
@@ -7921,6 +8121,7 @@ struct HipSearchExecutor::Impl {
         const std::size_t candidates = candidateCount;
         const std::size_t eventSlots =
                 static_cast<std::size_t>(eventSlots64);
+        const std::size_t scratchSlots = static_cast<std::size_t>(GenerationWorkers(candidateCount)) * configuration.maximumEventCount;
         const std::size_t compactValueSlots =
                 static_cast<std::size_t>(compactValueSlots64);
         const std::size_t winnerSlots =
@@ -7967,7 +8168,8 @@ struct HipSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextMutationCounts;
         DeviceAllocation<DeviceCandidateStatus> nextStatuses;
         DeviceAllocation<bool> nextActiveCandidates;
-        DeviceAllocation<std::uint32_t> nextStartTicks;
+        DeviceAllocation<std::uint32_t> nextStartTicks, nextAlikeWords;
+        DeviceAllocation<bool> nextDrivingCandidates;
         DeviceAllocation<std::uint32_t> nextLaneOrder;
         DeviceAllocation<std::uint32_t> nextStartKeys;
         DeviceAllocation<ChunkBest> nextChunkBests;
@@ -7984,7 +8186,7 @@ struct HipSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextMeshCellScratch;
         DeviceAllocation<std::uint16_t> nextResponseOrderScratch;
         DeviceAllocation<std::uint32_t> nextSimulationResume;
-        DeviceAllocation<std::uint32_t> nextPoolLanes;
+        DeviceAllocation<std::uint32_t> nextPoolLanes, nextAheadFacts;
 #if FOREVERVALIDATOR_SEARCH_CORE
         DeviceAllocation<std::uint32_t> nextCoreCold, nextCoreRecords, nextCarOrder;
 #endif
@@ -8022,11 +8224,11 @@ struct HipSearchExecutor::Impl {
             !nextSparseReferences.Allocate(
                     sparseMutationPipeline ? eventSlots : 0u) ||
             !nextSparseSnapshotReferences.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? scratchSlots : 0u) ||
             !nextSparseEdits.Allocate(
                     sparseMutationPipeline ? eventSlots : 0u) ||
             !nextSparseScratchEdits.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? scratchSlots : 0u) ||
             !nextEditBacking.Allocate(
                     editStorageAliasesTemporary
                             ? 0u : nextEditStorageBytes) ||
@@ -8035,6 +8237,8 @@ struct HipSearchExecutor::Impl {
             !nextStatuses.Allocate(candidates) ||
             !nextActiveCandidates.Allocate(candidates) ||
             !nextStartTicks.Allocate(candidates) ||
+            !nextAlikeWords.Allocate(AlikeCandidates::Words(candidates)) ||
+            !nextDrivingCandidates.Allocate(candidates) ||
             !nextLaneOrder.Allocate(candidates) ||
             !nextStartKeys.Allocate(candidates) ||
             !nextCollisionScratch.Allocate(collisionTileSlots) ||
@@ -8049,6 +8253,7 @@ struct HipSearchExecutor::Impl {
 #if FOREVERVALIDATOR_SEARCH_CORE
             (usesCore && !AllocateCoreCars(candidates, nextCoreCold, nextCoreRecords, nextCarOrder)) ||
 #endif
+            !nextAheadFacts.Allocate(candidateCount > askedBatchSize ? candidates : 0u) ||
             !nextScriptWords.Allocate(ScriptWords(candidates)) ||
             !nextPoolLanes.Allocate(4u * static_cast<std::size_t>(lanes)) ||
             !nextSimulationResume.Allocate(
@@ -8089,6 +8294,8 @@ struct HipSearchExecutor::Impl {
         statuses = std::move(nextStatuses);
         activeCandidates = std::move(nextActiveCandidates);
         startTicks = std::move(nextStartTicks);
+        alikeWords = std::move(nextAlikeWords);
+        drivingCandidates = std::move(nextDrivingCandidates);
         laneOrder = std::move(nextLaneOrder);
         startKeys = std::move(nextStartKeys);
         chunkBests = std::move(nextChunkBests);
@@ -8112,6 +8319,7 @@ struct HipSearchExecutor::Impl {
         coreRecords = std::move(nextCoreRecords);
         carOrder = std::move(nextCarOrder);
 #endif
+        aheadFacts = std::move(nextAheadFacts);
         scriptWords = std::move(nextScriptWords);
         temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
@@ -8191,6 +8399,7 @@ struct HipSearchExecutor::Impl {
     // Copies the global best (sample, state, inputs, counts) to or from
     // the backup.
     hipError_t CopyGlobalBest(bool restore) {
+        if (restore) knownBest.reset();
         const std::pair<std::byte *, std::size_t> parts[] = {
                 {reinterpret_cast<std::byte *>(globalBestSample.Get()), globalBestSample.Bytes()},
                 {reinterpret_cast<std::byte *>(globalBestState.Get()), globalBestState.Bytes()},
@@ -8218,7 +8427,7 @@ struct HipSearchExecutor::Impl {
 
     // How many candidates are made at a time.
     static std::uint32_t GenerationWorkers(std::uint32_t candidates) {
-        return std::min(candidates, 16384u);
+        return sparse_events::ScratchStride(candidates);
     }
 
     // The launches that make a batch's candidates.
@@ -8228,9 +8437,10 @@ struct HipSearchExecutor::Impl {
         const std::uint32_t candidateBlocks =
                 (candidateCount - 1u) / GenerationBlockSize + 1u;
         const std::uint32_t workers = GenerationWorkers(candidateCount);
+        for (std::uint32_t first = 0u; first < candidateCount; first += std::min(workers, candidateCount - first))
         GenerateSearchCandidatesKernel
                 <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
-                workers,
+                workers, first, first + std::min(workers, candidateCount - first),
                 baselineInputs.Get(),
                 static_cast<std::uint32_t>(
                         configuration.baselineInputs.size()),
@@ -8390,7 +8600,7 @@ struct HipSearchExecutor::Impl {
             SparseCandidateEvents(launch.candidateCount),
             eventCounts.Get(),
             statuses.Get(),
-            activeCandidates.Get(),
+            launch.baseline ? activeCandidates.Get() : DrivingCandidates(),
             collisionScratch.Get(),
             shapeCollisionScratch.Get(),
             shapeWorldScratch.Get(),
@@ -8448,6 +8658,14 @@ struct HipSearchExecutor::Impl {
         a.mutableFromTimeMs = mutableFromTimeMs;
         a.evaluationStartTimeMs = configuration.evaluationStartTimeMs;
         a.firstCandidateId = launch.firstCandidateId;
+        // (for measurements: other lengths of a turn)
+        static const std::pair<std::uint32_t, std::uint32_t> turn = [] {
+            const char *const ticks = std::getenv("FOREVERVALIDATOR_CORE_TURN"), *const rounds = std::getenv("FOREVERVALIDATOR_CORE_ROUNDS");
+            return std::pair<std::uint32_t, std::uint32_t>{
+                    ticks != nullptr ? std::max(1, std::atoi(ticks)) : FOREVERVALIDATOR_CORE_TURN, rounds != nullptr ? std::max(0, std::atoi(rounds)) : FOREVERVALIDATOR_CORE_ROUNDS};
+        }();
+        a.turnTicks = turn.first;
+        a.turnRounds = turn.second;
         a.candidateCount = launch.candidateCount;
         a.eventCapacity = static_cast<std::uint32_t>(configuration.maximumEventCount);
         a.candidateBestSamples = candidateBestSamples.Get();
@@ -8464,7 +8682,7 @@ struct HipSearchExecutor::Impl {
         a.sparseCandidateEvents = SparseCandidateEvents(launch.candidateCount);
         a.eventCounts = eventCounts.Get();
         a.statuses = statuses.Get();
-        a.activeCandidates = activeCandidates.Get();
+        a.activeCandidates = DrivingCandidates();
         a.cancellation = cancellation.Get();
         a.limits = limits;
         a.running = running;
@@ -8602,6 +8820,50 @@ struct HipSearchExecutor::Impl {
         return snapshots;
     }
 
+    // The candidates that drive: of those that are alike only one.
+    const bool *DrivingCandidates() const {
+        return sharesResults ? drivingCandidates.Get() : activeCandidates.Get();
+    }
+
+    // Finds the candidates that drive the same, and the tick from which each
+    // does not drive as the baseline.
+    void JoinAlike(std::uint32_t candidateCount) {
+        AlikeCandidates alike;
+        alike.baselineInputs = baselineInputs.Get();
+        alike.baselineInputCount = static_cast<std::uint32_t>(configuration.baselineInputs.size());
+        alike.candidateEvents = candidateEvents.Get();
+        alike.eventCapacity = static_cast<std::uint32_t>(configuration.maximumEventCount);
+        alike.candidateInputValues = candidateInputValues.Get();
+        alike.compactInputOffsets = compactInputOffsets.Get();
+        alike.compactRandomSteeringPipeline = compactRandomSteeringPipeline;
+        alike.compactEditPipeline = compactEditPipeline;
+        alike.sparseMutationPipeline = sparseMutationPipeline;
+        alike.sameInputs = Scripted() || SimulatesStunts();
+        alike.candidateEdits = CandidateEdits(candidateCount);
+        alike.sparseCandidateEvents = SparseCandidateEvents(candidateCount);
+        alike.eventCounts = eventCounts.Get();
+        alike.candidateCount = candidateCount;
+        alike.boundaryControls = mutableBoundaryControls.Get();
+        alike.mutableFromTimeMs = mutableFromTimeMs;
+        alike.tickDurationMs = configuration.tickDurationMs;
+        alike.tickCount = timelineTickCount;
+        alike.activeCandidates = activeCandidates.Get();
+        alike.startTicks = startTicks.Get();
+        const std::uint32_t places = AlikeCandidates::Places(candidateCount);
+        alike.keys = reinterpret_cast<std::uint64_t *>(alikeWords.Get());
+        alike.drivers = alikeWords.Get() + 2u * static_cast<std::size_t>(candidateCount);
+        alike.table = alike.drivers + candidateCount;
+        alike.tableMask = places - 1u;
+        alike.driving = drivingCandidates.Get();
+        const std::uint32_t blocks = (candidateCount - 1u) / GenerationBlockSize + 1u;
+        ReadCandidateControlsKernel<<<blocks, GenerationBlockSize>>>(alike);
+        // (a program that reads the attempt's number tells them apart)
+        sharesResults = !ProgramsReadSearch();
+        if (!sharesResults) return;
+        hipMemsetAsync(alike.table, 0xff, places * sizeof(std::uint32_t));
+        JoinAlikeCandidatesKernel<<<blocks, GenerationBlockSize>>>(alike);
+    }
+
     void OrderLanes(const BaselineSnapshots &snapshots,
                     std::uint32_t candidateCount) {
         const std::uint32_t blocks =
@@ -8617,7 +8879,7 @@ struct HipSearchExecutor::Impl {
         hipMemsetAsync(startCounts.Get(), 0,
                         starts.Bins() * sizeof(std::uint32_t));
         CountStartsKernel<<<blocks, GenerationBlockSize>>>(
-                starts, activeCandidates.Get(), candidateCount,
+                starts, DrivingCandidates(), candidateCount,
                 candidateEvents.Get(),
                 static_cast<std::uint32_t>(configuration.maximumEventCount),
                 candidateInputValues.Get(), compactInputOffsets.Get(),
@@ -8736,6 +8998,45 @@ struct HipSearchExecutor::Impl {
         return hipSuccess;
     }
 
+    // Whether batches may be run ahead: launches are short, and nothing that
+    // an attempt reads changes between two batches.
+    bool RunsAhead() const {
+        return SearchAhead::Most() != 0u && Sliced() && FOREVERVALIDATOR_SEARCH_POOL != 0 && baselineEvaluated && !configuration.orderedAdmission && !ProgramsReadSearch();
+    }
+
+    HipSearchBatchExecution RunBatch(
+            std::uint64_t firstCandidateId, std::uint32_t candidateCount,
+            const std::function<bool()> &cancellationRequested) {
+        if (candidateCount == 0u || candidateCount > askedBatchSize || !RunsAhead()) {
+            ahead.Drop();
+            return ExecuteFilled(firstCandidateId, candidateCount, false, cancellationRequested, candidateCount);
+        }
+        if (ahead.Holds(firstCandidateId, candidateCount)) {
+            const std::uint32_t from = static_cast<std::uint32_t>(firstCandidateId - ahead.first);
+            const auto facts = ahead.facts.begin() + from;
+            if (std::none_of(facts, facts + candidateCount, [](std::uint32_t fact) { return (fact & SlotFailed) != 0u; })) {
+                HipSearchBatchExecution result = Execute(firstCandidateId, candidateCount, false, cancellationRequested, ahead.slots, from, false);
+                if (result.status == HipSearchStatus::Success) ahead.Called(firstCandidateId, candidateCount);
+                else ahead.Drop();
+                if (result.status != HipSearchStatus::AheadFailed) return result;
+                // (cancelled: answered as if nothing had been run ahead)
+                return ExecuteFilled(firstCandidateId, candidateCount, false, cancellationRequested, candidateCount);
+            }
+        }
+        ahead.Drop();
+        const std::uint32_t slots = ReserveAhead(candidateCount, ahead.Slots(firstCandidateId, candidateCount, configuration.candidatesPerBaseline));
+        ahead.Called(firstCandidateId, candidateCount);
+        HipSearchBatchExecution result = ExecuteFilled(firstCandidateId, candidateCount, false, cancellationRequested, slots);
+        if (slots > candidateCount && result.status == HipSearchStatus::AheadFailed) {
+            // (an attempt of the batch itself failed: as if none had been run ahead)
+            ahead.Drop();
+            return ExecuteFilled(firstCandidateId, candidateCount, false, cancellationRequested, candidateCount);
+        }
+        if (result.status == HipSearchStatus::Success) ahead.Ran(candidateCount, slots, result.kernelMilliseconds);
+        else ahead.Drop();
+        return result;
+    }
+
     // A batch, run again while it needed around-walls corners not filled
     // yet, from the global best it started with: its answers are those of
     // tables filled in full.
@@ -8743,7 +9044,8 @@ struct HipSearchExecutor::Impl {
             std::uint64_t firstCandidateId,
             std::uint32_t candidateCount,
             bool baseline,
-            const std::function<bool()> &cancellationRequested) {
+            const std::function<bool()> &cancellationRequested,
+            std::uint32_t slotCount) {
         const bool tables = !configuration.aroundWallsTables.empty();
         std::uint32_t reruns = 0u;
         for (bool rerun = false;; rerun = true, ++reruns) {
@@ -8758,7 +9060,7 @@ struct HipSearchExecutor::Impl {
                 return result;
             }
             HipSearchBatchExecution result = Execute(
-                    firstCandidateId, candidateCount, baseline, cancellationRequested);
+                    firstCandidateId, candidateCount, baseline, cancellationRequested, slotCount, 0u, true);
             result.aroundWallsReruns = reruns;
             if (result.status == HipSearchStatus::ScriptMemoryExceeded) {
                 scriptMemoryWords = std::min(
@@ -8769,6 +9071,14 @@ struct HipSearchExecutor::Impl {
                         configuration.scripts->stackWords);
                 if (!scriptWords.Allocate(
                             ScriptWords(configuration.maximumBatchSize))) {
+                    if (slotCount > candidateCount) {
+                        // (room for the batch's own, perhaps)
+                        ahead.mostSlots = askedBatchSize;
+                        if (ResizeBatchCapacity(askedBatchSize, nullptr)) {
+                            if (CopyGlobalBest(true) == hipSuccess) result.status = HipSearchStatus::AheadFailed;
+                            return result;
+                        }
+                    }
                     result.status = HipSearchStatus::CapacityExceeded;
                     result.diagnostic =
                             "HIP search device allocation failed: the "
@@ -8797,6 +9107,7 @@ struct HipSearchExecutor::Impl {
                 return result;
             }
             if (filled == 0u) return result;
+            ahead.Drop();
             if (baseline) baselineEvaluated = false;
             if (snapshotsFromThisBatch) {
                 // (recorded with corners missing)
@@ -8810,7 +9121,12 @@ struct HipSearchExecutor::Impl {
             std::uint64_t firstCandidateId,
             std::uint32_t candidateCount,
             bool baseline,
-            const std::function<bool()> &cancellationRequested) noexcept {
+            const std::function<bool()> &cancellationRequested,
+            // The attempts that run, or ran: the batch's own from
+            // firstSlot on. Not fresh: they ran with an earlier batch.
+            std::uint32_t slotCount,
+            std::uint32_t firstSlot,
+            bool fresh) noexcept {
         HipSearchBatchExecution result;
         result.firstCandidateId = firstCandidateId;
         result.candidateCount = candidateCount;
@@ -8819,7 +9135,7 @@ struct HipSearchExecutor::Impl {
             result.diagnostic = "HIP condition table is unavailable after a failed upload";
             return result;
         }
-        result.residentDeviceBytes = residentBytes;
+        result.residentDeviceBytes = AskedBytes();
         const std::size_t aliasedEditBytes =
                 editStorageAliasesTemporary
                 ? std::min(
@@ -8860,7 +9176,7 @@ struct HipSearchExecutor::Impl {
         result.winnerSelectionDeviceBytes = winnerSelectionBytes;
         if ((!baseline && !baselineEvaluated) ||
             candidateCount == 0u ||
-            candidateCount > configuration.maximumBatchSize) {
+            candidateCount > askedBatchSize) {
             result.status = HipSearchStatus::InvalidArgument;
             result.diagnostic = !baselineEvaluated && !baseline
                     ? "HIP baseline must be evaluated before mutation batches"
@@ -8903,9 +9219,9 @@ struct HipSearchExecutor::Impl {
                 FOREVERVALIDATOR_SEARCH_LATE_SNAPSHOTS;
         if (baseline) {
             snapshotsTried = true;
-        } else if (LeastRecordingBatch != 0u &&
+        } else if (LeastRecordingBatch != 0u && fresh &&
                    !snapshotsTried && !cancelled &&
-                   candidateCount >= LeastRecordingBatch) {
+                   slotCount >= LeastRecordingBatch) {
             snapshotsTried = true;
             if (ReserveSnapshots()) {
                 snapshotsFromThisBatch = true;
@@ -8919,12 +9235,47 @@ struct HipSearchExecutor::Impl {
                 }
             }
         }
-        result.residentDeviceBytes = residentBytes;
+        result.residentDeviceBytes = AskedBytes();
         result.bytesPerCandidate = bytesPerCandidate;
         result.bytesPerLane = LaneBytes(collisionShapeCount);
-        result.lanes = scratchLanes;
+        result.lanes = ScratchLanes(askedBatchSize);
         result.mostLanes = ScratchLanes(UINT32_MAX);
 
+        const SimulationKernelMetrics *simulationMetrics =
+                &simulationKernelMetrics;
+        result.evaluationCurrentTimeSeconds = currentTimeSeconds;
+        SlicedLaunch simulationSlices;
+        // The batch's answer where nothing in it improves on the best, from
+        // the slots' facts alone: nothing runs for it.
+        const auto unchanged = [&]() {
+            if (!knownBest || firstSlot + candidateCount > ahead.facts.size()) return false;
+            std::uint32_t evaluated = 0u, seen = 0u;
+            std::uint64_t mutations = 0u;
+            for (std::uint32_t slot = firstSlot; slot < firstSlot + candidateCount; ++slot) {
+                const std::uint32_t fact = ahead.facts[slot];
+                seen |= fact;
+                evaluated += (fact & SlotActive) != 0u ? 1u : 0u;
+                mutations += fact >> SlotBits;
+            }
+            if ((seen & (SlotImproves | SlotFailed)) != 0u) return false;
+            result.status = HipSearchStatus::Success;
+            result.admittedCandidateCount = candidateCount;
+            result.evaluatedCandidateCount = evaluated;
+            result.evaluatorCalls = static_cast<std::uint64_t>(evaluated) * evaluationTickCount;
+            result.totalMutationCount = mutations;
+            result.best = *knownBest;
+            result.simulationThreadsPerBlock = SimulationBlockSize;
+            result.simulationRegistersPerThread = simulationMetrics->registersPerThread;
+            result.simulationLocalBytesPerThread = simulationMetrics->localBytesPerThread;
+            result.simulationActiveBlocksPerMultiprocessor = simulationMetrics->activeBlocksPerMultiprocessor;
+            result.simulationTheoreticalOccupancy = simulationMetrics->theoreticalOccupancy;
+            return true;
+        };
+        if (!fresh && cancelled) {
+            result.status = HipSearchStatus::AheadFailed;
+            return result;
+        }
+        if (!fresh && unchanged()) return result;
         Event started;
         Event winnerInitialized;
         Event mutationsGenerated;
@@ -8945,26 +9296,26 @@ struct HipSearchExecutor::Impl {
         }
         hipEventRecord(started.Get());
         SeedCandidateBestSamplesKernel<<<1u, 1u>>>(
-                candidateBestSamples.Get(), globalBestSample.Get());
+                candidateBestSamples.Get() + firstSlot, globalBestSample.Get());
         hipEventRecord(winnerInitialized.Get());
-        GenerateCandidates(firstCandidateId, candidateCount, baseline);
+        if (fresh) {
+        GenerateCandidates(firstCandidateId, slotCount, baseline);
         BaselineSnapshots snapshots;
+        sharesResults = false;
+        if (!baseline && FOREVERVALIDATOR_SEARCH_JOINS_ALIKE != 0) JoinAlike(slotCount);
         if (!baseline &&
             (snapshotCount > 1u ||
              FOREVERVALIDATOR_SEARCH_ORDERS_BY_STEERING != 0)) {
             snapshots = Snapshots();
-            OrderLanes(snapshots, candidateCount);
+            OrderLanes(snapshots, slotCount);
         }
         hipEventRecord(mutationsGenerated.Get());
         const std::uint32_t simulationBlocks =
-                (candidateCount - 1u) / SimulationBlockSize + 1u;
-        const SimulationKernelMetrics *simulationMetrics =
-                &simulationKernelMetrics;
-        result.evaluationCurrentTimeSeconds = currentTimeSeconds;
+                (slotCount - 1u) / SimulationBlockSize + 1u;
         const bool pooled = !baseline && FOREVERVALIDATOR_SEARCH_POOL != 0;
         SimulationLaunch simulation{
-                firstCandidateId, candidateCount, baseline, currentTimeSeconds,
-                pooled ? std::min(simulationBlocks, ResidentBlocks())
+                firstCandidateId, slotCount, baseline, currentTimeSeconds,
+                pooled ? std::min(simulationBlocks, scratchLanes / SimulationBlockSize)
                        : simulationBlocks,
                 simulationResume.Get(), CandidatePool{}, snapshots};
         simulation.pool.resumeStride = scratchLanes;
@@ -9005,7 +9356,6 @@ struct HipSearchExecutor::Impl {
         // (all of the core's blocks run at once; one that ends early had nothing left to do)
         if (usesCore && pooled) simulationMostScale = 1.0;
 #endif
-        SlicedLaunch simulationSlices;
         const hipError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
                           SimulationLimits(simulation.blocks, pooled),
@@ -9026,15 +9376,9 @@ struct HipSearchExecutor::Impl {
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
             if (hipMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, hipMemcpyDeviceToHost) == hipSuccess) {
-                std::fprintf(stderr, "search core: %u attempts, ticks left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
-                             candidateCount, whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
+                std::fprintf(stderr, "search core: %u attempts, %u ticks driven, left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
+                             slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
             }
-        }
-#endif
-#if defined(CORE_SAYS_SAMPLES)
-        if (std::getenv("FOREVERVALIDATOR_CORE_SAMPLES")) for (std::uint32_t i = 0u; i <= candidateCount; ++i) {
-            const DeviceSample &x = candidateBestSamples.Get()[i];
-            std::fprintf(stderr, "S %u %d %.17g %.17g %u %llu\n", i, int(x.valid), x.score, x.timeMs, x.evaluationTick, (unsigned long long)x.logicalOrder);
         }
 #endif
         if (configuration.evaluator.kind ==
@@ -9088,11 +9432,11 @@ struct HipSearchExecutor::Impl {
                         compactRandomSteeringPipeline,
                         compactEditPipeline,
                         sparseMutationPipeline,
-                        CandidateEdits(candidateCount),
-                        SparseCandidateEvents(candidateCount),
+                        CandidateEdits(slotCount),
+                        SparseCandidateEvents(slotCount),
                         eventCounts.Get(),
                         statuses.Get(),
-                        activeCandidates.Get(),
+                        baseline ? activeCandidates.Get() : DrivingCandidates(),
                         collisionScratch.Get(),
                         shapeCollisionScratch.Get(),
                         shapeWorldScratch.Get(),
@@ -9104,7 +9448,7 @@ struct HipSearchExecutor::Impl {
                         scratchLanes,
                         collisionShapeCount,
                         cancellation.Get(),
-                        candidateCount,
+                        slotCount,
                         poolTaken.Get(),
                         ScriptLaunch());
             };
@@ -9125,7 +9469,76 @@ struct HipSearchExecutor::Impl {
                 launchForShapes(std::false_type{});
             }
         }
+        if (sharesResults) {
+            ShareCandidateResultsKernel<<<(slotCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
+                    alikeWords.Get() + 2u * static_cast<std::size_t>(slotCount), eventCounts.Get(), slotCount, firstCandidateId, evaluationTickCount,
+                    candidateBestSamples.Get(), statuses.Get(),
+                    configuration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? finishRefinements.Get() : nullptr);
+        }
+#if defined(CORE_SAYS_SAMPLES)
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAMPLES")) for (std::uint32_t i = 0u; i <= slotCount; ++i) {
+            const DeviceSample &x = candidateBestSamples.Get()[i];
+            std::fprintf(stderr, "S %u %d %.17g %.17g %u %llu\n", i, int(x.valid), x.score, x.timeMs, x.evaluationTick, (unsigned long long)x.logicalOrder);
+        }
+#endif
+        } else {
+            hipEventRecord(mutationsGenerated.Get());
+            hipEventRecord(simulationFinished.Get());
+        }
         hipEventRecord(finishRefined.Get());
+        if (fresh && slotCount > candidateCount) {
+            // What was run ahead: its facts first, and the batch's best only
+            // if there is one to look for.
+            TellSearchSlotsKernel<<<(slotCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
+                    candidateBestSamples.Get(), mutationCounts.Get(), statuses.Get(), activeCandidates.Get(), slotCount,
+                    MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
+                    configuration.evaluator.kind == HipSearchEvaluatorKind::Scripted, aheadFacts.Get());
+            hipEventRecord(finished.Get());
+            while ((error = hipEventQuery(finished.Get())) == hipErrorNotReady) {
+                cancelRequested();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ahead.facts.resize(slotCount);
+            if (error == hipSuccess) error = hipMemcpy(ahead.facts.data(), aheadFacts.Get(), slotCount * sizeof(std::uint32_t), hipMemcpyDeviceToHost);
+            if (error != hipSuccess) {
+                result.status = HipSearchStatus::DeviceFailure;
+                result.diagnostic = HipFailure("synchronizing HIP search batch", error);
+                return result;
+            }
+            result.deviceToHostBytes += slotCount * sizeof(std::uint32_t);
+            std::uint32_t seen = 0u, own = 0u;
+            for (std::uint32_t slot = 0u; slot < slotCount; ++slot) {
+                seen |= ahead.facts[slot];
+                if (slot < candidateCount) own |= ahead.facts[slot];
+            }
+            if (!cancelled && (seen & SlotNeedsScriptMemory) != 0u) {
+                result.status = HipSearchStatus::ScriptMemoryExceeded;
+                return result;
+            }
+            if (!cancelled && (own & SlotFailed) != 0u) {
+                result.status = HipSearchStatus::AheadFailed;
+                return result;
+            }
+            if (!cancelled) {
+                ahead.first = firstCandidateId;
+                ahead.slots = slotCount;
+                if (unchanged()) {
+                    float milliseconds = 0.0f;
+                    hipEventElapsedTime(&milliseconds, started.Get(), finished.Get());
+                    result.kernelMilliseconds = milliseconds;
+                    hipEventElapsedTime(&milliseconds, started.Get(), mutationsGenerated.Get());
+                    result.mutationKernelMilliseconds = milliseconds;
+                    hipEventElapsedTime(&milliseconds, mutationsGenerated.Get(), simulationFinished.Get());
+                    result.simulationKernelMilliseconds = milliseconds;
+                    hipEventElapsedTime(&milliseconds, simulationFinished.Get(), finishRefined.Get());
+                    result.finishRefinementKernelMilliseconds = milliseconds;
+                    simulationSlices.Finish();
+                    result.simulationLaunches = simulationSlices.Launches();
+                    result.longestLaunchMilliseconds = std::max({result.mutationKernelMilliseconds, simulationSlices.LongestMilliseconds(), result.finishRefinementKernelMilliseconds});
+                    return result;
+                }
+            }
+        }
         const bool maximize = MaximizesScore(
                 configuration.evaluator.kind,
                 configuration.evaluator.optionFlags);
@@ -9133,8 +9546,8 @@ struct HipSearchExecutor::Impl {
         TallySearchBatchKernel
                 <<<(candidateCount - 1u) / GenerationBlockSize + 1u,
                    GenerationBlockSize>>>(
-                candidateBestSamples.Get(), mutationCounts.Get(),
-                statuses.Get(), activeCandidates.Get(),
+                candidateBestSamples.Get() + firstSlot, mutationCounts.Get() + firstSlot,
+                statuses.Get() + firstSlot, activeCandidates.Get() + firstSlot,
                 candidateCount, maximize,
                 configuration.evaluator.kind ==
                         HipSearchEvaluatorKind::Scripted,
@@ -9142,22 +9555,22 @@ struct HipSearchExecutor::Impl {
                 batchTally.Get());
         if (configuration.orderedAdmission && !baseline) {
             SelectOrderedWinnerKernel<<<1u, 1u>>>(
-                    candidateBestSamples.Get(), candidateCount,
+                    candidateBestSamples.Get() + firstSlot, candidateCount,
                     batchTally.Get(), reducedBest.Get());
             error = hipGetLastError();
         } else if (configuration.evaluator.kind ==
             HipSearchEvaluatorKind::Scripted) {
             SelectScriptedWinnerKernel<<<1u, 1u>>>(
-                    candidateBestSamples.Get(), candidateCount,
+                    candidateBestSamples.Get() + firstSlot, candidateCount,
                     batchTally.Get(), reducedBest.Get());
             error = hipGetLastError();
         } else {
             FindChunkBestsKernel
                     <<<(candidateCount - 1u) / ChunkSize + 1u, ChunkSize>>>(
-                    candidateBestSamples.Get(), candidateCount,
+                    candidateBestSamples.Get() + firstSlot, candidateCount,
                     batchTally.Get(), maximize, chunkBests.Get());
             SelectWinnerKernel<<<1u, ChunkSize>>>(
-                    candidateBestSamples.Get(), candidateCount,
+                    candidateBestSamples.Get() + firstSlot, candidateCount,
                     chunkBests.Get(), maximize, batchTally.Get(),
                     reducedBest.Get());
             error = hipGetLastError();
@@ -9208,9 +9621,9 @@ struct HipSearchExecutor::Impl {
                         compactRandomSteeringPipeline,
                         compactEditPipeline,
                         sparseMutationPipeline,
-                        CandidateEdits(candidateCount),
-                        SparseCandidateEvents(candidateCount),
-                        candidateCount,
+                        CandidateEdits(slotCount),
+                        SparseCandidateEvents(slotCount),
+                        slotCount,
                         eventCounts.Get(),
                         statuses.Get(),
                         collisionScratch.Get(),
@@ -9264,13 +9677,14 @@ struct HipSearchExecutor::Impl {
                 compactRandomSteeringPipeline,
                 compactEditPipeline,
                 sparseMutationPipeline,
-                CandidateEdits(candidateCount),
-                SparseCandidateEvents(candidateCount),
+                CandidateEdits(slotCount),
+                SparseCandidateEvents(slotCount),
                 eventCounts.Get(),
                 mutationCounts.Get(),
-                statuses.Get(),
+                statuses.Get() + firstSlot,
                 batchTally.Get(),
                 candidateCount,
+                slotCount,
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
                 evaluationTickCount,
@@ -9538,6 +9952,12 @@ struct HipSearchExecutor::Impl {
         }
         if (baseline && result.status == HipSearchStatus::Success) {
             baselineEvaluated = true;
+        }
+        if (result.status == HipSearchStatus::Success) {
+            knownBest = result.best;
+            knownBest->scoringReadings.clear();
+        } else {
+            knownBest.reset();
         }
         if (recording && result.status == HipSearchStatus::Success) {
             error = CountSnapshots();
@@ -9886,6 +10306,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
 
         auto impl = std::make_unique<Impl>();
         impl->configuration = preparedConfiguration;
+        impl->askedBatchSize = preparedConfiguration.maximumBatchSize;
         impl->simulationTimeScale = simulationTimeScale;
         impl->captureTimeScale = captureTimeScale;
         // A kernel of its own only where it pays: the geared drive with
@@ -10146,6 +10567,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         }
         const std::size_t eventSlots =
                 static_cast<std::size_t>(candidateEvents);
+        const std::size_t scratchSlots = static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
         const std::size_t winnerSampleSlots =
                 static_cast<std::size_t>(winnerSampleCount);
         // (the counts above are those of a lane for every candidate)
@@ -10266,11 +10688,11 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->sparseReferences.Allocate(
                     impl->sparseMutationPipeline ? eventSlots : 0u) ||
             !impl->sparseSnapshotReferences.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
             !impl->sparseEdits.Allocate(
                     impl->sparseMutationPipeline ? eventSlots : 0u) ||
             !impl->sparseScratchEdits.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
             !impl->editBacking.Allocate(
                     impl->editStorageAliasesTemporary
                             ? 0u
@@ -10280,6 +10702,8 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->statuses.Allocate(candidates) ||
             !impl->activeCandidates.Allocate(candidates) ||
             !impl->startTicks.Allocate(candidates) ||
+            !impl->alikeWords.Allocate(AlikeCandidates::Words(candidates)) ||
+            !impl->drivingCandidates.Allocate(candidates) ||
             !impl->laneOrder.Allocate(candidates) ||
             !impl->startKeys.Allocate(candidates) ||
             !impl->startCounts.Allocate(StartKeys::MostBins + 1u) ||
@@ -10435,6 +10859,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             }
             impl->initialUploadBytes += sizeof(*distanceBounds);
         }
+        impl->ahead.goesOn = preparedConfiguration.incumbent.has_value();
         if (preparedConfiguration.incumbent) {
             const HipSearchIncumbent &incumbent =
                     *preparedConfiguration.incumbent;
@@ -10544,7 +10969,7 @@ HipSearchBatchExecution HipSearchExecutor::EvaluateBaseline(
         return result;
     }
     HipSearchBatchExecution result =
-            impl_->ExecuteFilled(0u, 1u, true, cancellationRequested);
+            impl_->ExecuteFilled(0u, 1u, true, cancellationRequested, 1u);
     result.hostToDeviceBytes += impl_->initialUploadBytes;
     return result;
 }
@@ -10580,9 +11005,7 @@ HipSearchBatchExecution HipSearchExecutor::RunBatch(
         result.diagnostic = "HIP candidate ID range overflow";
         return result;
     }
-    return impl_->ExecuteFilled(
-            firstCandidateId, candidateCount, false,
-            cancellationRequested);
+    return impl_->RunBatch(firstCandidateId, candidateCount, cancellationRequested);
 }
 
 bool HipSearchExecutor::ReserveBatchCapacity(
@@ -10619,6 +11042,7 @@ bool HipSearchExecutor::UpdateChangedSegmentCount(
         changedSegmentCount > impl_->configuration.mutationSegments.size()) {
         return false;
     }
+    if (impl_->configuration.changedSegmentCount != changedSegmentCount) impl_->ahead.Drop();
     impl_->configuration.changedSegmentCount = changedSegmentCount;
     return true;
 }
@@ -10664,7 +11088,7 @@ bool HipSearchExecutor::UpdateConditionTimes(
 }
 
 std::uint32_t HipSearchExecutor::BatchCapacity() const noexcept {
-    return impl_ ? impl_->configuration.maximumBatchSize : 0u;
+    return impl_ ? impl_->askedBatchSize : 0u;
 }
 
 #endif

@@ -12,6 +12,8 @@ const char *HipSearchStatusName(HipSearchStatus status) noexcept {
     case HipSearchStatus::CapacityExceeded: return "capacity_exceeded";
     case HipSearchStatus::ScriptMemoryExceeded:
         return "script_memory_exceeded";
+    case HipSearchStatus::AheadFailed:
+        return "ahead failed";
     case HipSearchStatus::Cancelled: return "cancelled";
     case HipSearchStatus::DeviceFailure: return "device_failure";
     case HipSearchStatus::UnsupportedPhysicsTransition:

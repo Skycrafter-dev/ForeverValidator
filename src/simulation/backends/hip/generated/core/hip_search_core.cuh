@@ -369,7 +369,12 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     bool hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
     if (snapshot != 0u) {
         const std::int64_t doneTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex) * a.tickDurationMs - a.mutableFromTimeMs;
-        while (hasNextEvent && nextEvent.timeMs <= doneTime) hasNextEvent = inputCursor.Next(&nextEvent);
+        // (its inputs so far move the car as the baseline's, but need not be the same ones: what is held under them shows later)
+        controlState = *a.mutableBoundaryControls;
+        while (hasNextEvent && nextEvent.timeMs <= doneTime) {
+            ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);
+            hasNextEvent = inputCursor.Next(&nextEvent);
+        }
         if (localBest.valid) {
             localBest.candidateId = candidateId;
             localBest.candidateSlot = slot;
@@ -390,14 +395,6 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 
 }  // namespace
 
-// How many ticks a warp of cars makes in its turn, before other cars have theirs, and how many substeps at the least: ticks of
-// one or two substeps are too short for what the change of cars costs.
-#if !defined(FOREVERVALIDATOR_CORE_TURN)
-#define FOREVERVALIDATOR_CORE_TURN 20
-#endif
-#if !defined(FOREVERVALIDATOR_CORE_ROUNDS)
-#define FOREVERVALIDATOR_CORE_ROUNDS 128
-#endif
 // 0: a launch ends when all cars had their turn, with blocks that wait for the last ones.
 #if !defined(FOREVERVALIDATOR_CORE_MORE)
 #define FOREVERVALIDATOR_CORE_MORE 1
@@ -550,7 +547,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALID
 #if defined(CORE_SAYS_SAMPLES)
         ++coreCounts.why[car.why & 15u];
 #endif
-        atomicAdd(a.whys + (car.why < CoreWhys ? car.why : 0u), 1u);
+        atomicAdd(a.whys + (car.why < CoreDrove ? car.why : 0u), 1u);
         if (!CoreWide && (flags & CorePartial) != 0u) {   // (it reads whole records)
             const std::uint32_t *const rest = a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords;
             constexpr std::uint32_t RaceAt = 2u + offsetof(HipCandidatePhysicsState, race) / 4u, RaceEnd = RaceAt + sizeof(state.race) / 4u;
@@ -664,7 +661,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALID
     }
 
     car.stops = 0u;
-    std::uint32_t ticks = 0u;
+    std::uint32_t ticks = 0u, drove = 0u;
     for (std::uint32_t round = 0u;; ++round) {
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
@@ -685,7 +682,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALID
             const bool ready = car.has && car.left == 0u;
             bool begins = HipCoreAny(Everyone, ready);
             if (begins) {
-                car.stops = ticks >= a.limits.ticks || (ticks >= FOREVERVALIDATOR_CORE_TURN && round >= FOREVERVALIDATOR_CORE_ROUNDS);
+                car.stops = ticks >= a.limits.ticks || (ticks >= a.turnTicks && round >= a.turnRounds);
                 begins = !car.stops;
                 ++ticks;
             }
@@ -755,6 +752,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALID
         }
         if (gone) leaves();
         if (car.goes && !gone && car.has && car.left == 0u) {   // its tick is over
+            ++drove;
 #if defined(CORE_SAYS_SAMPLES)
             SayCoreTick("core", slot, tickIndex, state);
             SayUnsaved(words, stride, state);
@@ -883,6 +881,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, FOREVERVALID
             ++tickIndex;
         }
     }
+    if (drove != 0u) atomicAdd(a.whys + CoreDrove, drove);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
     if (car.has && until != UINT32_MAX) cold(until);
