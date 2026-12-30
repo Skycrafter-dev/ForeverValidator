@@ -6,6 +6,10 @@ constexpr std::uint32_t ResumeCold = 0x40000000u;
 constexpr std::uint32_t ResumeColdUntil = ResumeCold - 1u;
 constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) == ResumeCold; }
 
+// Where a record has the car's stunts, with their events' number behind them: as they were when it was saved, and behind that as they are.
+constexpr std::uint32_t CoreStuntsAt = SimulationResumeWords<CudaCandidatePhysicsState>(), CoreStuntWords = ResumeWords<CudaStuntState>() + 1u;
+constexpr std::uint32_t CoreStuntsNow = (CoreStuntsAt + CoreStuntWords + 7u) / 8u * 8u;
+
 constexpr std::uint32_t CoreBlockSize = 32u;
 constexpr std::uint32_t CoreWhys = 8u;
 
@@ -53,6 +57,7 @@ struct CoreArguments {
     // (the wide core's: the conditions, and what they and the programs may read of the search)
     const CudaSearchConditionInstruction *condition;
     std::uint32_t conditionInstructionCount;
+    bool stunts;
     // With race clips: what the forces need of each of the car's sets of numbers with each of its bodies (nearlist::MakeClipDrives).
     const nearlist::Drive *clipDrives;
     std::uint32_t clipBodies;
