@@ -578,7 +578,6 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments a, std::uint
 // The cars of a warp go through the loop together, one substep a round. Each has its own attempt; one whose attempt is over takes
 // the next of the batch. When the turn is over the ticks that have begun are finished, and the cars wait in their records.
 #if defined(__HIP_PLATFORM_AMD__)
-// (one function that the kernel's entries share: they differ in nothing but the size of their scratch, see SafeScratchSize)
 #if !defined(FOREVERVALIDATOR_CORE_ENTRY_CALLS)
 #define FOREVERVALIDATOR_CORE_ENTRY_CALLS __noinline__
 #endif
@@ -1138,17 +1137,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-template <std::size_t kShift>
-__global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
-    [[maybe_unused]] char shift[kShift != 0u ? kShift : 1u];
-    if constexpr (kShift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
-    SearchCore(a);
-}
-// The entry whose scratch has a safe size on this card, null if none has (the kernel there was takes the search then).
+__global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) { SearchCore(a); }
+// (hip_scratch_guard.h; null: the kernel there was takes the search)
 const void *CudaCoreSearchKernel() {
-    static const void *const entries[] = {reinterpret_cast<const void *>(&SimulateSearchCoreKernel<0u>), reinterpret_cast<const void *>(&SimulateSearchCoreKernel<64u>),
-                                          reinterpret_cast<const void *>(&SimulateSearchCoreKernel<128u>)};
-    return HipSafeScratchEntry(entries);
+    const void *const kernel = reinterpret_cast<const void *>(&SimulateSearchCoreKernel);
+    return hip_scratch::Safe({{"search core", kernel}}, nullptr) ? kernel : nullptr;
 }
 #else
 const void *CudaCoreSearchKernel() { return reinterpret_cast<const void *>(SimulateSearchCoreKernel); }

@@ -19,6 +19,9 @@
 #ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_scan.cuh>
+#if defined(__HIPCC__)
+#include "twin/gpu/tw_gpu_capacity.h"
+#endif
 #endif
 
 #include "simulation/backends/cuda/cuda_candidate_events.cuh"
@@ -1743,6 +1746,17 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
     {   // every kernel loaded now (lazy loading: a kernel's first launch makes the work queued after it, on any stream, wait
         // for the work queued before it, so a batch run ahead would wait for the first batch's kernels)
         cudaFuncAttributes a;
+#if defined(__HIPCC__)
+        // (AMD: the build gives every kernel a scratch size its waves may run with, tools/hip_scratch_sizes.py)
+        for (const auto kernel : {&GenerateKernel<kLocalEvents>, &GenerateKernel<kLocalEventsLarge>,
+                                  &GenerateKernel<kLocalEventsHuge>, &GenerateKernel<0u>}) {
+            if (!Check(cudaFuncGetAttributes(&a, kernel), "load", error)) return false;
+            if (a.localSizeBytes < 0 || (a.localSizeBytes != 0 && !tw::gpu::ScratchSizeSafe(static_cast<std::size_t>(a.localSizeBytes)))) {
+                *error = "the attempts' kernel has an unsafe scratch size on this GPU (" + std::to_string(a.localSizeBytes) + " bytes a thread)";
+                return false;
+            }
+        }
+#endif
         if (!Check(cudaFuncGetAttributes(&a, GenerateKernel<kLocalEvents>), "load", error) ||
             !Check(cudaFuncGetAttributes(&a, GenerateKernel<kLocalEventsLarge>), "load", error) ||
             !Check(cudaFuncGetAttributes(&a, GenerateKernel<kLocalEventsHuge>), "load", error) ||

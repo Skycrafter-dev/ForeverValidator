@@ -8,6 +8,8 @@
 #else
 #include <hip/hip_runtime.h>
 
+#include "simulation/backends/hip/hip_scratch_guard.h"
+
 #include <algorithm>
 #include <new>
 #endif
@@ -110,6 +112,11 @@ struct HipDeviceReduce {
             return hipSuccess;
         }
         if (temporaryBytes < bytes) return hipErrorInvalidValue;
+        if (!hip_scratch::Safe({{"reduction", reinterpret_cast<const void *>(ReducePartsKernel<T, Input, Op>)},
+                                {"reduction", reinterpret_cast<const void *>(ReduceFinalKernel<T, Output, Op>)}},
+                               nullptr)) {
+            return hipErrorNotSupported;
+        }
         const std::size_t items = count > 0 ? static_cast<std::size_t>(count) : 0u;
         const unsigned blocks = static_cast<unsigned>(
                 std::clamp<std::size_t>((items + kBlock - 1u) / kBlock, 1u, kMaxBlocks));

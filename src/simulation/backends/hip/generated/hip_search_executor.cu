@@ -57,6 +57,9 @@
 #include "simulation/backends/hip/generated/hip_slice_timer.cuh"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "simulation/backends/hip/hip_scratch_guard.h"
+#endif
 
 // 0: every search runs on the kernels of this file alone.
 #if !defined(FOREVERVALIDATOR_SEARCH_CORE)
@@ -5630,13 +5633,9 @@ template <
         HipHandlingSpecialization Handling,
         bool EightOrderedEllipsoids,
         bool Scripted>
-#if defined(__HIP_PLATFORM_AMD__)
-__device__ __noinline__ void SearchCandidates(
-#else
 __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         SimulationBlockSize,
         SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(
-#endif
         const void *__restrict__ sceneData,
         const void *__restrict__ configurationData,
         const HipCandidateState *__restrict__ branchState,
@@ -7080,33 +7079,6 @@ __global__ void FinalizeSearchBatchKernel(
 }
 #endif
 
-#if defined(__HIP_PLATFORM_AMD__)
-template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted, std::size_t Shift, typename... Arguments>
-__global__ __launch_bounds__(SimulationBlockSize) void SimulateSearchCandidatesKernel(Arguments... arguments) {
-    [[maybe_unused]] char shift[Shift != 0u ? Shift : 1u];
-    if constexpr (Shift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
-    SearchCandidates<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>(arguments...);
-}
-template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted, typename... Arguments>
-const void *SafeSearchCandidatesEntry(void (*)(Arguments...)) {
-#define SEARCH_ENTRY(Shift) reinterpret_cast<const void *>(&SimulateSearchCandidatesKernel<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted, Shift, Arguments...>)
-    static const void *const entries[] = {SEARCH_ENTRY(0u), SEARCH_ENTRY(HipScratchStep), SEARCH_ENTRY(2u * HipScratchStep)};
-#undef SEARCH_ENTRY
-    const void *const safe = HipSafeScratchEntry(entries);
-    return safe != nullptr ? safe : entries[0];
-}
-template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted>
-const void *SearchCandidatesEntry() {
-    return SafeSearchCandidatesEntry<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>(
-            static_cast<decltype(&SearchCandidates<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>)>(nullptr));
-}
-#else
-template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted>
-const void *SearchCandidatesEntry() {
-    return reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>);
-}
-#endif
-
 }  // namespace
 
 #if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
@@ -7115,20 +7087,24 @@ const void *HipScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
     constexpr auto Handling = HipHandlingSpecialization::Generic;
     if (stunts) {
         return eightOrderedEllipsoids
-                ? SearchCandidatesEntry<
+                ? reinterpret_cast<const void *>(
+                          SimulateSearchCandidatesKernel<
                                   HipSearchStuntState, true, Handling, true,
-                                  true>()
-                : SearchCandidatesEntry<
+                                  true>)
+                : reinterpret_cast<const void *>(
+                          SimulateSearchCandidatesKernel<
                                   HipSearchStuntState, true, Handling, false,
-                                  true>();
+                                  true>);
     }
     return eightOrderedEllipsoids
-            ? SearchCandidatesEntry<
+            ? reinterpret_cast<const void *>(
+                      SimulateSearchCandidatesKernel<
                               HipCandidatePhysicsState, false, Handling, true,
-                              true>()
-            : SearchCandidatesEntry<
+                              true>)
+            : reinterpret_cast<const void *>(
+                      SimulateSearchCandidatesKernel<
                               HipCandidatePhysicsState, false, Handling, false,
-                              true>();
+                              true>);
 }
 
 const void *HipScriptFinishKernel(bool eightOrderedEllipsoids) {
@@ -7263,6 +7239,25 @@ hipError_t LaunchMapFill(const nearlist::FillArguments &a) {
     nearlist::FillCells<<<a.blocks, nearlist::FillThreads>>>(a);
     return hipGetLastError();
 }
+#if defined(__HIP_PLATFORM_AMD__)
+// The kernels beside the core's own (hip_scratch_guard.h): those that order the cars, and those that fill the map table.
+bool CarOrderMayRun() {
+    using namespace hip::carorder;
+#define K(kernel) {"order of the cars", reinterpret_cast<const void *>(&kernel)}
+    return hip_scratch::Safe({K(AgainKernel), K(BoxKernel), K(TicksKernel), K(LastKernel), K(CountKernel), K(SumKernel), K(MiddleKernel),
+                              K(FirstsKernel), K(PlaceKernel), K(LeftKernel)}, nullptr);
+#undef K
+}
+bool MapFillMayRun() {
+    const auto names = &nearlist::FillNamesOf<nearlist::FewCandidates, 1u>, crowded = &nearlist::FillNamesOf<nearlist::MostCandidates, nearlist::CrowdedParts>;
+#define K(kernel) {"map table", reinterpret_cast<const void *>(kernel)}
+    return hip_scratch::Safe({K(names), K(crowded), K(&nearlist::FillLists), K(&nearlist::FillCells), K(&nearlist::FillForget)}, nullptr);
+#undef K
+}
+#else
+constexpr bool CarOrderMayRun() { return true; }
+constexpr bool MapFillMayRun() { return true; }
+#endif
 hipError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
     nearlist::FillForget<<<std::min((count - 1u) / nearlist::FillThreads + 1u, 1024u), nearlist::FillThreads>>>(bricks, count);
     return hipGetLastError();
@@ -7553,13 +7548,13 @@ struct HipSearchExecutor::Impl {
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
         std::string ignored;
-        if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
+        if (CoreKernel() == nullptr || !CarOrderMayRun()) return refuse("no safe size of the scratch memory on this card");
         coreSmallBlocks = properties.major < 7;
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr &&
+        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
@@ -8056,19 +8051,21 @@ struct HipSearchExecutor::Impl {
             }
         }
         if (SimulatesStunts()) {
-            return SearchCandidatesEntry<
+            return reinterpret_cast<const void *>(
+                    SimulateSearchCandidatesKernel<
                             HipSearchStuntState,
                             true,
                             Handling,
                             EightOrderedEllipsoids,
-                            false>();
+                            false>);
         }
-        return SearchCandidatesEntry<
+        return reinterpret_cast<const void *>(
+                SimulateSearchCandidatesKernel<
                         HipCandidatePhysicsState,
                         false,
                         Handling,
                         EightOrderedEllipsoids,
-                        false>();
+                        false>);
     }
 
     template <HipHandlingSpecialization Handling>
@@ -8151,7 +8148,63 @@ struct HipSearchExecutor::Impl {
         return true;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Every kernel this search can launch (hip_scratch_guard.h).
+    bool KernelsMayRun(std::string *diagnostic) const {
+        const void *finish = Scripted()
+                ? HipScriptFinishKernel(eightOrderedEllipsoids)
+                : eightOrderedEllipsoids
+                ? reinterpret_cast<const void *>(
+                          RefineSearchFinishTimesKernel<
+                                  HipCandidatePhysicsState, false, true, false>)
+                : reinterpret_cast<const void *>(
+                          RefineSearchFinishTimesKernel<
+                                  HipCandidatePhysicsState, false, false, false>);
+        const void *winner = Scripted()
+                ? HipScriptWinnerKernel()
+                : reinterpret_cast<const void *>(
+                          CaptureSearchWinnerStateKernel<false>);
+#define K(kernel) reinterpret_cast<const void *>(kernel)
+        return hip_scratch::Safe(
+                {{"simulation", SelectedSimulationKernel()},
+                 {"finish refinement", finish},
+                 {"winner capture", winner},
+                 {"seed", K(SeedCandidateBestSamplesKernel)},
+                 {"mutation", K(GenerateSearchCandidatesKernel)},
+                 {"edit encoding", K(EncodeSearchCandidateEditsKernel)},
+                 {"batch counts", K(TallySearchBatchKernel)},
+                 {"chunk bests", K(FindChunkBestsKernel)},
+                 {"winner", K(SelectWinnerKernel)},
+                 {"attempts run ahead", K(TellSearchSlotsKernel)},
+                 {"controls", K(ReadCandidateControlsKernel)},
+                 {"equal attempts", K(JoinAlikeCandidatesKernel)},
+                 {"equal attempts' results", K(ShareCandidateResultsKernel)},
+                 {"groups of attempts", K(GroupLanesKernel)},
+                 {"places of attempts", K(PlaceLanesKernel)},
+                 {"beginnings read", K(ReadBeginningsKernel)},
+                 {"beginnings met", K(MeetInBeginningsKernel)},
+                 {"beginnings left", K(LeaveBeginningsKernel)},
+                 {"beginnings proved", K(ProveBeginningsKernel)},
+                 {"forks sorted within", K(SortForksWithinKernel)},
+                 {"forks sorted apart", K(SortForksApartKernel)},
+                 {"forks placed", K(PlaceForksKernel)},
+                 {"starts counted", K(CountStartsKernel)},
+                 {"starts summed", K(SumStartsKernel)},
+                 {"starts placed", K(PlaceStartsKernel)},
+                 {"ordered winner", K(SelectOrderedWinnerKernel)},
+                 {"scripted winner", K(SelectScriptedWinnerKernel)},
+                 {"summary", K(FinalizeSearchBatchKernel)}},
+                diagnostic);
+#undef K
+    }
+#endif
+
     bool LoadSimulationKernelMetrics(std::string *diagnostic) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!KernelsMayRun(diagnostic)) {
+            return false;
+        }
+#endif
         int device = 0;
         hipDeviceProp_t properties{};
         hipError_t error = hipGetDevice(&device);

@@ -22,6 +22,9 @@
 #include "simulation/backends/cuda/cuda_vehicle_powertrain.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_wheels.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "simulation/backends/hip/hip_scratch_guard.h"
+#endif
 
 namespace forevervalidator::simulation {
 namespace {
@@ -720,6 +723,18 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 ? CudaScriptKernelAs<std::remove_const_t<decltype(unscripted)>>(
                           CudaScriptTimelineKernel())
                 : unscripted;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!hip_scratch::Safe(
+                    {{"timeline", reinterpret_cast<const void *>(execute)},
+                     {"timeline finish refinement",
+                      scripts != nullptr ? CudaScriptTimelineFinishKernel()
+                                         : reinterpret_cast<const void *>(
+                                                   RefineFinishTimesKernel<false>)}},
+                    &result.diagnostic)) {
+            result.status = CudaTimelineStatus::DeviceFailure;
+            return result;
+        }
+#endif
         cudaResult = runToTheEnd([&]() {
             execute<<<blocks, Threads>>>(
                     deviceScene, deviceStaticConfiguration,
