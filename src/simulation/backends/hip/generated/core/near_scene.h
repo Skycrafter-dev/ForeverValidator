@@ -47,13 +47,8 @@ struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint
 struct Kind { Car car; AnyShapes any; };
 struct Ground;
 // Whether the narrow core asks the map table (0: every car goes the way through the lists).
-// (off on Radeon cards: none has run it yet, and the kernels that fill it have no guard for the size of their scratch memory)
 #if !defined(FOREVERVALIDATOR_CORE_MAP)
-#if defined(__HIP_PLATFORM_AMD__)
-#define FOREVERVALIDATOR_CORE_MAP 0
-#else
 #define FOREVERVALIDATOR_CORE_MAP 1
-#endif
 #endif
 // The map table: which triangles a wheel can touch whose center is in a cell of the world, and which flat pieces the car's body can reach from a cell of its middle. bricks null: there is none.
 #ifndef TABLE_WHEEL_BITS

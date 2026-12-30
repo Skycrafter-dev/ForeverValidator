@@ -1,6 +1,7 @@
 #include "engine/game/game_ctn_app.h"
 
 #include <cstddef>
+#include <optional>
 
 #include "engine/core/binary32_math.h"
 #include "engine/core/gm_types.h"
@@ -71,13 +72,20 @@ void CGameCtnApp::UpdateBlockMobils(void) {
         challenge_->RemoveMobilFromRemoveList();
     }
     challenge_->UpdateBlockMobils();
+    // A large map retires thousands of blocks at once.
+    std::optional<ReplaySceneBlockReferences> references;
     challenge_->ReleaseRetiredBlockOwnersAfterMobilRemovalIf(
-            [this](const CGameCtnBlock &block) {
+            [this, &references](const CGameCtnBlock &block) {
                 if (placements_ == nullptr) {
                     return true;
                 }
-                placements_->RemoveRetiredLogicalBlock(block);
-                return !placements_->ReferencesBlock(&block);
+                if (!references.has_value()) {
+                    references = placements_->BlockReferences();
+                }
+                if (references->logicalOnly.count(&block) != 0u) {
+                    placements_->RemoveRetiredLogicalBlock(block);
+                }
+                return references->installed.count(&block) == 0u;
             });
 }
 

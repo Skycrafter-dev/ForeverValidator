@@ -31,11 +31,14 @@ public:
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
     static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
+    // The most memory that a table may take on a card with so much free.
+    static std::size_t Limit(std::size_t available) { return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u); }
+
     // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
     bool Make(const void *scene, const nearlist::Built &near, const nearlist::Car &car, const std::vector<GmVec3> &path) {
         std::size_t available = 0u, total = 0u;
         if (cudaMemGetInfo(&available, &total) != cudaSuccess || path.empty()) return false;
-        limit = std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u);
+        limit = Limit(available);
         // All of the map, or as wide a part of it round the run as takes no more than a third of the memory.
         const nearlist::MapAround around(scene, near);
         const double most = path.size() > 1u ? Said("FOREVERVALIDATOR_CORE_MAP_ASIDE", 1.0e6) : 600.0; double region[6]; bool found = false;
@@ -93,6 +96,7 @@ public:
     }
     // Another session has it now.
     bool Begin() {
+        pending.clear(); pendingAt = 0u; rest.clear(); restAt = 0u;
         for (Poll &poll : polls) poll.waits = false;
         Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
         asked = renewals = launches = renewedAt = 0u; exhausted = false;
@@ -114,6 +118,7 @@ public:
 
     // Before a launch: the blocks that cars asked for in the ones that are over. False: something failed, the table is not to be used any more.
     bool Fill() {
+        answered = false;
         for (std::uint32_t k = 0u; k < Polls; ++k) {
             Poll &poll = polls[(nextPoll + k) % Polls];
             if (!poll.waits || cudaEventQuery(poll.done.Get()) != cudaSuccess) continue;
@@ -122,22 +127,25 @@ public:
             ++launches;
             if (poll.cleared == cleared && poll.made > madeKnown) { usedNow[0] = words[1u + nearlist::WantedMost]; usedNow[1] = words[2u + nearlist::WantedMost]; madeKnown = poll.made; again = again || Over(); }
             behind = behind || count >= Behind();
-            if (count == 0u && !again) continue;
+            if (count == 0u && !again && (!full || exhausted)) continue;   // (full: what is asked for already may never come, nobody asks again)
             const std::vector<std::uint32_t> now = AndAhead(words + 1u, std::min(count, nearlist::WantedMost));
             asked += std::min(count, nearlist::WantedMost);
-            Fill(now.data(), static_cast<std::uint32_t>(now.size()));
+            pending.insert(pending.end(), now.begin(), now.end());
+            if (!answered) Answer();
             // No room for more: what is there now may be of places that nobody goes to any more. All goes out, and what the run and the cars at hand want comes in again.
             // Should that be too much as well, it happens again after a few launches: then this search is none for the table.
             if (again && !full) {   // (more than was guessed)
                 const std::size_t more[2] = {usedNow[0] + usedNow[0] / 4u, 8u * (std::size_t{usedNow[1]} + usedNow[1] / 4u)};
                 full = !Room(lists, more[0], 0u, MostEntries) || !Room(bodyLists, more[1], 0u, MostEntries) || !Room(boxes, bodyLists.Count(), 0u, MostEntries);
-                if (!full) { Clear(); FillRun(); Fill(now.data(), static_cast<std::uint32_t>(now.size())); }
+                if (!full) Renew(now);
             }
             if (full && !exhausted) {
                 exhausted = renewals != 0u && launches - renewedAt < 16u; renewedAt = launches; ++renewals;
-                if (!exhausted) { Clear(); FillRun(); Fill(now.data(), static_cast<std::uint32_t>(now.size())); }
+                if (!exhausted) Renew(now); else { pending.clear(); rest.clear(); pendingAt = restAt = 0u; }
             } else if (count > nearlist::WantedMost) Forget();
         }
+        if (!answered && !pending.empty() && !full && !again) Answer();
+        if (!rest.empty() && pending.empty() && !full && !again) Refill();
         return error == cudaSuccess;
     }
     // After one: what was asked for comes to the host.
@@ -189,7 +197,9 @@ private:
     std::uint32_t nextPoll = 0u, made = nearlist::FirstBlock, empty = 0u, nobody = 0u, usedNow[2] = {};
     std::vector<bool> there, reached;
     std::vector<GmVec3> run;   // the baseline's places, close to each other
-    bool full = false, exhausted = false;
+    std::vector<std::uint32_t> rest; std::size_t restAt = 0u;   // blocks round the run that a table made anew in a batch does not have yet (Refill)
+    std::vector<std::uint32_t> pending; std::size_t pendingAt = 0u;   // asked for by cars, and not made yet (Answer)
+    bool full = false, exhausted = false, answered = false;   // answered: before this launch
     bool behind = false;
     std::function<bool()> pause;   // (Fill of a run)
     std::uint32_t cleared = 0u;
@@ -238,13 +248,41 @@ private:
         }
         for (std::uint32_t z = low[2]; z <= high[2]; ++z) for (std::uint32_t y = low[1]; y <= high[1]; ++y) for (std::uint32_t x = low[0]; x <= high[0]; ++x) places.push_back(x + t.size[0] * (y + t.size[1] * z));
     }
+    // The table anew, between two launches of a batch: what the cars at hand asked for first, and of the run's own blocks a part before every
+    // launch ('Refill'), because all of them would hold the card for up to 0.3 s. Who comes to one that is not there yet asks for it.
+    void Renew(const std::vector<std::uint32_t> &now) {
+        Clear();
+        pending = now; pendingAt = 0u;
+        rest = RunPlaces(); restAt = 0u;
+        Answer();
+    }
+    // What cars asked for: four fillings before a launch, some 28 ms of the card, and the rest before the next ones (thousands of cars that
+    // come to new ground together ask for so much that all of it took up to 0.8 s).
+    void Answer() {
+        answered = true;
+        std::vector<std::uint32_t> places;
+        while (pendingAt < pending.size() && places.size() < 4u * Batch) { const std::uint32_t at = pending[pendingAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        if (pendingAt == pending.size()) { pending.clear(); pendingAt = 0u; }
+        Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+    }
+    // Two fillings, some 14 ms of the card.
+    void Refill() {
+        std::vector<std::uint32_t> places;
+        while (restAt < rest.size() && places.size() < 2u * Batch) { const std::uint32_t at = rest[restAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        if (restAt == rest.size()) { rest.clear(); restAt = 0u; }
+        Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+    }
     void FillRun() {
+        const std::vector<std::uint32_t> places = RunPlaces();
+        if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+    }
+    std::vector<std::uint32_t> RunPlaces() const {
         std::vector<std::uint32_t> places;
         for (const float rings : {0.0f, 1.0f, 2.0f, 3.0f}) {   // (what is nearest first)
             if (rings > static_cast<float>(Rings())) break;
             for (std::size_t i = 0u; i < run.size(); ++i) if (rings == 0.0f || i > 32u * static_cast<std::size_t>(rings)) Round(run[i], rings, places);
         }
-        if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+        return places;
     }
     // The blocks that cars ask for, and those as far beside the run for the next stretch of it: the attempts go about as the run does, and a car that stood at every block of four metres would get nowhere.
     std::vector<std::uint32_t> AndAhead(const std::uint32_t *places, std::uint32_t count) const {
@@ -370,27 +408,60 @@ public:
         const std::lock_guard<std::mutex> lock(Mutex());
         std::vector<One> &all = All();
         for (One &one : all) if (one.key == key) {
-            if (!one.busy && one.map != nullptr && !one.map->Knows(path)) break;   // (made anew)
-            if (!one.busy && one.map != nullptr) { if (one.map->Begin()) { one.busy = true; mine = one.map.get(); } else one.map.reset(); }
+            if (one.busy) return;
+            if (one.map == nullptr) {   // (none, for want of memory perhaps: once more when there is clearly more of it)
+                if (LimitNow() / 5u * 4u <= one.limit) return;
+                break;
+            }
+            if (one.rests != 0u) { --one.rests; return; }   // (the last sessions had too much for it)
+            if (!one.map->Knows(path)) break;   // (made anew)
+            if (one.map->Begin()) { one.busy = true; mine = one.map.get(); } else one.Lose();
             return;
         }
         all.erase(std::remove_if(all.begin(), all.end(), [](const One &one) { return !one.busy; }), all.end());
+        const std::size_t limit = LimitNow();
         std::unique_ptr<CoreMap> map = std::make_unique<CoreMap>();
+        const Making making;
         if (!make(*map)) { map.reset(); static_cast<void>(cudaGetLastError()); }
         mine = map.get();
-        all.push_back({key, mine != nullptr, std::move(map)});   // (without one: known, too)
+        all.push_back({key, mine != nullptr, std::move(map), limit});   // (without one: known, too)
     }
     // broken: not for the next one either.
     void Give(bool broken = false) {
         if (mine == nullptr) return;
         const std::lock_guard<std::mutex> lock(Mutex());
-        for (One &one : All()) if (one.map.get() == mine) { one.busy = false; if (broken) one.map.reset(); }
+        for (One &one : All()) if (one.map.get() == mine) {
+            one.busy = false;
+            // (full again and again: every session would make it twice for nothing, so 1, 3, 7 ... 63 go without)
+            one.exhausted = one.map->Exhausted() ? std::min(one.exhausted + 1u, 6u) : 0u;
+            one.rests = (1u << one.exhausted) - 1u;
+            if (broken) one.Lose();
+        }
         mine = nullptr;
+    }
+    // The memory of the tables that no session uses, for an allocation that finds too little: whether there was any.
+    static bool GiveUpIdle() {
+        if (Making::Now()) return false;   // (this thread has the lock, and they are gone already)
+        const std::lock_guard<std::mutex> lock(Mutex());
+        std::vector<One> &all = All();
+        const std::size_t before = all.size();
+        all.erase(std::remove_if(all.begin(), all.end(), [](const One &one) { return !one.busy && one.map != nullptr; }), all.end());
+        return all.size() != before;
     }
     CoreMap *Get() const { return mine; }
 
 private:
-    struct One { Key key; bool busy = false; std::unique_ptr<CoreMap> map; };
+    // limit: the memory that a table might have had when it was made, or lost. rests: so many sessions more go without it.
+    struct One {
+        Key key; bool busy = false; std::unique_ptr<CoreMap> map; std::size_t limit = 0u; std::uint32_t exhausted = 0u, rests = 0u;
+        void Lose() { map.reset(); limit = std::max(limit, LimitNow()); }
+    };
+    struct Making {
+        Making() { Now() = true; }
+        ~Making() { Now() = false; }
+        static bool &Now() { static thread_local bool now = false; return now; }
+    };
+    static std::size_t LimitNow() { std::size_t available = 0u, total = 0u; return cudaMemGetInfo(&available, &total) == cudaSuccess ? CoreMap::Limit(available) : 0u; }
     static std::mutex &Mutex() { static std::mutex *const mutex = new std::mutex; return *mutex; }
     static std::vector<One> &All() { static std::vector<One> *const all = new std::vector<One>; return *all; }   // (never freed: at the program's end there may be no card any more)
     CoreMap *mine = nullptr;

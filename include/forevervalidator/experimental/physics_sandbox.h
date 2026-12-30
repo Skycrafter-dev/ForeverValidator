@@ -1213,6 +1213,8 @@ public:
     // turboBoostFactor, burnoutPhase, wheelContact, wheelSliding and
     // wheelSurface, and stuntsScore.
     void KeepCarCondition(bool keeps);
+    // The same for wheelShapes and blockClockMs.
+    void KeepWheelShapes(bool keeps);
     // Puts into a state what the tick has of it: tick, timeMs, the car's
     // position, rotation, linearSpeed, angularSpeed, force, torque and
     // localSpeed, body, accelerate, brake, steering, checkpointsCollected,

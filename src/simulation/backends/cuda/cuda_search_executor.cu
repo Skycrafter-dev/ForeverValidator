@@ -1,11 +1,13 @@
 
 #include "simulation/backends/cuda/cuda_search_executor.h"
+#include <forevervalidator/experimental/around_walls_fill.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/pose_secondary.h>
+#include <forevervalidator/experimental/search_angle.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 #include <forevervalidator/experimental/temporal_history.h>
 #include <forevervalidator/experimental/trigger_zone.h>
@@ -54,6 +56,9 @@
 #include "simulation/backends/cuda/cuda_slice_timer.cuh"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "simulation/backends/hip/hip_scratch_guard.h"
+#endif
 
 // 0: every search runs on the kernels of this file alone.
 #if !defined(FOREVERVALIDATOR_SEARCH_CORE)
@@ -235,6 +240,10 @@ void RefuseAllocation(const char *what, std::size_t bytes, std::size_t available
     lastAllocationRefusal = text;
 }
 
+// Gives up device memory that is only kept for a later session (the map
+// tables: CoreMapUse), before an allocation is refused: whether there was any.
+bool GiveUpIdleMemory();
+
 // cudaMemGetInfo's free memory, or the card's own count when lower (HIP's
 // leaves out what graphics hold: gpu_memory_budget.h).
 std::size_t CardFreeMemory(std::size_t available) {
@@ -381,13 +390,24 @@ public:
                 if (info == cudaSuccess) available = CardFreeMemory(available);
             }
         }
+        if (info == cudaSuccess &&
+            !GpuAllocationFitsBudget(count * sizeof(T), available, total) &&
+            GiveUpIdleMemory()) {
+            info = cudaMemGetInfo(&available, &total);
+            if (info == cudaSuccess) available = CardFreeMemory(available);
+        }
         if (info != cudaSuccess ||
             !GpuAllocationFitsBudget(count * sizeof(T), available, total)) {
             RefuseAllocation("device memory", count * sizeof(T), available, total, info);
             return false;
         }
-        const cudaError_t error = cudaMalloc(
+        cudaError_t error = cudaMalloc(
                 reinterpret_cast<void **>(&data_), count * sizeof(T));
+        if (error == cudaErrorMemoryAllocation && GiveUpIdleMemory()) {
+            static_cast<void>(cudaGetLastError());
+            error = cudaMalloc(
+                    reinterpret_cast<void **>(&data_), count * sizeof(T));
+        }
         if (error != cudaSuccess) {
             data_ = nullptr;
             RefuseAllocation("device memory", count * sizeof(T), available, total, error);
@@ -570,6 +590,7 @@ public:
         base_ = base;
         mostScale_ = mostScale;
         milliseconds_ = milliseconds;
+        scale = std::min(scale, mostScale);   // (what another kind of launch learnt)
         scale_ = &scale;
         cudaError_t error = Queue(launch, false, Limits(), runningDevice, runningHost);
         while (error == cudaSuccess) {
@@ -2512,9 +2533,9 @@ __device__ DeviceConditionValue ConditionAngles(
              static_cast<double>(q.z) * q.z);
     const double pitch = fabs(sinPitch) >= 1.0
             ? copysign(1.57079632679489661923, sinPitch)
-            : asin(sinPitch);
-    return {atan2(sinYaw, cosYaw), pitch,
-            atan2(sinRoll, cosRoll), true};
+            : forevervalidator::experimental::SearchAsin(sinPitch);
+    return {forevervalidator::experimental::SearchAtan2(sinYaw, cosYaw), pitch,
+            forevervalidator::experimental::SearchAtan2(sinRoll, cosRoll), true};
 }
 
 // A length of the car's shapes on a car `scale` times as large
@@ -3550,10 +3571,11 @@ __device__ DeviceSample EvaluateState(
         const double sine = sqrt((rx * rx + ry * ry) + rz * rz);
         double rotationError = 0.0;
         if (sine > 1e-12) {
-            const double scale = 2.0 * atan2(sine, rw) / sine;
-            rx *= scale;
-            ry *= scale;
-            rz *= scale;
+            // In the order of pose_target_evaluator.cpp: another one rounds otherwise.
+            const double angle = 2.0 * forevervalidator::experimental::SearchAtan2(sine, rw);
+            rx = rx / sine * angle;
+            ry = ry / sine * angle;
+            rz = rz / sine * angle;
             rotationError = sqrt((evaluator.values[12] * rx * rx +
                                   evaluator.values[11] * ry * ry) +
                                  evaluator.values[13] * rz * rz);
@@ -7304,6 +7326,33 @@ cudaError_t LaunchMapFill(const nearlist::FillArguments &a) {
     nearlist::FillCells<<<a.blocks, nearlist::FillThreads>>>(a);
     return cudaGetLastError();
 }
+#if defined(__HIP_PLATFORM_AMD__)
+// The kernels beside the core's own (hip_scratch_guard.h): those that order the cars, and those that fill the map table.
+bool CarOrderMayRun() {
+    using namespace cuda::carorder;
+#define K(kernel) {"order of the cars", reinterpret_cast<const void *>(&kernel)}
+    return hip_scratch::Safe({K(AgainKernel), K(BoxKernel), K(TicksKernel), K(LastKernel), K(CountKernel), K(SumKernel), K(MiddleKernel),
+                              K(FirstsKernel), K(PlaceKernel), K(LeftKernel)}, nullptr);
+#undef K
+}
+bool MapFillMayRun() {
+    const auto names = &nearlist::FillNamesOf<nearlist::FewCandidates, 1u>, crowded = &nearlist::FillNamesOf<nearlist::MostCandidates, nearlist::CrowdedParts>;
+#define K(kernel) {"map table", reinterpret_cast<const void *>(kernel)}
+    return hip_scratch::Safe({K(names), K(crowded), K(&nearlist::FillLists), K(&nearlist::FillCells), K(&nearlist::FillForget)}, nullptr);
+#undef K
+}
+#else
+constexpr bool CarOrderMayRun() { return true; }
+constexpr bool MapFillMayRun() { return true; }
+#endif
+// (off on Radeon cards until one has run it: FOREVERVALIDATOR_RADEON_MAP=1 for that)
+bool MapTableIsProven() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return std::getenv("FOREVERVALIDATOR_RADEON_MAP") != nullptr;
+#else
+    return true;
+#endif
+}
 cudaError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
     nearlist::FillForget<<<std::min((count - 1u) / nearlist::FillThreads + 1u, 1024u), nearlist::FillThreads>>>(bricks, count);
     return cudaGetLastError();
@@ -7311,6 +7360,20 @@ cudaError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
 #include "simulation/backends/cuda/core/cuda_core_map.cuh"
 }  // namespace
 #endif
+
+namespace {
+bool GiveUpIdleMemory() {
+#if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
+    // (freed, not kept for the session that is being made)
+    ReusedDeviceMemory *const reused = std::exchange(ReusedDeviceMemory::Current(), nullptr);
+    const bool any = CoreMapUse::GiveUpIdle();
+    ReusedDeviceMemory::Current() = reused;
+    return any;
+#else
+    return false;
+#endif
+}
+}  // namespace
 
 struct CudaSearchExecutor::Impl {
     struct SimulationKernelMetrics {
@@ -7593,13 +7656,13 @@ struct CudaSearchExecutor::Impl {
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
         std::string ignored;
-        if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
+        if (CoreKernel() == nullptr || !CarOrderMayRun()) return refuse("no safe size of the scratch memory on this card");
         coreSmallBlocks = properties.major < 7;
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr &&
+        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
@@ -7706,6 +7769,7 @@ struct CudaSearchExecutor::Impl {
     // simulation's and the capture's time limits
     double timerTicksPerMillisecond = 1.0e6;
     double simulationTimeScale = 1.0;
+    double baselineTimeScale = 1.0;   // (the baseline alone: its launches say nothing of a full batch's)
     double captureTimeScale = 1.0;
     MappedCancellation cancellation;
     DeviceAllocation<DeviceSample> globalBestSample;
@@ -8193,7 +8257,63 @@ struct CudaSearchExecutor::Impl {
         return true;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Every kernel this search can launch (hip_scratch_guard.h).
+    bool KernelsMayRun(std::string *diagnostic) const {
+        const void *finish = Scripted()
+                ? CudaScriptFinishKernel(eightOrderedEllipsoids)
+                : eightOrderedEllipsoids
+                ? reinterpret_cast<const void *>(
+                          RefineSearchFinishTimesKernel<
+                                  CudaCandidatePhysicsState, false, true, false>)
+                : reinterpret_cast<const void *>(
+                          RefineSearchFinishTimesKernel<
+                                  CudaCandidatePhysicsState, false, false, false>);
+        const void *winner = Scripted()
+                ? CudaScriptWinnerKernel()
+                : reinterpret_cast<const void *>(
+                          CaptureSearchWinnerStateKernel<false>);
+#define K(kernel) reinterpret_cast<const void *>(kernel)
+        return hip_scratch::Safe(
+                {{"simulation", SelectedSimulationKernel()},
+                 {"finish refinement", finish},
+                 {"winner capture", winner},
+                 {"seed", K(SeedCandidateBestSamplesKernel)},
+                 {"mutation", K(GenerateSearchCandidatesKernel)},
+                 {"edit encoding", K(EncodeSearchCandidateEditsKernel)},
+                 {"batch counts", K(TallySearchBatchKernel)},
+                 {"chunk bests", K(FindChunkBestsKernel)},
+                 {"winner", K(SelectWinnerKernel)},
+                 {"attempts run ahead", K(TellSearchSlotsKernel)},
+                 {"controls", K(ReadCandidateControlsKernel)},
+                 {"equal attempts", K(JoinAlikeCandidatesKernel)},
+                 {"equal attempts' results", K(ShareCandidateResultsKernel)},
+                 {"groups of attempts", K(GroupLanesKernel)},
+                 {"places of attempts", K(PlaceLanesKernel)},
+                 {"beginnings read", K(ReadBeginningsKernel)},
+                 {"beginnings met", K(MeetInBeginningsKernel)},
+                 {"beginnings left", K(LeaveBeginningsKernel)},
+                 {"beginnings proved", K(ProveBeginningsKernel)},
+                 {"forks sorted within", K(SortForksWithinKernel)},
+                 {"forks sorted apart", K(SortForksApartKernel)},
+                 {"forks placed", K(PlaceForksKernel)},
+                 {"starts counted", K(CountStartsKernel)},
+                 {"starts summed", K(SumStartsKernel)},
+                 {"starts placed", K(PlaceStartsKernel)},
+                 {"ordered winner", K(SelectOrderedWinnerKernel)},
+                 {"scripted winner", K(SelectScriptedWinnerKernel)},
+                 {"summary", K(FinalizeSearchBatchKernel)}},
+                diagnostic);
+#undef K
+    }
+#endif
+
     bool LoadSimulationKernelMetrics(std::string *diagnostic) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!KernelsMayRun(diagnostic)) {
+            return false;
+        }
+#endif
         int device = 0;
         cudaDeviceProp properties{};
         cudaError_t error = cudaGetDevice(&device);
@@ -8596,6 +8716,7 @@ struct CudaSearchExecutor::Impl {
                 }
             }
             if (missed.empty()) continue;
+            missed = around_walls::MissedAndNear(host.data() + offset, std::move(missed));
             std::atomic<std::size_t> next{0u};
             const auto fill = [&] {
                 for (std::size_t i; (i = next.fetch_add(1u)) < missed.size();) {
@@ -9695,7 +9816,7 @@ struct CudaSearchExecutor::Impl {
                 ? simulationSlices.Run(
                           SimulationLimits(simulation.blocks, pooled),
                           configuration.launchMilliseconds,
-                          simulationTimeScale, sliceRunning.Get(),
+                          baseline ? baselineTimeScale : simulationTimeScale, sliceRunning.Get(),
                           sliceRunningHost.Get(), launchSimulation,
                           cancelRequested, simulationMostScale)
                 : launchSimulation(false, SliceLimits{}, nullptr);

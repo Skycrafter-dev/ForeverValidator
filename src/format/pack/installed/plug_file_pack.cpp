@@ -295,6 +295,7 @@ int CPlugFilePackLoadHeadersReader::ReadString(std::string *out) {
 void CPlugFilePack::FreeLoadedPack() {
     folders.clear();
     files.clear();
+    fileOfPath_.clear();
     bytes = {};
     key = {};
     dataStart = 0u;
@@ -412,7 +413,8 @@ int CPlugFilePack::LoadHeadersFromMemory() {
                    reader.plainHeader.Size(),
                    computedDigest) &&
            CRYPTO_memcmp(
-                   expectedDigest, computedDigest, sizeof(expectedDigest)) == 0;
+                   expectedDigest, computedDigest, sizeof(expectedDigest)) == 0 &&
+           IndexFilePaths();
 }
 
 static bool HasInstalledPackHeader(const void *data, std::size_t count) {
@@ -531,15 +533,21 @@ int CPlugFilePack::FileDescPlainPath(
                    out, outSize, file->name.c_str());
 }
 
-int CPlugFilePack::FileDescPathMatches(
-        const CPlugFileFidContainer_SFileDesc *file,
-        const char *selectedPath) const {
-    char path[512];
-    if (file == nullptr || selectedPath == nullptr) {
+int CPlugFilePack::IndexFilePaths() {
+    try {
+        fileOfPath_.clear();
+        fileOfPath_.reserve(files.size());
+        for (u32 index = 0u; index < files.size(); index++) {
+            char path[512];
+            // One that is too long is found by no path.
+            if (FileDescPlainPath(&files[index], path, sizeof(path))) {
+                fileOfPath_.emplace(path, index);
+            }
+        }
+    } catch (const std::bad_alloc &) {
         return 0;
     }
-    return FileDescPlainPath(file, path, sizeof(path)) &&
-           pack_strings_equal(path, selectedPath);
+    return 1;
 }
 
 const CPlugFileFidContainer_SFileDesc *CPlugFilePack::FindFileDescByPath(
@@ -547,12 +555,8 @@ const CPlugFileFidContainer_SFileDesc *CPlugFilePack::FindFileDescByPath(
     if (selectedPath == nullptr || selectedPath[0] == '\0') {
         return nullptr;
     }
-    for (const CPlugFileFidContainer_SFileDesc &file : files) {
-        if (FileDescPathMatches(&file, selectedPath)) {
-            return &file;
-        }
-    }
-    return nullptr;
+    const auto found = fileOfPath_.find(selectedPath);
+    return found == fileOfPath_.end() ? nullptr : &files[found->second];
 }
 
 int CPlugFilePack::SelectedPathForPlainRef(

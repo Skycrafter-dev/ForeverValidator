@@ -102,6 +102,7 @@ struct LaneRows {
     SliceWords *words;
     unsigned long long sliceTime;   // GlobalTimer's units
     std::uint32_t launch;           // 0: the batch's first
+    std::uint32_t slicePasses;      // a warp looks at the clock every so many passes
 };
 
 // The device's constant-rate clock: ns on NVIDIA, hipDeviceAttributeWallClockRate on AMD.
@@ -163,7 +164,7 @@ enum : std::uint8_t { kMain = 0, kReplay = 1, kProbe = 2, kTake = 3, kIdle = 4, 
 
 constexpr int kSliceQuads = 2;
 constexpr std::uint32_t kNoJob = 0xFFFFFFFFu;
-constexpr std::uint32_t kSlicePasses = 8u;   // a warp looks at the clock every so many passes
+constexpr std::uint32_t kSlicePasses = 8u;   // a warp looks at the clock every so many passes (slicePasses; 1 where one may take milliseconds)
 
 // One lane's schedule (the job, the tick, the substep, the finish bracket).
 struct Lane {
@@ -477,7 +478,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         if constexpr (Jobs::kSlices) {
             if (slices) {
                 constexpr unsigned kAll = 0xFFFFFFFFu;
-                if (!stopping && ++passes % kSlicePasses == 0u)
+                if (!stopping && ++passes % rows.slicePasses == 0u)
                     stopping = __any_sync(kAll, laneId == 0u && GlobalTimer() - sliceStart >= rows.sliceTime) != 0;
                 if (stopping) {
                     if (due) {
@@ -802,7 +803,7 @@ struct LaneSpace {
         return time == 0ull || slice.bytes == bytes || slice.Alloc(bytes, error);
     }
     // launch, words: a batch in slices, its launch (0: the first) and its words
-    dev::LaneRows Rows(std::uint32_t launch = 0u, dev::SliceWords *words = nullptr) const {
+    dev::LaneRows Rows(std::uint32_t launch = 0u, dev::SliceWords *words = nullptr, std::uint32_t slicePasses = dev::lockstep::kSlicePasses) const {
         const bool on = quantum != 0u && cap != 0u;
         return dev::LaneRows{static_cast<std::uint32_t *>(tickStart.ptr), static_cast<model::TwinState *>(end.ptr),
                              static_cast<model::TwinState *>(finishStart.ptr), lanes,
@@ -810,7 +811,7 @@ struct LaneSpace {
                              on ? reinterpret_cast<uint4 *>(static_cast<unsigned char *>(next.ptr) + dev::lockstep::kRingBytes) : nullptr, cap, qcap,
                              on ? quantum : 0u, margin, marginShift, windowRounds * lanes,
                              jobRounds >= 0xFFFFu ? cap : std::min(cap, jobRounds * lanes),
-                             static_cast<uint4 *>(slice.ptr), words, words != nullptr ? sliceTime : 0ull, launch};
+                             static_cast<uint4 *>(slice.ptr), words, words != nullptr ? sliceTime : 0ull, launch, slicePasses};
     }
     unsigned *Next() const { return static_cast<unsigned *>(next.ptr); }
     std::size_t RingBytes() const { return dev::lockstep::kRingBytes + sizeof(uint4) * dev::lockstep::kBuckets * qcap; }

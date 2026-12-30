@@ -86,7 +86,7 @@ def kernels(path):
 
 
 def safe(scratch):
-    """As HipScratchSizeSafe (src/simulation/backends/hip/hip_scratch_size.h)."""
+    """As hip_scratch::Safe (src/simulation/backends/hip/hip_scratch_guard.h)."""
     return scratch != 0 and (scratch * 32 + 1023) // 1024 % 4 != 0
 
 

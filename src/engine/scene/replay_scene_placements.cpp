@@ -246,33 +246,32 @@ bool ReplaySceneBlockPlacements::ContainsMobil(
             });
 }
 
-bool ReplaySceneBlockPlacements::ReferencesBlock(
-        const CGameCtnBlock *block) const {
-    if (block == nullptr) {
-        return false;
+ReplaySceneBlockReferences ReplaySceneBlockPlacements::BlockReferences()
+        const {
+    ReplaySceneBlockReferences references;
+    std::unordered_set<ReplaySceneInstallationOrdinal> installedOrdinals;
+    for (const ReplaySceneInstallation &installation : installationStream_) {
+        installedOrdinals.insert(installation.InstallationOrdinal());
+        const ReplaySceneBlockPlacement *placement =
+                installation.BlockPlacement();
+        if (placement != nullptr) {
+            references.installed.insert(&placement->Block());
+        }
     }
-    const auto references = [block](
-            const ReplaySceneBlockPlacement &placement) {
-        return &placement.Block() == block;
-    };
-    if (std::any_of(placements_.begin(), placements_.end(), references) ||
-        std::any_of(collisionPlacements_.begin(),
-                    collisionPlacements_.end(),
-                    references) ||
-        std::any_of(dedicatedCollisionPlacements_.begin(),
-                    dedicatedCollisionPlacements_.end(),
-                    references)) {
-        return true;
+    for (const auto *placements :
+         {&collisionPlacements_, &dedicatedCollisionPlacements_}) {
+        for (const ReplaySceneBlockPlacement &placement : *placements) {
+            references.installed.insert(&placement.Block());
+        }
     }
-    return std::any_of(
-            installationStream_.begin(),
-            installationStream_.end(),
-            [block](const ReplaySceneInstallation &installation) {
-                const ReplaySceneBlockPlacement *placement =
-                        installation.BlockPlacement();
-                return placement != nullptr &&
-                       &placement->Block() == block;
-            });
+    for (const ReplaySceneBlockPlacement &placement : placements_) {
+        if (installedOrdinals.count(placement.InstallationOrdinal()) != 0u) {
+            references.installed.insert(&placement.Block());
+        } else {
+            references.logicalOnly.insert(&placement.Block());
+        }
+    }
+    return references;
 }
 
 bool ReplaySceneBlockPlacements::Empty() const {

@@ -6,6 +6,7 @@
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_dyna_frame_state.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -38,6 +39,9 @@ struct ReplayTickRecorder {
         if (keepsConditions && conditions.size() < count) {
             conditions.resize(count);
         }
+        if (keepsShapes && shapes.size() < count) {
+            shapes.resize(count);
+        }
         size = 0u;
         events.clear();
         overAt = std::numeric_limits<std::size_t>::max();
@@ -58,6 +62,19 @@ struct ReplayTickRecorder {
     };
     bool keepsConditions = false;
     std::vector<Condition> conditions;
+    // The wheels where the tick left them, with radii of 0 where one has no
+    // shape, and the clock of moving blocks.
+    struct Shapes {
+        struct Wheel {
+            GmIso4 pose{};
+            GmVec3 radii{0.0f, 0.0f, 0.0f};
+            bool hasShape = false;
+        };
+        std::array<Wheel, 4u> wheels{};
+        std::uint32_t blockClockMs = 0u;
+    };
+    bool keepsShapes = false;
+    std::vector<Shapes> shapes;
     // Until now, for the ticks to come.
     std::uint32_t respawnCount = 0u;
     // Of the first tick that has the race completed.

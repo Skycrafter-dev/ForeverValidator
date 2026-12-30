@@ -522,6 +522,7 @@ void CGameCtnChallenge::RegisterBlockSuppression(
     if (existing == blockSuppressionCandidates_.end()) {
         blockSuppressionCandidates_.push_back({target, suppressor});
     }
+    suppressors_.insert(suppressor);
     if (!target->IsSuppressed()) {
         target->SuppressBy(*suppressor);
     }
@@ -550,8 +551,10 @@ void CGameCtnChallenge::CopyBlockSuppressionCandidates(
 
 void CGameCtnChallenge::RebindSuppressedBlocksAfterRemoval(
         CGameCtnBlock *block) {
-    for (const std::unique_ptr<CGameCtnBlock> &owned : blocks_) {
-        CGameCtnBlock *target = owned.get();
+    const bool suppresses = suppressors_.erase(block) != 0u;
+    for (std::size_t index = 0u; suppresses && index < blocks_.size();
+         ++index) {
+        CGameCtnBlock *target = blocks_[index].get();
         if (target == nullptr || target == block ||
             target->SuppressingBlock() != block) {
             continue;
@@ -633,6 +636,7 @@ void CGameCtnChallenge::ClearConstructedBlocks(void) {
     pylonsToAdd.clear();
     mobilsToRemove.clear();
     blockSuppressionCandidates_.clear();
+    suppressors_.clear();
     blocks_.clear();
     retiredBlocks_.clear();
     ownedBlockInfos_.clear();
@@ -2165,15 +2169,22 @@ int CGameCtnChallenge::RemoveBlock(CGameCtnBlock *block) {
         return 0;
     }
 
-    const auto active = std::find_if(
-            blocks_.begin(),
-            blocks_.end(),
-            [block](const std::unique_ptr<CGameCtnBlock> &owned) {
-                return owned.get() == block;
-            });
+    // Clips are removed one after the other, in their order, so the next one
+    // mostly follows where the last one was.
+    const auto isBlock = [block](const std::unique_ptr<CGameCtnBlock> &owned) {
+        return owned.get() == block;
+    };
+    const auto last = blocks_.begin() +
+                      static_cast<std::ptrdiff_t>(
+                              std::min(lastRemovedAt_, blocks_.size()));
+    auto active = std::find_if(last, blocks_.end(), isBlock);
     if (active == blocks_.end()) {
-        return 0;
+        active = std::find_if(blocks_.begin(), last, isBlock);
+        if (active == last) {
+            return 0;
+        }
     }
+    lastRemovedAt_ = static_cast<std::size_t>(active - blocks_.begin());
 
     struct RemovedBlockUnit {
         CGameCtnBlockUnit *unit = nullptr;
