@@ -740,10 +740,11 @@ class LaunchMarks {
 public:
     void Begin() {
         count_ = 0u;
-        Mark(false);
+        Mark(0u);
     }
-    // launched: what lies between the mark before and this one is a launch
-    void Mark(bool launched = true) {
+    // launched: what lies between the mark before and this one is a launch,
+    // and of which kind (0: is none)
+    void Mark(std::uint32_t launched = 1u) {
         if (count_ == marks_.size()) marks_.push_back(std::make_unique<Event>());
         if (!marks_[count_]->Valid()) return;
         hipEventRecord(marks_[count_]->Get());
@@ -751,11 +752,12 @@ public:
         launched_[count_++] = launched;
     }
     // (the card has done them all)
-    double LongestMilliseconds() const {
+    double LongestMilliseconds(std::uint32_t kind = 0u) const {
         double longest = 0.0;
         for (std::size_t mark = 1u; mark < count_; ++mark) {
+            if (kind != 0u && launched_[mark] != kind) continue;
             float milliseconds = 0.0f;
-            if (launched_[mark] && hipEventElapsedTime(&milliseconds, marks_[mark - 1u]->Get(), marks_[mark]->Get()) == hipSuccess) {
+            if (launched_[mark] != 0u && hipEventElapsedTime(&milliseconds, marks_[mark - 1u]->Get(), marks_[mark]->Get()) == hipSuccess) {
                 longest = std::max(longest, static_cast<double>(milliseconds));
             }
         }
@@ -764,7 +766,7 @@ public:
 
 private:
     std::vector<std::unique_ptr<Event>> marks_;
-    std::vector<bool> launched_;
+    std::vector<std::uint32_t> launched_;
     std::size_t count_ = 0u;
 };
 
@@ -8731,18 +8733,39 @@ struct HipSearchExecutor::Impl {
     }
 
     // How many candidates a launch goes through that makes their inputs, reads
-    // them or puts them in order: none is to hold the card for long.
-    std::uint32_t InputsAtOnce() const {
+    // them, puts them in order (InputPieces), or refines their finish
+    // (FinishPieces): none is to hold the card for long. What a batch took is
+    // measured, and the next one's launches are as large as that allows.
+    enum Pieces : std::uint32_t { InputPieces = 1u, FinishPieces = 2u };
+    std::array<std::uint32_t, 3> piecesHalved{};   // by kind: so often
+    std::uint32_t InputsAtOnce(Pieces kind = InputPieces) const {
+        constexpr std::uint32_t Least = 1024u;
+        static_assert(Least % GenerationBlockSize == 0u);
         std::uint32_t count = std::max<std::uint32_t>(sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
-        while (count > 2048u && count > 600u * multiprocessorCount) count /= 2u;
-        return count;
+        // (each pass, or changed segment, costs its own time: ten took 90 ms on an RTX 5060 for 16,384)
+        const std::uint64_t passes = kind == FinishPieces ? 5u : std::max<std::size_t>(configuration.modifiers.size(), configuration.changedSegmentCount);
+        const std::uint64_t fits = std::uint64_t{1500u} * multiprocessorCount / std::max<std::uint64_t>(passes, 3u);
+        while (count > 2048u && count > fits) count /= 2u;
+        return std::max(std::min(count, Least), count >> std::min(piecesHalved[kind], 31u));
+    }
+    // After a batch, when the card has done it.
+    void MeasurePieces() {
+        if (!Sliced()) return;
+        for (const Pieces kind : {InputPieces, FinishPieces}) {
+            const double longest = inputLaunches.LongestMilliseconds(kind);
+            if (longest > 1.2 * configuration.launchMilliseconds) {
+                if (InputsAtOnce(kind) > 1024u) ++piecesHalved[kind];
+            } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds && piecesHalved[kind] != 0u) {
+                --piecesHalved[kind];
+            }
+        }
     }
     template <typename Launch>
-    void ForInputs(std::uint32_t candidateCount, const Launch &launch) {
-        const std::uint32_t atOnce = InputsAtOnce();
+    void ForInputs(std::uint32_t candidateCount, const Launch &launch, Pieces kind = InputPieces) {
+        const std::uint32_t atOnce = InputsAtOnce(kind);
         for (std::uint32_t first = 0u; first < candidateCount; first += std::min(atOnce, candidateCount - first)) {
             launch(first, (std::min(atOnce, candidateCount - first) - 1u) / GenerationBlockSize + 1u);
-            inputLaunches.Mark();
+            inputLaunches.Mark(kind);
         }
     }
 
@@ -9783,7 +9806,7 @@ struct HipSearchExecutor::Impl {
             return result;
         }
         hipEventRecord(simulationFinished.Get());
-        inputLaunches.Mark(false);
+        inputLaunches.Mark(0u);
 #if FOREVERVALIDATOR_SEARCH_CORE
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
@@ -9876,10 +9899,10 @@ struct HipSearchExecutor::Impl {
                         cancellation.Get(),
                         slotCount,
                         first,
-                        first + std::min(InputsAtOnce(), slotCount - first),
+                        first + std::min(InputsAtOnce(FinishPieces), slotCount - first),
                         poolTaken.Get(),
                         ScriptLaunch());
-                });
+                }, FinishPieces);
             };
             const auto launchForShapes = [&](auto withScripts) {
                 if (eightOrderedEllipsoids) {
@@ -9962,6 +9985,7 @@ struct HipSearchExecutor::Impl {
                     hipEventElapsedTime(&milliseconds, simulationFinished.Get(), finishRefined.Get());
                     result.finishRefinementKernelMilliseconds = milliseconds;
                     simulationSlices.Finish();
+                    MeasurePieces();
                     result.simulationLaunches = simulationSlices.Launches();
                     result.longestLaunchMilliseconds = std::max(inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds());
                     return result;
@@ -10189,6 +10213,7 @@ struct HipSearchExecutor::Impl {
         result.finalizationKernelMilliseconds = milliseconds;
         simulationSlices.Finish();
         captureSlices.Finish();
+        if (fresh) MeasurePieces();
         result.simulationLaunches =
                 Sliced() ? simulationSlices.Launches() : 1u;
         result.longestLaunchMilliseconds = std::max(
