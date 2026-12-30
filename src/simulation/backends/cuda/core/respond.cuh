@@ -24,6 +24,7 @@ struct Answer {
     GmVec3 massCenter; GmMat3 inertia;
     float ofWheel[2], ofBody[2], slide[2];   // [1]: on metal
     float growth, turnScale, turnScaleY, turnMost;
+    GmVec3 rest[4];                          // the wheels' places before their springs give way
     std::uint32_t geared, covered;           // covered 0: such a car is not answered here
 };
 template <typename Parameters>
@@ -34,6 +35,7 @@ __host__ __device__ __forceinline__ Answer AnswerOf(const CudaPackedStaticConfig
     a.ofWheel[0] = t.wheelContactImpulseOther; a.ofWheel[1] = t.wheelContactImpulseMetal; a.ofBody[0] = t.bodyContactImpulseOther; a.ofBody[1] = t.bodyContactImpulseMetal;
     a.slide[0] = t.bodyContactTangentLimitOther; a.slide[1] = t.bodyContactTangentLimitMetal;
     a.growth = t.pointImpulseLinearSpeedGrowthLimitSq; a.turnScale = t.pointImpulseAngularScale; a.turnScaleY = t.pointImpulseAngularYScale; a.turnMost = t.pointImpulseAngularSpeedMax;
+    for (int i = 0; i < 4; ++i) a.rest[i] = h.wheels.wheels[i].restSurfacePose.translation;
     a.geared = h.tuning.handlingModel == static_cast<std::uint32_t>(CSceneVehicleCarHandlingModel_GearedDrive);
     a.covered = h.tuning.wheelForceMode == static_cast<std::uint32_t>(CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse);
     return a;
@@ -88,24 +90,37 @@ __device__ __forceinline__ void Impulse(Moving &moving, const GmMat3 &rotation, 
     moving.angular = Either(hit, angular, moving.angular);
 }
 
+// (the wheels' normals that the car's last contacts left, and these ones did not begin anew)
+template <typename State>
+__device__ __noinline__ void ForgetNormals(State &state, std::uint32_t which) { for (std::uint32_t i = 0u; i < 4u; ++i) if ((which >> i & 1u) != 0u) state.vehicle.wheels.values[i].realTime.accumulatedContactNormal = {}; }
+template <typename State>
+__device__ __noinline__ std::uint32_t OnTurbos(const State &state) { std::uint32_t r = 0u; for (std::uint32_t i = 0u; i < 4u; ++i) r |= cresp::TurnsOnTurbo(static_cast<std::uint32_t>(state.vehicle.wheels.values[i].realTime.contactMaterial)) ? 1u << i : 0u; return r; }
+
 // The car's contacts one after another. false: the present kernel makes this tick (none of its changes counts then).
 template <typename State, typename Its>
-__device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *scene, const Answer &car, State &state, Its &its) {
+__device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *scene, const Answer &car, State &state, Its &its, CudaCarKept &kept) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (scripts look at what the wheels met)
     constexpr bool Seen = true;
 #else
     constexpr bool Seen = false;
 #endif
-    const std::uint32_t count = its.collisionCount;
-    if (count == 0u) return true;
+    const std::uint32_t count = its.collisionCount, old = kept.wheels;
+    if (count == 0u) { if (old != 0u && old < 16u) { ForgetNormals(state, old); kept.wheels = 0u; } return true; }
     if (count > CudaCollisionReplacementCapacity || car.covered == 0u) return false;
     auto &wheels = state.vehicle.wheels.values;
     const GmMat3 rotation = state.body.current.rotation, inverseInertia = state.body.current.inverseInertiaWorld;
     const GmVec3 position = state.body.current.position, center = cd::TransformPoint({rotation, position}, car.massCenter);
-    bool answered = false, sideways = false, body = false;   // (told to the state at the end)
     Moving moving{state.body.current.linearSpeed, state.body.current.angularSpeed};
     GmVec3 sum{0.0f, 0.0f, 0.0f};
-    bool any = false, odd = false;   // (odd: numbers that the short divisions and roots are not made for)
+    // The forces left every wheel without a contact, a material and a replacement (or MoveAnyCar says that they did not): so nothing is
+    // asked of the memory at a wheel's first contact, nor while it is the same wheel's turn.
+    const bool left = old > 15u;
+    // One word for all that is remembered: a bit for each wheel with a normal, with any contact at all, on a turbo, with a normal of before;
+    // whether there was any contact; one for the body, one that is answered, one from the side; the last wheel.
+    constexpr std::uint32_t Moved = 4u, Turbos = 8u, Old = 12u, Any = 1u << 16u, Body = 1u << 17u, Answered = 1u << 18u, Sideways = 1u << 19u, Whose = 20u, Left = 1u << 24u;
+    std::uint32_t notes = (left ? 0xffu | OnTurbos(state) << Turbos | Left : 0u) | (old & 15u) << Old | 4u << Whose;
+    GmVec3 atNormal{0.0f, 0.0f, 0.0f}; float atMost = 0.0f;   // (what the last wheel has now)
+    bool odd = false;   // (odd: numbers that the short divisions and roots are not made for)
     Touch next = ReadBack(its.Place(0u));
     for (std::uint32_t index = 0u; index < count; ++index) {
         const Touch t = next;
@@ -124,14 +139,16 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
         }
         const std::uint32_t material = t.what & 0xffu, wheel = its.car->shape[t.what >> 9u & 7u].wheel;
         const bool onWheel = wheel < 4u;
+        const float absorbed = wheels[wheel & 3u].realTime.damperAbsorb;   // (asked for early)
         const GmVec3 normal = cresp::TransposeDirection(rotation, t.normal);
         const GmVec3 point = cresp::TransposeDirection(rotation, {t.point.x - position.x, t.point.y - position.y, t.point.z - position.z});
         const GmVec3 speed = cresp::TransposeDirection(rotation, moving.At({t.point.x - center.x, t.point.y - center.y, t.point.z - center.z}));
         GmVec3 back = cresp::TransposeDirection(rotation, cd::Negate(t.separation));
         // AbsorbVehicle
+        const bool any = (notes & Any) != 0u;
         const bool absorbs = material != static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Water) && material != static_cast<std::uint32_t>(EPlugSurfaceMaterialId_GolfBall);
         const bool metal = material == static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Metal);
-        answered = answered || absorbs;
+        notes |= Any | (absorbs ? Answered : 0u);
         const float along = AlongNormal(normal, speed);
         const std::uint32_t kind = metal ? 1u : 0u;
         bool hit = absorbs && along < 0.0f;
@@ -140,28 +157,34 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
         if (absorbs && onWheel) {   // AbsorbWheel
             const bool present = fabsf(normal.x) < 0.70710677f;
             // (a turbo's direction; only read of a wheel that stands on one)
-            auto &its = wheels[wheel];
-            auto &real = its.realTime;
-            if (Seen || cresp::TurnsOnTurbo(material) || cresp::TurnsOnTurbo(static_cast<std::uint32_t>(real.contactMaterial))) {
+            auto &real = wheels[wheel].realTime;
+            const std::uint32_t bit = 1u << wheel;
+            const bool turbo = cresp::TurnsOnTurbo(material), same = (notes >> Whose & 7u) == wheel;
+            if (Seen || turbo || (notes >> Turbos & bit) != 0u) {
                 const CudaSceneActor &actor = cd::SceneSection<CudaSceneActor>(scene, scene->actors)[t.actor];
                 real.peerZAxisInCarLocal = cresp::TransposeDirection(state.body.write.rotation, cd::Moves(scene, t.surface) ? cd::MovedBoostAxis(scene, t.surface, state.raceClips.blockClockMs) : actor.boostAxis);
                 real.peerCorpusId = CHmsCorpusId::FromValue(actor.installationOrder + 1u);
             }
             // ApplyWheelReplacement
             const bool out = back.y > 0.0f;
-            const float held = real.damperAbsorb - car.mostAbsorbed;
+            const float held = absorbed - car.mostAbsorbed;
             const bool holds = car.mostAbsorbed >= -cresp::ScalarEpsilon && held <= back.y;
             const float taken = holds ? held : back.y, none = 0.0f * taken;
             const bool blocked = !out || holds;
             real.contactPresent = present;
             real.latestContactPoint = point;
+            float most = same ? atMost : 0.0f;
+            if (!same) atNormal = {0.0f, 0.0f, 0.0f};
+            if (!same && (notes >> Moved & bit) != 0u) { most = real.maxReplacementY; if ((notes & bit) != 0u) atNormal = real.accumulatedContactNormal; }
+            notes = (notes & ~(7u << Whose)) | wheel << Whose | bit << Moved | (present ? 0u : Sideways);
             if (present) {
-                real.accumulatedContactNormal = {normal.x + real.accumulatedContactNormal.x, normal.y + real.accumulatedContactNormal.y, normal.z + real.accumulatedContactNormal.z};
+                notes = (notes & ~(bit << Turbos)) | bit | (turbo ? bit << Turbos : 0u);
+                atNormal = {normal.x + atNormal.x, normal.y + atNormal.y, normal.z + atNormal.z};
+                real.accumulatedContactNormal = atNormal;
                 real.contactMaterial = static_cast<EPlugSurfaceMaterialId>(material);
             }
-            const float most = real.maxReplacementY;
-            real.maxReplacementY = out && taken > most ? taken : most;
-            sideways = sideways || !present;
+            atMost = out && taken > most ? taken : most;
+            if (atMost != 0.0f) real.maxReplacementY = atMost;
             if constexpr (Seen) {
                 if (present) ++real.contactNormalSampleCount;
                 else { real.rejectedNormalContactPoint = point; real.rejectedNormalContact = true; }
@@ -174,13 +197,13 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
             hit = hit && (!present || whole || AlongNormal(normal, without) < 0.0f);
             restitution = present ? -car.ofWheel[kind] : restitution;
             hitSpeed = Either(present && !whole, without, speed);
-            hitPoint = present ? Either(whole, point, its.currentPose.translation) : GmVec3{point.x, car.massCenter.y, point.z};
+            hitPoint = present ? Either(whole, point, {car.rest[wheel].x, car.rest[wheel].y + -absorbed, car.rest[wheel].z}) : GmVec3{point.x, car.massCenter.y, point.z};
         } else if (absorbs) {   // the body
             if (normal.y < -0.75f && car.geared != 0u) {
                 const float of = AlongNormal(normal, back);
                 back = {normal.x * of, normal.y * of, normal.z * of};
             }
-            body = true;
+            notes |= Body;
             if (hit) {   // ApplyBodyContactImpulse
                 const GmVec3 straight = {normal.x * along, normal.y * along, along * normal.z};
                 GmVec3 beside = {speed.x - straight.x, speed.y - straight.y, speed.z - straight.z};
@@ -206,17 +229,19 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
         odd = odd || (shares && !(projection > 1.0e-20f && squared < 1.0e15f));
         const GmVec3 rest = Either(shares, {sum.x - share * sum.x, sum.y - share * sum.y, sum.z - share * sum.z}, sum);
         sum = Either(any, {rest.x + next.x, rest.y + next.y, rest.z + next.z}, next);
-        any = true;
     }
     if (odd) return false;
+    const bool any = (notes & Any) != 0u;
+    if ((notes >> Old & 15u & ~notes) != 0u) ForgetNormals(state, notes >> Old & 15u & ~notes);
+    if ((notes & Left) == 0u && (notes >> Old & 15u) != (notes & 15u)) kept.wheels = notes & 15u;
     its.replacementOverflowCount = any ? 1u : 0u;
     its.replacementSumX = sum.x; its.replacementSumY = sum.y; its.replacementSumZ = sum.z;
     state.body.current.linearSpeed = moving.linear;
     state.body.current.angularSpeed = moving.angular;
     if (any) state.body.dynamicActive = true;
-    if (answered) state.vehicle.airControl.refreshMemory = true;
-    if (sideways) state.vehicle.contacts.lateralSlowDownContactActive = true;
-    if (body) state.vehicle.contacts.bodyContactPresent = true;
+    if ((notes & Answered) != 0u) state.vehicle.airControl.refreshMemory = true;
+    if ((notes & Sideways) != 0u) state.vehicle.contacts.lateralSlowDownContactActive = true;
+    if ((notes & Body) != 0u) state.vehicle.contacts.bodyContactPresent = true;
     return true;
 }
 }  // namespace nearlist

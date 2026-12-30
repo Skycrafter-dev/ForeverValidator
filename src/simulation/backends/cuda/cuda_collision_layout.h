@@ -15,6 +15,9 @@ struct CudaCarKept {
     // The body's constants are the same in CudaDynamicBodyState's parameters
     // and physicalParameters.
     bool bodyConstants = false;
+    // The search core's own (move.cuh, respond.cuh): bits 0-3, the wheels whose contact normal may be another one than zero; bit 4, the
+    // forces left the wheels as the last contacts did (a car whose speed is blocked).
+    std::uint32_t wheels = 15u;
 };
 
 }  // namespace forevervalidator::simulation

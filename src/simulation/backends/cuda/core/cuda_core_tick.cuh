@@ -89,6 +89,7 @@ struct Lane {
         const auto &w = state.vehicle.wheels.values;
         const float wheelY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
+        const bool strict = kept.wheels > 15u && nl::OnTurbos(state) != 0u;   // (else the forces left every wheel without a material: none stands on a turbo)
         GmVec3 lower, upper;
         nl::CarBox(car, pose, wheelY, lower, upper);
         const bool within = lower.x >= mine.lower.x && lower.y >= mine.lower.y && lower.z >= mine.lower.z && upper.x <= mine.upper.x && upper.y <= mine.upper.y && upper.z <= mine.upper.z;
@@ -120,9 +121,6 @@ struct Lane {
         search.Publish(mine, pose, wheelY);
         __syncthreads();
         search.Run(mine, turn, pose, wheelY, lower, upper);
-        bool strict = false;
-#pragma unroll
-        for (std::uint32_t i = 0u; i < 4u; ++i) strict = strict || nl::cresp::TurnsOnTurbo(static_cast<std::uint32_t>(w[i].realTime.contactMaterial));
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = listed && search.room ? ordered : nl::NoList;
         held = later;
@@ -157,6 +155,7 @@ struct Lane {
         if (left > 1000u) left = 1000u;
         split = left > 1u ? exact::Divide(dt, exact::FromUnsignedInteger(left)) : dt;
         remaining = dt;
+        for (std::uint32_t k = 1u; k < left; ++k) remaining -= split;   // (the last one's length)
         substeps = left;
         held = false;
     }
@@ -201,7 +200,7 @@ struct Lane {
                 std::vector<collision::CudaCollision> before(its->collisions, its->collisions + its->collisionCount);
                 collision::Respond<false, true, false, false, false>(scene, configuration, *old, *its, scripts);
                 nl::Touches copy = touches;
-                nl::RespondTogether(scene, answer, *now, copy);
+                { CudaCarKept k = kept; nl::RespondTogether(scene, answer, *now, copy, k); };
                 static std::atomic<int> said{0};
                 if ((std::memcmp(&old->body.current.linearSpeed, &now->body.current.linearSpeed, 24) != 0 || before.size() != found) && said++ < 4) {
                     std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", state.world.tickTimeMs, threadIdx.x, before.size(), found);
@@ -220,14 +219,13 @@ struct Lane {
 #else
             const nl::Answer &its = answer;
 #endif
-            if (!nl::RespondTogether(scene, its, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
+            if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = false; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
             else if (finishes && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = false; why = EventHere; }
         }
         __syncwarp();
         if (answers && left != 0u) {
             dynamics::PostCollision<true>(body, touches);
-            remaining -= split;
             --left;
             if (left == 0u) {   // the tick ends
                 if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<Seen>(state, Own(configuration));

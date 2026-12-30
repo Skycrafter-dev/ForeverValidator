@@ -15,7 +15,7 @@ struct CoreConstants {
     alignas(16) nearlist::Car car;
     alignas(16) nearlist::Answer answer;
     alignas(16) nearlist::Drive drive;
-    static constexpr std::size_t Room = 57u * 1024u - 448u;
+    static constexpr std::size_t Room = 48u * 1024u;   // (a Stadium map's takes 5 to 8 KB without the texture)
     alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
     alignas(16) nearlist::AnyShapes any;             // (the wide core reads it)
 };
@@ -96,6 +96,7 @@ struct CoreArguments {
     std::uint32_t *taken;
     const std::uint32_t *order;
     std::uint32_t *turns;
+    const std::uint32_t *warps;   // how many of them this round has: the first ones of the order
     std::uint32_t *busy;   // for each warp: it is having its turn
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which
