@@ -77,14 +77,18 @@ public:
         return true;
     }
     // The blocks round such a run, before the first launch: those that it goes through itself, and 'Rings' more to its sides where the attempts have had time to leave it (one ring in two seconds).
-    bool Fill(const std::vector<GmVec3> &path) {
+    // It may be thousands of blocks: the card is waited for after every fourth launch, some 28 ms of them, and 'cancelled' is asked then; true: that is all, the cars ask for the rest.
+    template <typename Cancelled>
+    bool Fill(const std::vector<GmVec3> &path, const Cancelled &cancelled) {
         run.clear();
         for (std::size_t i = 0u; i < path.size(); ++i) for (std::uint32_t between = 0u; between < 4u; ++between) {
             const GmVec3 &from = path[i], &to = path[std::min(i + 1u, path.size() - 1u)]; const float part = 0.25f * static_cast<float>(between);
             run.push_back({from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part, from.z + (to.z - from.z) * part});
             if (i + 1u == path.size()) break;
         }
+        pause = [&] { Do(cudaDeviceSynchronize()); return error != cudaSuccess || static_cast<bool>(cancelled()); };
         FillRun();
+        pause = nullptr;
         return error == cudaSuccess;
     }
     // Another session has it now.
@@ -187,6 +191,7 @@ private:
     std::vector<GmVec3> run;   // the baseline's places, close to each other
     bool full = false, exhausted = false;
     bool behind = false;
+    std::function<bool()> pause;   // (Fill of a run)
     std::uint32_t cleared = 0u;
     std::uint32_t asked = 0u, renewals = 0u, launches = 0u, renewedAt = 0u;
     cudaError_t error = cudaSuccess;
@@ -265,8 +270,9 @@ private:
     void Fill(const std::uint32_t *places, std::uint32_t count) {
         const auto began = std::chrono::steady_clock::now();
         std::vector<nearlist::FillWanted> now; std::vector<std::uint32_t> candidates;
-        const auto launch = [&] { if (!now.empty()) Launch(now, candidates); now.clear(); candidates.clear(); };
-        for (std::uint32_t i = 0u; i < count && !full; ++i) {
+        std::uint32_t launched = 0u; bool enough = false;
+        const auto launch = [&] { if (!now.empty()) { Launch(now, candidates); if (pause && ++launched % 4u == 0u) enough = pause(); } now.clear(); candidates.clear(); };
+        for (std::uint32_t i = 0u; i < count && !full && !enough; ++i) {
             const std::uint32_t at = places[i];
             if (at >= there.size() || there[at] || plan.Rim(at)) continue;
             const std::uint32_t first = static_cast<std::uint32_t>(candidates.size());
