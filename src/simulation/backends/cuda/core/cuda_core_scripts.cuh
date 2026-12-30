@@ -24,11 +24,33 @@ __device__ __noinline__ void StartScripts(const CudaRaceScriptLaunch &launch, st
     for (std::uint32_t word = 0u; word < used; ++word) words[word] = launch.start[word];
 }
 
+// The stack and the memory of the scripts of the car at hand. Of its own words each car has the next ones at another place of the
+// card's memory; here the cars of a warp have theirs side by side, and it is one line for all of them.
+struct ScriptsAtHand {
+    static constexpr std::uint32_t StackWords = 1024u, MemoryWords = 1024u;
+    std::uint32_t stack[StackWords];
+    std::uint32_t words[CudaRaceScriptPlaces::Memory + MemoryWords];
+    std::uint32_t *there = nullptr;   // the car's own words, if the memory is here
+
+    __device__ __forceinline__ static void Copy(std::uint32_t *to, const std::uint32_t *from) {
+        const std::uint32_t used = CudaRaceScriptPlaces::Memory + from[CudaRaceScriptPlaces::Memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
+        for (std::uint32_t word = 0u; word < used; ++word) to[word] = from[word];
+    }
+};
+
 // A car's scripts for its turn, from the words as the car's record goes with them; and as they were then, if the turn's ticks do
 // not count after all.
-__device__ __noinline__ void OpenScripts(ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
+__device__ __noinline__ void OpenScripts(ScriptsAtHand &hand, ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
     run = race_scripts::Open(state, static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), static_cast<const CudaPackedSceneHeader *>(scene), launch.places,
                              launch.words + static_cast<std::uint64_t>(slot) * launch.places.words);
+    if (launch.places.stackWords <= ScriptsAtHand::StackWords) run.stack = hand.stack;
+    hand.there = nullptr;
+    if (launch.places.memoryWords <= ScriptsAtHand::MemoryWords) {
+        hand.there = reinterpret_cast<std::uint32_t *>(run.state);
+        ScriptsAtHand::Copy(hand.words, hand.there);
+        run.state = reinterpret_cast<CudaRaceScriptState *>(hand.words);
+        run.memory = hand.words + CudaRaceScriptPlaces::Memory;
+    }
     if (run.installed[0] != 0u) {
         run.setup = run.installed[1];
         run.written = run.installed[2];
@@ -36,13 +58,19 @@ __device__ __noinline__ void OpenScripts(ScriptRun &run, CudaCandidatePhysicsSta
     } else {
         race_scripts::Restore(run);
     }
-    run.Keep();
+    if (hand.there == nullptr) run.Keep();
 }
-__device__ __noinline__ void TakeBackScripts(ScriptRun &run) {
-    std::uint32_t *const to = reinterpret_cast<std::uint32_t *>(run.state);
-    const std::uint32_t used = CudaRaceScriptPlaces::Memory + run.kept[CudaRaceScriptPlaces::Memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
-    for (std::uint32_t word = 0u; word < used; ++word) to[word] = run.kept[word];
+__device__ __noinline__ void TakeBackScripts(ScriptsAtHand &hand, ScriptRun &run) {
+    if (hand.there == nullptr) ScriptsAtHand::Copy(reinterpret_cast<std::uint32_t *>(run.state), run.kept);
     run.installed[0] = 0u;
+}
+// The end of a turn.
+__device__ __noinline__ void SaveScripts(const ScriptsAtHand &hand) {
+    if (hand.there != nullptr) ScriptsAtHand::Copy(hand.there, hand.words);
+}
+// The car's numbers for the physics: what many cars have in common, as long as no script has changed any.
+__device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Numbers(const ScriptRun &run) {
+    return run.written == 0u && !run.materialsWritten ? run.first + run.setup : run.car;
 }
 
 // All that a tick does before its physics.

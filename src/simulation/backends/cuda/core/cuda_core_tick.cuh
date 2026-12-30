@@ -67,7 +67,7 @@ struct Lane {
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        return scripts.car;
+        return Numbers(scripts);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
         return firstConfiguration + state.raceClips.setup;
 #else
@@ -172,7 +172,7 @@ struct Lane {
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = nl::MoveAnyCar(state, scripts.car, kept, step, left == substeps);
+            const bool moved = nl::MoveAnyCar(state, Numbers(scripts), kept, step, left == substeps);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
             const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, left == substeps)
                                                      : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole);
@@ -214,7 +214,7 @@ struct Lane {
 #endif
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const nl::Answer its = nl::AnswerOf(*scripts.car, body.parameters, exact::Divide(1.0f, body.parameters.mass));
+            const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
             const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
 #else

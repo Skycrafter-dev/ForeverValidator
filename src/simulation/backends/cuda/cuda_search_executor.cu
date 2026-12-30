@@ -7134,8 +7134,8 @@ struct CudaSearchExecutor::Impl {
     CudaRaceScriptPlaces ScriptPlaces() const {
         return PlaceCudaRaceScripts(
                 *configuration.scripts, scriptMemoryWords,
-                // (the core goes back to where its turn began)
-                FOREVERVALIDATOR_SEARCH_CORE != 0 ||
+                // (the core goes back to where its turn began, and has small memories twice anyway: ScriptsAtHand)
+                (FOREVERVALIDATOR_SEARCH_CORE != 0 && scriptMemoryWords > 1024u) ||
                 configuration.evaluator.kind ==
                         CudaSearchEvaluatorKind::FinishTime, scriptStackWords);
     }
@@ -9917,7 +9917,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         std::vector<std::uint32_t> scriptStart;
         if (impl->Scripted()) {
             // Most scripts use a fraction of what they may.
-            constexpr std::uint32_t LeastMemory = 2048u;
+            constexpr std::uint32_t LeastMemory = 1024u;   // (the core has so much at hand: ScriptsAtHand)
             scriptStart = PackCudaCandidateScripts(
                     preparedConfiguration.branchScripts);
             impl->scriptMemoryWords = std::min(

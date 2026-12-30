@@ -379,6 +379,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     CudaCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
     cuda::core::Lane<decltype(sums)> car{state, sums, kept};
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+    cuda::core::ScriptsAtHand scriptsAtHand;
+#endif
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
@@ -404,6 +407,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         a.candidateBestSamples[slot + 1u] = best;
         a.resumeWords[lane] = ResumeOver;
         has = false;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        cuda::core::SaveScripts(scriptsAtHand);
+#endif
     };
     // The attempt's run is over: what it found counts if it has met its conditions.
     const auto finishes = [&]() {
@@ -422,6 +428,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             flags = (flags & ~0xffff04u) | (targetDone ? 4u : 0u) | (windowsMet & 0xffffu) << 8u;
         }
         if (car.triggers.Here()) car.triggers.Save();
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        cuda::core::SaveScripts(scriptsAtHand);
+#endif
         flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
         MoveCoreRest<true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     };
@@ -471,7 +480,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        cuda::core::OpenScripts(car.scripts, state, whole, a.scene, a.scripts, slot);
+        cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
 #endif
         has = true;
         if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && raceCompleted)) cold(tickIndex);
@@ -480,7 +489,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const auto leaves = [&]() {
         const std::uint32_t here = tickIndex;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        cuda::core::TakeBackScripts(car.scripts);
+        cuda::core::TakeBackScripts(scriptsAtHand, car.scripts);
 #endif
         load();
         until = here;
