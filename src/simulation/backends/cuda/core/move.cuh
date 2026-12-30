@@ -33,7 +33,8 @@ struct Drive {
     float inverseMass, mass, inverseFeedback, airZScale, cap, mostTurn, halfSpan, reverseBelow, damperRange, damperSign, inverseDamper, inverseSlip, inverseGrounded;
     GmBoxAligned waterBox; float waterHeight;
     float waterFrom[2], waterPerCell[2], waterAbove; std::uint32_t waterCells[2], waterAt, waterOutside, waterPlain;   // (plain 0: InWater asks the general way)
-    struct Fake { float period[2], speed, most; } fakes[8]; float fakeMass[4]; Answer answer; std::uint32_t fakeAt;         // (a row for each material with a bit in 'fake')
+    struct Fake { float period[2], speed, most; } fakes[8]; float fakeMass[4]; Answer answer;   // (a row for each material with a bit in 'fake')
+    std::uint64_t fakeAt;               // the texture's address (CoreConfiguration)
     std::uint32_t covered;              // 0: such a car is not driven here
 };
 
@@ -137,7 +138,7 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
         }
     }
     if ((d.missing & 1u) != 0u) return false;
-    d.fakeAt = static_cast<std::uint32_t>(h.fakeContactTextureRgb.offset); 
+    d.fakeAt = h.fakeContactTextureRgb.offset;
     for (std::uint32_t i = 0u; i < 4u; ++i) {   // (what of the car the ground's knock at a wheel moves: along the wheel's own up)
         const GmVec3 &at = wheels[i].restSurfacePose.translation, lever = {at.x - d.center.x, at.y - d.center.y, at.z - d.center.z};
         const GmMat3 &m = d.inertia; const GmVec3 a = {0.0f * lever.y - lever.z, 0.0f * lever.z - lever.x * 0.0f, lever.x - 0.0f * lever.y};
@@ -458,7 +459,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
                 const GmVec3 &at = cfacts::Wheel(configuration, i).restSurfacePose.translation;
                 const GmVec3 there = {(bx.x * at.x + by.x * at.y) + bz.x * at.z + position.x, (bx.y * at.x + by.y * at.y) + bz.y * at.z + position.y, (bx.z * at.x + by.z * at.y) + bz.z * at.z + position.z};
                 const std::uint32_t pixelX = cfor::FakeContactTextureIndex(there.x, kind.period[0], VehicleFakeContactTextureWidth), pixelY = cfor::FakeContactTextureIndex(there.z, kind.period[1], VehicleFakeContactTextureHeight);
-                const std::uint8_t pixel = *(reinterpret_cast<const std::uint8_t *>(configuration) + car.fakeAt + (pixelY * VehicleFakeContactTextureWidth + pixelX) * VehicleFakeContactTextureBytesPerPixel);
+                const std::uint8_t pixel = *(reinterpret_cast<const std::uint8_t *>(car.fakeAt) + (pixelY * VehicleFakeContactTextureWidth + pixelX) * VehicleFakeContactTextureBytesPerPixel);
                 if (pixel == 0u) continue;
                 float up = (quick::DivideBy(cx::FromUnsignedInteger(pixel), 255.0f, 1.0f / 255.0f) * speed.z) * kind.speed;
                 if (kind.most < up) up = kind.most;
