@@ -25,7 +25,12 @@ static_assert(sizeof(Node) == 256u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
 struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
-struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6], low[3][8], high[3][8], unit[8][4], least[8]; std::uint32_t shape[8]; };  // low, high: the boxes, x y z (y of a wheel from its height); unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
+// boxes: their upper and lower sides in levels (Level), a byte a shape with its highest bit set, the wheels' word and the others': x upper, x lower, z upper, z lower; tall: the others' y, upper, lower.
+// levels: scale and begin of the upward count, over where the shapes' upper sides are, and of the downward one, over the lower sides, for x, z, the others' y and the height of a wheel (whose half is in the begins). wheel: the wheels' support across and around the axis; support: the others', xx yy zz yz.
+struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; };  // begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
+// A place as one of 127 levels, never falling where the place rises (scale below 0: never rising); not a number: 0.
+constexpr float MostLevel = 126.0f;
+inline std::uint32_t LevelOf(float place, float scale, float begin) { const float at = std::fmaf(place, scale, begin); return static_cast<std::uint32_t>(std::fmaf(at > 0.0f ? (at < 1.0f ? at : 1.0f) : 0.0f, MostLevel, 8388608.0f) - 8388608.0f); }
 struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
 // What the shapes of other cars have besides: spheres (a bit each), and shapes that hang on another one, whose places are put together from the
 // first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
@@ -192,7 +197,6 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
         if (at >= 8u) return false;
         if (s.wheel < 4u) wheels |= 1u << s.wheel;
         car.hot.x[at] = s.center[0]; car.hot.y[at] = s.center[1]; car.hot.z[at] = s.center[2]; car.hot.shape[at] = i;
-        for (int k = 0; k < 6; ++k) car.hot.support[at][k] = s.support[k];
         // The sum over the axes of (axis . p / radius)^2 as the square of (x * 0, y * 1 + z * 2, z * 3): x is alone in it, as is tested below.
         double xx = 0.0, yy = 0.0, zz = 0.0, yz = 0.0;
         for (int k = 0; k < 3; ++k) { const double x = double(s.axis[3 * k]) * s.perRadius[k], y = double(s.axis[3 * k + 1]) * s.perRadius[k], z = double(s.axis[3 * k + 2]) * s.perRadius[k]; xx += x * x; yy += y * y; zz += z * z; yz += y * z; }
@@ -204,17 +208,37 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
     }
     if (wheels != 15u || others != 8u) return false;
     // The sieve asks the four wheels as one ellipsoid with its axis across the car, and the others as turned about that axis alone.
-    float across = 0.0f, around = 0.0f;
+    Hot &hot = car.hot;
+    float across = 0.0f, around = 0.0f, low[3][8], high[3][8], sides[2][3][2], heights[2] = {1e30f, -1e30f}, tall = 0.0f;
+    for (auto &side : sides) for (auto &axis : side) { axis[0] = 1e30f; axis[1] = -1e30f; }
     for (int i = 0; i < 8; ++i) {
-        const float *s = car.hot.support[i];
+        const float *s = car.shape[hot.shape[i]].support;
         if (s[3] != 0.0f || s[5] != 0.0f || (i < 4 && s[4] != 0.0f)) return false;
         if (i < 4) { across = std::max(across, s[0]); around = std::max(around, std::max(s[1], s[2])); }
+        else for (int k = 0; k < 4; ++k) hot.support[i - 4][k] = s[k < 3 ? k : 4];
     }
-    for (int i = 0; i < 4; ++i) { car.hot.support[i][0] = across; car.hot.support[i][1] = car.hot.support[i][2] = around; }
+    hot.wheel[0] = across; hot.wheel[1] = around;
     for (int i = 0; i < 8; ++i) for (int a = 0; a < 3; ++a) {
-        const float half = std::sqrt(car.hot.support[i][a]) * 1.0002f + 0.002f, center = a == 0 ? car.hot.x[i] : a == 1 ? (i < 4 ? 0.0f : car.hot.y[i]) : car.hot.z[i];
-        car.hot.low[a][i] = center - half; car.hot.high[a][i] = center + half;
+        const float half = std::sqrt(i < 4 ? (a == 0 ? across : around) : hot.support[i - 4][a]) * 1.0002f + 0.002f, center = a == 0 ? hot.x[i] : a == 1 ? hot.y[i] : hot.z[i];
+        low[a][i] = center - half; high[a][i] = center + half;
+        if (a == 1 && i < 4) { tall = half; heights[0] = std::min(heights[0], center - 0.3f); heights[1] = std::max(heights[1], center + 0.15f); }
+        else if (hot.shape[i] < count) for (int k = 0; k < 2; ++k) { const float at = k == 0 ? high[a][i] : low[a][i]; sides[k][a][0] = std::min(sides[k][a][0], at); sides[k][a][1] = std::max(sides[k][a][1], at); }
     }
+    const auto counts = [](float (&to)[4], const float (&up)[2], const float (&down)[2], float half) {   // (a little more than the sides, so that the last level is one that has all behind it)
+        const float a = 0.98f / (up[1] - up[0] + 0.01f), b = 0.98f / (down[1] - down[0] + 0.01f);
+        to[0] = a; to[1] = 0.01f - (up[0] + half) * a; to[2] = -b; to[3] = 0.99f + (down[0] - half) * b;
+    };
+    counts(hot.levels[0], sides[0][0], sides[1][0], 0.0f); counts(hot.levels[1], sides[0][2], sides[1][2], 0.0f); counts(hot.levels[2], sides[0][1], sides[1][1], 0.0f); counts(hot.levels[3], heights, heights, tall);
+    hot.begin = 0.01f - heights[0] * hot.levels[3][0];
+    std::memset(hot.boxes, 0, sizeof hot.boxes); std::memset(hot.tall, 0, sizeof hot.tall);
+    for (int i = 0; i < 8; ++i) {
+        const auto put = [&](std::uint32_t &word, std::uint32_t level) { word |= (level | 0x80u) << (8 * (i & 3)); };
+        for (int k = 0; k < 2; ++k) { const float (&n)[4] = hot.levels[k]; const int a = 2 * k; put(hot.boxes[4 * k + i / 4], LevelOf(high[a][i], n[0], n[1])); put(hot.boxes[4 * k + 2 + i / 4], LevelOf(low[a][i], n[2], n[3])); }
+        if (i >= 4) { const float (&n)[4] = hot.levels[2]; put(hot.tall[0], LevelOf(high[1][i], n[0], n[1])); put(hot.tall[1], LevelOf(low[1][i], n[2], n[3])); }
+    }
+#ifdef NEAR_PRINT
+    for (int i = 0; i < 8; ++i) std::fprintf(stderr, "shape %d x %.3f %.3f y %.3f %.3f z %.3f %.3f\n", i, low[0][i], high[0][i], low[1][i], high[1][i], low[2][i], high[2][i]);
+#endif
     car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
     return true;
 }
