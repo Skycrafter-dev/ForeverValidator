@@ -329,7 +329,10 @@ public:
     std::size_t Bytes() const { return bytes_; }
 
     void Release() {
-        while (count_ != 0u) hipFree(blocks_[--count_].data);
+        while (count_ != 0u) {
+            hipFree(blocks_[--count_].data);
+            GpuSearchMemoryHeld() -= blocks_[count_].bytes;
+        }
         bytes_ = 0u;
     }
 
@@ -423,6 +426,7 @@ public:
         }
         count_ = count;
         held_ = count * sizeof(T);
+        GpuSearchMemoryHeld() += held_;
         return true;
     }
 
@@ -431,6 +435,7 @@ public:
             ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current();
             if (reused == nullptr || !reused->Keep(data_, held_)) {
                 hipFree(data_);
+                GpuSearchMemoryHeld() -= held_;
             }
         }
         data_ = nullptr;
@@ -9037,7 +9042,7 @@ struct HipSearchExecutor::Impl {
         if (hipMemGetInfo(&available, &total) != hipSuccess) return SIZE_MAX;
         available = CardFreeMemory(available);
         if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
-        const std::size_t kept = static_cast<std::size_t>(GpuMemoryKeptFree(total, MostGpuMemoryFree(available)));
+        const std::size_t kept = static_cast<std::size_t>(GpuMemoryKeptFree(total, available + GpuSearchMemoryHeld()));
         return available > kept ? available - kept : 0u;
     }
 
@@ -9377,7 +9382,7 @@ struct HipSearchExecutor::Impl {
         // (and it stays free what an allocation has to leave, and beside it the kernel's own stacks: a caller that looks at the free memory
         // before each batch must not take the batch for too large)
         const std::uint64_t lanes = std::min<std::uint64_t>(candidateCount, std::uint64_t{simulationKernelMetrics.activeBlocksPerMultiprocessor} * SimulationBlockSize * multiprocessorCount);
-        const std::uint64_t kept = GpuMemoryKeptFree(total, MostGpuMemoryFree(CardFreeMemory(available))) + lanes * simulationKernelMetrics.localBytesPerThread / 20u * 23u + (std::uint64_t{64} << 20);
+        const std::uint64_t kept = GpuMemoryKeptFree(total, unused + GpuSearchMemoryHeld()) + lanes * simulationKernelMetrics.localBytesPerThread / 20u * 23u + (std::uint64_t{64} << 20);
         const auto fits = [&](std::uint32_t attempts) {
             const std::uint64_t bytes = BatchBytes(attempts), more = bytes > held ? (bytes - held) / 20u * 23u : 0u;
             return bytes <= room && more + kept <= unused;
