@@ -308,7 +308,8 @@ __device__ inline bool IsMasterJump(
     return true;
 }
 
-// Events: with room for 2048 of them, or their count alone.
+// Events: with room for 2048 of them, or their count alone. Nothing of the race
+// reads them, so those that find no room are only counted.
 template <typename Events, typename = void>
 struct KeepsEvents : std::false_type {};
 template <typename Events>
@@ -326,11 +327,9 @@ __device__ inline Status AppendEvent(
         bool reverseLanding,
         bool masterJump,
         std::uint32_t chain) {
-    if (stuntEvents.count >= 2048u) {
-        return Status::EventCapacityExceeded;
-    }
     const std::uint32_t index = stuntEvents.count++;
     if constexpr (KeepsEvents<Events>::value) {
+        if (index >= 2048u) return Status::Success;
         ReplayStuntEvent &event = stuntEvents.values[index];
         event.figure = static_cast<EFigures>(figure);
         event.degree = degree;

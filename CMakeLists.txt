@@ -46,6 +46,12 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
     endif()
     enable_language(CUDA)
     include(cmake/CudaCompilerFaults.cmake)
+    if(CMAKE_CUDA_SIMULATE_ID STREQUAL "MSVC")
+        # cl.exe as nvcc's host compiler: the GCC builtins and attributes that
+        # the card's sources spell (the Twin's have it from src/twin too)
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:CUDA>:--pre-include=${CMAKE_CURRENT_SOURCE_DIR}/src/twin/gpu/tw_cuda_msvc_compat.h>")
+    endif()
     find_package(CUDAToolkit REQUIRED)
     if(NOT ("${FOREVERVALIDATOR_CUDA_SPLIT_COMPILE_JOBS}"
             MATCHES "^[1-9][0-9]*$"))

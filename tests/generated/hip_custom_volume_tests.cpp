@@ -51,7 +51,7 @@ int main() {
         check(-2, 0, 1, 2, 0, 1, 0.25);
         // Turned: its own x, y and z along (0, 0, -1), (0.6, 0.8, 0) and
         // (0.8, -0.6, 0). The same move, turned with it, enters it alike.
-        volume = {};
+        volume = HipSearchEvaluatorConfiguration{};
         volume.values[3] = 2.0;
         volume.customVolumeVertexCount = 6u;
         for (unsigned i = 0; i < 6; ++i)

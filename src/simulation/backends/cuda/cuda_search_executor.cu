@@ -3003,7 +3003,32 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         if (lacksWheel) break;
     }
     if (nearest == UINT32_MAX) return DBL_MAX;
-    for (std::uint32_t turn = 0u; turn <= evaluator.carTriggerExpressionCount; ++turn) {
+    std::uint32_t firstTurn = 0u;
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    // Of a few triangles (a box has twelve) each at once in doubles: the cars
+    // of a warp then all do the same, which looking for the likely pairs costs
+    // more than it saves.
+    constexpr double FewTriangles = 16.0;
+    if (evaluator.distanceTriggers[nearest][2] <= FewTriangles) {
+        const TriggerPlace place = PlaceTrigger(evaluator, nearest, state.raceClips.blockClockMs);
+        const auto first = static_cast<std::uint32_t>(place.trigger[1]);
+        const auto count = static_cast<std::uint32_t>(place.trigger[2]);
+        for (std::uint32_t s = 0u; s < shapes; ++s) {
+            const metric::Pose pose = poseOf(s);
+            const double radius = fmax(fmax(pose.radii.x, pose.radii.y), pose.radii.z);
+            if (place.BoxDistance(pose.center.x, pose.center.y, pose.center.z) - radius >= best) continue;
+            for (std::uint32_t t = first; t < first + count; ++t) {
+                const double distance = metric::Measure(pose, place.Corner(t, 0), place.Corner(t, 1), place.Corner(t, 2));
+                if (distance < best) best = distance;
+            }
+            if (best <= 0.0) return 0.0;
+        }
+        if (best < static_cast<double>(most)) most = static_cast<float>(best);
+        if (lacksWheel) return DBL_MAX;
+        firstTurn = 1u;
+    }
+#endif
+    for (std::uint32_t turn = firstTurn; turn <= evaluator.carTriggerExpressionCount; ++turn) {
         const std::uint32_t i = turn == 0u ? nearest : turn - 1u;
         if (turn != 0u && (i == nearest || !selects(evaluator.distanceTriggers[i]) || isFar(triggerSquare(i), carReach))) continue;
         const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
@@ -6124,31 +6149,8 @@ union SearchStateStorage {
     State value;
 };
 
-// The lanes' cars, behind their mesh cells: on the stack one would be 4 KB of
-// every thread that the card can hold, whatever the batch (250 MB on an
-// RTX 5060). A map with scripts has them there: it is this kernel's alone.
-constexpr std::size_t StateScratchWords =
-        (sizeof(CudaSearchStuntState) + 7u) / 8u * 2u;
+// (what a map without scripts has no use for)
 struct NoSearchStateStorage {};
-template <typename State, bool Scripted>
-using OwnStateStorage = std::conditional_t<
-        Scripted, SearchStateStorage<State>, NoSearchStateStorage>;
-template <typename State, bool Scripted>
-__device__ State &StateOf(OwnStateStorage<State, Scripted> &own,
-                          std::uint32_t *meshCellScratch,
-                          std::uint32_t scratchStride, std::uint32_t worker) {
-    if constexpr (Scripted) {
-        return own.value;
-    } else {
-        static_assert(sizeof(State) <= StateScratchWords * 4u &&
-                      alignof(State) <= 8u);
-        return *reinterpret_cast<State *>(
-                meshCellScratch +
-                static_cast<std::size_t>(scratchStride) *
-                        cuda::collision::NearCellStorageWords +
-                worker * StateScratchWords);
-    }
-}
 
 // (into its place: a copy on the way is 4 KB more of every thread's stack, and the driver keeps a stack for all that the card can hold)
 template <typename State, bool SimulateStunts>
@@ -6468,9 +6470,10 @@ __global__ __launch_bounds__(
         return false;
     }
 
-    OwnStateStorage<State, Scripted> stateStorage;
-    State &state = StateOf<State, Scripted>(
-            stateStorage, meshCellScratch, scratchStride, worker);
+    // (on the stack: in the lane's memory it took a third to two thirds of this kernel's speed on an RTX 5060, and the core's stack is
+    // the larger one)
+    SearchStateStorage<State> stateStorage;
+    State &state = stateStorage.value;
     // (0: the branch itself)
     const std::uint32_t snapshot =
             resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
@@ -7188,9 +7191,10 @@ __global__ void RefineSearchFinishTimesKernel(
     CudaSearchInputEvent nextEvent{};
     bool hasNextEvent =
             eventCount != 0u && inputCursor.Next(&nextEvent);
-    OwnStateStorage<State, Scripted> stateStorage;
-    State &state = StateOf<State, Scripted>(
-            stateStorage, meshCellScratch, scratchStride, worker);
+    // (on the stack: in the lane's memory it took a third to two thirds of this kernel's speed on an RTX 5060, and the core's stack is
+    // the larger one)
+    SearchStateStorage<State> stateStorage;
+    State &state = stateStorage.value;
     LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
@@ -8220,10 +8224,54 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::MoverBox> coreMovers;   // (with blocks that move)
     float moverReach = 0.0f;
     std::uint32_t moverBoxes = 0u, moverFirstMs = 0u, moverStepMs = 1u, moverRows = 0u;
-    // Near them the present kernel drives. When it had most of a batch's ticks the search is its own, but for a batch now and then that looks again.
-    std::uint32_t moverBatches = 0u;   // that are still wholly its own
-    static constexpr std::uint32_t MoverRests = 31u;
-    static std::uint32_t MoverTicks() { static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MOVER_TICKS"); return said != nullptr ? std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10))) : 16u; }
+    // Near them the present kernel drives. How a car goes on from there is what is fastest on the map at hand, which the batches measure:
+    // it stays there to its end, it comes back when it has driven some ticks, or all of the batch is the present kernel's from the start.
+    struct MoverWay {
+        enum Way : std::uint32_t { Stays, Present, ComesBack, Ways };
+        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch, when each was last tried)
+        std::uint32_t slots = 0u, batches = 0u;
+        Way way = Stays;
+        std::chrono::steady_clock::time_point began;
+        double Fastest() const {
+            double least = -1.0;
+            for (const double one : milliseconds) if (one >= 0.0 && (least < 0.0 || one < least)) least = one;
+            return least;
+        }
+        void Begin(std::uint32_t slotCount) {
+            if (slotCount > 2u * slots || slots > 2u * slotCount) { *this = MoverWay{}; slots = slotCount; }
+            std::uint32_t next = 0u;
+            while (next < Ways && milliseconds[next] >= 0.0) ++next;
+            if (next == Ways) {   // (now and then one of the others again: the search has gone on)
+                next = 0u;
+                for (std::uint32_t one = 1u; one < Ways; ++one) if (milliseconds[one] < milliseconds[next]) next = one;
+                if (++batches % 48u == 0u) {
+                    const std::uint32_t other = (next + 1u + batches / 48u % 2u) % Ways;
+                    if (milliseconds[other] < 2.0 * milliseconds[next]) next = other;
+                }
+            }
+            way = static_cast<Way>(next);
+            began = std::chrono::steady_clock::now();
+        }
+        double Elapsed() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(); }
+        // near, driven: the ticks that this batch left to the present kernel and those that it did not.
+        void End(std::uint32_t near, std::uint32_t driven) {
+            milliseconds[way] = Elapsed();
+            if (way != Stays) return;
+            // Where hardly a car comes near them the other ways have nothing to win.
+            const auto pointless = [this](Way other, bool so) { if (so) milliseconds[other] = Never; else if (milliseconds[other] == Never) milliseconds[other] = -1.0; };
+            pointless(Present, near < (static_cast<std::uint64_t>(near) + driven) / 20u);
+            pointless(ComesBack, near == 0u);
+        }
+        static constexpr double Never = 1.0e30;
+        // The ticks that a car leaves to the present kernel at once. (Coming back may take many launches: not for much longer than the others took.)
+        std::uint32_t Ticks(std::uint32_t timeline) const {
+            if (const std::uint32_t said = Said(); said != 0u) return said;
+            if (way == Present || timeline < 2u) return timeline;
+            const double least = Fastest();
+            return way == Stays || (least >= 0.0 && Elapsed() > 1.25 * least + 5.0) ? timeline - 1u : std::min(16u, timeline - 1u);
+        }
+        static std::uint32_t Said() { static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MOVER_TICKS"); return said != nullptr ? std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10))) : 0u; }
+    } moverWay;
     std::uint32_t coreBodies = 0u;
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
@@ -8610,14 +8658,8 @@ struct CudaSearchExecutor::Impl {
         bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
 
-    // (its mesh cells, and its car where that is not on the stack)
-    std::size_t MeshCellWords() const {
-        return cuda::collision::NearCellStorageWords +
-                (Scripted() ? 0u : StateScratchWords);
-    }
-
     // The scratch memory of one lane; a lane alone holds a whole tile's.
-    std::uint64_t LaneBytes(std::uint32_t shapes) const {
+    static std::uint64_t LaneBytes(std::uint32_t shapes) {
         using namespace cuda::collision;
         const std::uint64_t tiled =
                 static_cast<std::uint64_t>(sizeof(CudaCollisionSearchTile)) *
@@ -8629,7 +8671,7 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::uint64_t>(SurfaceHitCapacity) *
                         (sizeof(CudaCollisionSurfaceHit) +
                          sizeof(CudaCollisionMeshRange)) +
-                static_cast<std::uint64_t>(MeshCellWords()) *
+                static_cast<std::uint64_t>(NearCellStorageWords) *
                         sizeof(std::uint32_t) +
                 static_cast<std::uint64_t>(CollisionCapacity) *
                         sizeof(std::uint16_t);
@@ -9208,7 +9250,7 @@ struct CudaSearchExecutor::Impl {
                 surfaceHitSlots64;
         const std::uint64_t meshCellSlots64 =
                 static_cast<std::uint64_t>(lanes) *
-                MeshCellWords();
+                cuda::collision::NearCellStorageWords;
         if (eventSlots64 >
                     std::numeric_limits<std::size_t>::max() ||
             compactValueSlots64 >
@@ -9855,7 +9897,7 @@ struct CudaSearchExecutor::Impl {
         a.movers = coreMovers.Get();
         a.moverCount = moverBoxes;
         a.moverFirstMs = moverFirstMs; a.moverStepMs = moverStepMs; a.moverRows = moverRows;
-        a.moverTicks = moverBatches != 0u ? timelineTickCount : MoverTicks();
+        a.moverTicks = moverWay.Ticks(timelineTickCount);
         a.moverReach = moverReach;
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
@@ -10807,6 +10849,10 @@ struct CudaSearchExecutor::Impl {
             }
         }
 #endif
+#if FOREVERVALIDATOR_SEARCH_CORE
+        const bool nearMovers = usesCore && pooled && moverBoxes != 0u;
+        if (nearMovers) moverWay.Begin(slotCount);
+#endif
         const cudaError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
                           SimulationLimits(simulation.blocks, pooled),
@@ -10825,11 +10871,14 @@ struct CudaSearchExecutor::Impl {
         cudaEventRecord(simulationFinished.Get());
         inputLaunches.Mark(0u);
 #if FOREVERVALIDATOR_SEARCH_CORE
-        if (usesCore && pooled && moverBoxes != 0u) {
+        if (nearMovers) {
             std::uint32_t whys[CoreWhys]{};
-            if (moverBatches != 0u) --moverBatches;
-            else if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess && whys[CoreNearMovers] / 3u > whys[CoreDrove]) moverBatches = MoverRests;
-            if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "moving blocks: %u boxes at %u clocks, %u ticks near them left, %u driven, %u batches for the other kernel\n", moverBoxes, moverRows, whys[CoreNearMovers], whys[CoreDrove], moverBatches);
+            const bool counted = cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (counted && Sliced() && !cancelRequested()) moverWay.End(whys[CoreNearMovers], whys[CoreDrove]);
+            if (counted && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
+                std::fprintf(stderr, "moving blocks: %u boxes at %u clocks, %u ticks near them left, %u driven, way %u; ms: stays %.1f, present %.1f, comes back %.1f\n", moverBoxes, moverRows,
+                             whys[CoreNearMovers], whys[CoreDrove], static_cast<unsigned>(moverWay.way), moverWay.milliseconds[0], moverWay.milliseconds[1], moverWay.milliseconds[2]);
+            }
         }
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
@@ -12087,7 +12136,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 lanes * cuda::collision::SurfaceHitCapacity;
         const std::size_t meshRangeSlots = surfaceHitSlots;
         const std::size_t meshCellSlots =
-                lanes * impl->MeshCellWords();
+                lanes * cuda::collision::NearCellStorageWords;
         const std::size_t compactValueSlots =
                 impl->compactRandomSteeringPipeline
                 ? candidates * impl->compactInputCount
