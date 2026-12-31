@@ -121,6 +121,7 @@ public:
     const void *shared = nullptr;       // the thread's shared memos and which of them, while it is the last one used
     std::uint32_t sharedPlace = 0;
     bool dense = false;                 // the last refill found so many triangles that the next one is to be shared
+    std::uint32_t entries = 0;    // the memo's, at its refill
 
     static const char kKind;
 };

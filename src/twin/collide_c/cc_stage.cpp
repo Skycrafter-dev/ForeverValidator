@@ -1104,6 +1104,7 @@ __attribute__((always_inline)) inline Memo &CcCollision::MemoFor(const Box3 &u, 
     return *cc.used;
 }
 
+constexpr std::uint32_t kCrowded = 64u;   // triangles in a memo
 __attribute__((noinline)) void CcCollision::FindMemo(const Box3 &u, const float center[3], CcCache &cc, StageStats *stats) const {
     thread_local SharedMemos sharedMemos;
     SharedMemos &sm = sharedMemos;
@@ -1128,9 +1129,11 @@ __attribute__((noinline)) void CcCollision::FindMemo(const Box3 &u, const float 
         if (cc.owner != id_) cc.dense = false;
         cc.owner = id_;
         Box3 big = u;
+        // (half as far where there are many triangles: every pose looks through all of them, +5-9% there)
+        const float lead = same && cc.entries >= kCrowded && !cc.dense ? 0.5f : 1.0f;
         if (same)   // extend along the recent motion (only affects reuse, never the output)
             for (int a = 0; a < 3; ++a) {
-                const float d = math::max(-opt_.memoMaxLead, math::min(opt_.memoMaxLead, (center[a] - cc.lastCenter[a]) * opt_.leadPoses));
+                const float d = math::max(-opt_.memoMaxLead, math::min(opt_.memoMaxLead, (center[a] - cc.lastCenter[a]) * opt_.leadPoses)) * lead;
                 if (d > 0.0f) big.hi[a] += d; else big.lo[a] += d;
             }
         Box3 box = Inflate(big, opt_.unionMargin);
@@ -1150,7 +1153,8 @@ __attribute__((noinline)) void CcCollision::FindMemo(const Box3 &u, const float 
         for (int a = 0; a < 3; ++a) origin[a] = 0.5f * (box.lo[a] + box.hi[a]);
         Refill(*view_, *bvh_, modelAbs_, box, origin, cc.used, opt_.legacy ? nullptr : fvb_, opt_.legacy || opt_.bodyGate ? nullptr : fast_);
         if (cc.shared != nullptr) sm.triangles += cc.used->n;
-        cc.dense = cc.used->n >= SharedMemos::kDense;
+        cc.entries = cc.used->n;
+        cc.dense = cc.entries >= SharedMemos::kDense;
     } else {
         ++cc.reuses;
     }
