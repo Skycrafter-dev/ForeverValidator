@@ -5577,31 +5577,8 @@ union SearchStateStorage {
     State value;
 };
 
-// The lanes' cars, behind their mesh cells: on the stack one would be 4 KB of
-// every thread that the card can hold, whatever the batch (250 MB on an
-// RTX 5060). A map with scripts has them there: it is this kernel's alone.
-constexpr std::size_t StateScratchWords =
-        (sizeof(CudaSearchStuntState) + 7u) / 8u * 2u;
+// (what a map without scripts has no use for)
 struct NoSearchStateStorage {};
-template <typename State, bool Scripted>
-using OwnStateStorage = std::conditional_t<
-        Scripted, SearchStateStorage<State>, NoSearchStateStorage>;
-template <typename State, bool Scripted>
-__device__ State &StateOf(OwnStateStorage<State, Scripted> &own,
-                          std::uint32_t *meshCellScratch,
-                          std::uint32_t scratchStride, std::uint32_t worker) {
-    if constexpr (Scripted) {
-        return own.value;
-    } else {
-        static_assert(sizeof(State) <= StateScratchWords * 4u &&
-                      alignof(State) <= 8u);
-        return *reinterpret_cast<State *>(
-                meshCellScratch +
-                static_cast<std::size_t>(scratchStride) *
-                        cuda::collision::NearCellStorageWords +
-                worker * StateScratchWords);
-    }
-}
 
 // (into its place: a copy on the way is 4 KB more of every thread's stack, and the driver keeps a stack for all that the card can hold)
 template <typename State, bool SimulateStunts>
@@ -5921,9 +5898,10 @@ __global__ __launch_bounds__(
         return false;
     }
 
-    OwnStateStorage<State, Scripted> stateStorage;
-    State &state = StateOf<State, Scripted>(
-            stateStorage, meshCellScratch, scratchStride, worker);
+    // (on the stack: in the lane's memory it took a third to two thirds of this kernel's speed on an RTX 5060, and the core's stack is
+    // the larger one)
+    SearchStateStorage<State> stateStorage;
+    State &state = stateStorage.value;
     // (0: the branch itself)
     const std::uint32_t snapshot =
             resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
@@ -6635,9 +6613,10 @@ __global__ void RefineSearchFinishTimesKernel(
     CudaSearchInputEvent nextEvent{};
     bool hasNextEvent =
             eventCount != 0u && inputCursor.Next(&nextEvent);
-    OwnStateStorage<State, Scripted> stateStorage;
-    State &state = StateOf<State, Scripted>(
-            stateStorage, meshCellScratch, scratchStride, worker);
+    // (on the stack: in the lane's memory it took a third to two thirds of this kernel's speed on an RTX 5060, and the core's stack is
+    // the larger one)
+    SearchStateStorage<State> stateStorage;
+    State &state = stateStorage.value;
     LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
@@ -8009,14 +7988,8 @@ struct CudaSearchExecutor::Impl {
         bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
 
-    // (its mesh cells, and its car where that is not on the stack)
-    std::size_t MeshCellWords() const {
-        return cuda::collision::NearCellStorageWords +
-                (Scripted() ? 0u : StateScratchWords);
-    }
-
     // The scratch memory of one lane; a lane alone holds a whole tile's.
-    std::uint64_t LaneBytes(std::uint32_t shapes) const {
+    static std::uint64_t LaneBytes(std::uint32_t shapes) {
         using namespace cuda::collision;
         const std::uint64_t tiled =
                 static_cast<std::uint64_t>(sizeof(CudaCollisionSearchTile)) *
@@ -8028,7 +8001,7 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::uint64_t>(SurfaceHitCapacity) *
                         (sizeof(CudaCollisionSurfaceHit) +
                          sizeof(CudaCollisionMeshRange)) +
-                static_cast<std::uint64_t>(MeshCellWords()) *
+                static_cast<std::uint64_t>(NearCellStorageWords) *
                         sizeof(std::uint32_t) +
                 static_cast<std::uint64_t>(CollisionCapacity) *
                         sizeof(std::uint16_t);
@@ -8610,7 +8583,7 @@ struct CudaSearchExecutor::Impl {
                 surfaceHitSlots64;
         const std::uint64_t meshCellSlots64 =
                 static_cast<std::uint64_t>(lanes) *
-                MeshCellWords();
+                cuda::collision::NearCellStorageWords;
         if (eventSlots64 >
                     std::numeric_limits<std::size_t>::max() ||
             compactValueSlots64 >
@@ -11452,7 +11425,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 lanes * cuda::collision::SurfaceHitCapacity;
         const std::size_t meshRangeSlots = surfaceHitSlots;
         const std::size_t meshCellSlots =
-                lanes * impl->MeshCellWords();
+                lanes * cuda::collision::NearCellStorageWords;
         const std::size_t compactValueSlots =
                 impl->compactRandomSteeringPipeline
                 ? candidates * impl->compactInputCount
