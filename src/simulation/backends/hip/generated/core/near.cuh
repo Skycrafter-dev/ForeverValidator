@@ -204,7 +204,7 @@ __device__ __forceinline__ bool Turned(const GmMat3 &r) {
 }
 
 // (PlaceNearTriangle of the present list, for a flat piece) False: no shape in the region can touch it.
-__device__ __forceinline__ bool PlacePiece(const Piece &piece, const GmIso4 &toWorld, const GmBoxAligned &region, float reach, float flatness, GmVec3 (&corners)[4], float &room, float &point, float &box) {
+__device__ __forceinline__ bool PlacePiece(const Piece &piece, const GmIso4 &toWorld, const GmBoxAligned &region, float reach, float flatness, [[maybe_unused]] bool spheres, GmVec3 (&corners)[4], float &room, float &point, float &box) {
     constexpr float Epsilon = 1.1920928955078125e-7f;
     const auto length = [](const GmVec3 &v) { return quick::Root(fmaxf(cd::Dot(v, v), 1.0e-26f)); };
     const auto size = [](const GmVec3 &v) { return (fabsf(v.x) + fabsf(v.y)) + fabsf(v.z); };
@@ -220,7 +220,7 @@ __device__ __forceinline__ bool PlacePiece(const Piece &piece, const GmIso4 &toW
     const float far = farthest + length(region.halfExtents);
     room = point = box = cd::NearNoRoom;
     if (!(tilted < 1.0e12f)) return true;
-    if constexpr (AnyCar) if (!Turned(toWorld.rotation) || !(__uint_as_float(piece.bends << 16u) * far < 0.0005f)) return true;   // Where a sphere is asked with the mesh's own normal, which has to be the triangle's; else nothing is known of it.
+    if constexpr (AnyCar) if (!Turned(toWorld.rotation) || (spheres && !(__uint_as_float(piece.bends << 16u) * far < 0.0005f))) return true;   // Where a sphere is asked with the mesh's own normal, which has to be the triangle's; else nothing is known of it.
     const float common = 4.0f * Epsilon * (1.0f + size(region.center) + size(region.halfExtents) + 3.0f * size(toWorld.translation));
     const float corner = 7.0f * Epsilon * (2.0f * most(size(piece.corners[0]), size(piece.corners[1]), size(piece.corners[2]), size(piece.corners[3])) + far);
     const float tilt = 4.0f * Epsilon * flatness * tilted * far, near = 5.0e-5f * reach + 2.0e-6f * far;
@@ -247,7 +247,7 @@ __device__ __forceinline__ void WriteRecord(Record *to, const Record &from) {
 }
 
 // New lists for all cars of the warp that are still driving.
-__device__ __noinline__ static void MakeLists(const HipPackedSceneHeader *packed, const Node *nodes, std::uint32_t root, float reach, float flatness, Block &b, Back *back, bool alive, const GmVec3 &lower,
+__device__ __noinline__ static void MakeLists(const HipPackedSceneHeader *packed, const Node *nodes, std::uint32_t root, float reach, float flatness, bool spheres, Block &b, Back *back, bool alive, const GmVec3 &lower,
                                        const GmVec3 &upper, Mine &mine) {
     const std::uint32_t lane = WarpLane();
     const auto *places = cd::SceneSection<HipSceneSurfacePlace>(packed, packed->surfacePlaces);
@@ -367,7 +367,7 @@ __device__ __noinline__ static void MakeLists(const HipPackedSceneHeader *packed
         const std::uint32_t rank = atomicAdd(&b.next[at], 1u);
         GmVec3 corners[4];
         float room, point, box;
-        const bool near = PlacePiece(piece, toWorld, region(at), reach, flatness, corners, room, point, box);
+        const bool near = PlacePiece(piece, toWorld, region(at), reach, flatness, spheres, corners, room, point, box);
         const GmVec3 &p0 = corners[0], &p1 = corners[1], &p2 = corners[2], &p3 = corners[3];
         Record record;
         record.corners[0] = p0; record.corners[1] = p1; record.corners[2] = p2; record.corners[3] = p3;
