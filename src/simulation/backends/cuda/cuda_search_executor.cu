@@ -2803,10 +2803,6 @@ __device__ inline ShapesOfCar CarShapes(
             other.bodyCenter, other.bodyRadius, other.radius};
 }
 
-#ifndef FOREVERVALIDATOR_TRIGGER_FEW_TRIANGLES
-#define FOREVERVALIDATOR_TRIGGER_FEW_TRIANGLES 16
-#endif
-
 // Matches the CPU ConditionProgram's current-state collision distance.
 // Unlike the ordinary Distance target, this uses neither a coarse far-field
 // value nor a route proxy. Moving wheels are the native judge's current poses.
@@ -3012,7 +3008,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     // Of a few triangles (a box has twelve) each at once in doubles: the cars
     // of a warp then all do the same, which looking for the likely pairs costs
     // more than it saves.
-    if (evaluator.distanceTriggers[nearest][2] <= static_cast<double>(FOREVERVALIDATOR_TRIGGER_FEW_TRIANGLES)) {
+    constexpr double FewTriangles = 16.0;
+    if (evaluator.distanceTriggers[nearest][2] <= FewTriangles) {
         const TriggerPlace place = PlaceTrigger(evaluator, nearest, state.raceClips.blockClockMs);
         const auto first = static_cast<std::uint32_t>(place.trigger[1]);
         const auto count = static_cast<std::uint32_t>(place.trigger[2]);
