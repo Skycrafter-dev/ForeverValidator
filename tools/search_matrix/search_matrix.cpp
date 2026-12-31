@@ -739,6 +739,7 @@ struct Measured {
     std::uint64_t attempts = 0u, ticks = 0u, launches = 0u, resident = 0u;
     std::uint32_t batches = 0u, regs = 0u, promotions = 0u, reruns = 0u;
     std::uint64_t local = 0u, improvements = 0u;
+    std::string longest;         // which launch that of longestMs was
     double longestMs = 0.0, occupancy = 0.0, kernelMs = 0.0, simulationMs = 0.0, mutationMs = 0.0, refineMs = 0.0, winnerMs = 0.0;
     std::uint64_t driven = 0u;   // ticks, as the exact engine counts them (version 6)
     std::string way;             // what it said while the session was made and in the last batch
@@ -749,7 +750,7 @@ struct Measured {
 void AddMetrics(Measured &m, const Batch &b) {
     const auto &x = b.metrics;
     m.launches += x.simulationLaunches; m.resident = std::max(m.resident, x.residentDeviceBytes);
-    m.longestMs = std::max(m.longestMs, x.longestLaunchMilliseconds);
+    if (x.longestLaunchMilliseconds > m.longestMs) { m.longestMs = x.longestLaunchMilliseconds; m.longest = x.longestLaunch; }
     m.regs = x.simulationRegistersPerThread; m.local = x.simulationLocalBytesPerThread;
     m.occupancy = x.simulationTheoreticalOccupancy;
     m.kernelMs += x.kernelMilliseconds; m.simulationMs += x.simulationKernelMilliseconds;
@@ -1114,7 +1115,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                     .Number("attempts_per_s", double(m.attempts) / m.seconds).Number("ticks", ticks).Number("ticks_per_s", ticks / m.seconds)
                     .Text("ticks_from", m.driven != 0u ? "engine" : "window")
                     .Number("ticks_per_attempt", ticks / double(m.attempts))
-                    .Number("launches", double(m.launches)).Number("longest_launch_ms", m.longestMs).Number("resident_bytes", double(m.resident)).Number("card_free_mib", m.cardFreeMiB)
+                    .Number("launches", double(m.launches)).Number("longest_launch_ms", m.longestMs).Text("longest_launch", m.longest).Number("resident_bytes", double(m.resident)).Number("card_free_mib", m.cardFreeMiB)
                     .Text("path", path).Number("create_ms", m.createMs).Number("baseline_ms", m.baselineMs).Number("first_batch_ms", m.firstMs)
                     .Number("kernel_ms", m.kernelMs).Number("simulation_ms", m.simulationMs).Number("mutation_ms", m.mutationMs)
                     .Number("refine_ms", m.refineMs).Number("winner_ms", m.winnerMs)

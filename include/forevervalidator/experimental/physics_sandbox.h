@@ -1101,6 +1101,9 @@ struct PhysicsSandboxCudaSearchMetrics {
     // measure them one by one).
     std::uint32_t simulationLaunches = 0u;
     double longestLaunchMilliseconds = 0.0;
+    // Which it was, for a log: whose kernel, which slice, how many blocks and
+    // attempts (CUDA and HIP; else empty).
+    std::string longestLaunch;
     // Around walls: times the batch ran again after filling the corners it
     // needed (its time includes those runs and fills).
     std::uint32_t aroundWallsReruns = 0u;

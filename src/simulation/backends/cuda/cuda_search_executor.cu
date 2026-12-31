@@ -1917,7 +1917,7 @@ struct CudaSearchExecutor::Impl {
     // After a batch, when the card has done it.
     void MeasurePieces() {
         if (!Sliced()) return;
-        const double longest = inputLaunches.LongestMilliseconds(InputPieces);
+        const double longest = inputLaunches.Longest(InputPieces, "").milliseconds;
         if (longest > 1.2 * configuration.launchMilliseconds) {
             if (stepsAtOnce > 1u && InputSteps(false) > 1u) --stepsAtOnce;
             else if (InputsAtOnce() > 1024u) ++piecesHalved;
@@ -1926,12 +1926,23 @@ struct CudaSearchExecutor::Impl {
             else if (stepsAtOnce < InputSteps(false)) ++stepsAtOnce;
         }
     }
+    // (the longest of a batch's launches: those of its simulation and its end, or of what was made for it)
+    void TellLongestLaunch(LongestLaunch longest, std::uint32_t attempts, CudaSearchBatchExecution *result, bool fresh = true) const {
+        if (fresh) {
+            const LongestLaunch inputs = inputLaunches.Longest(InputPieces, "the inputs"), finishes = inputLaunches.Longest(FinishPieces, "the finishes' exact times");
+            longest.Or(inputs.milliseconds, inputs.what);
+            longest.Or(finishes.milliseconds, finishes.what);
+        }
+        longest.Or(LongestFilling(), "filling the map's table");
+        result->longestLaunchMilliseconds = longest.milliseconds;
+        result->longestLaunch = longest.what + ", in a batch of " + std::to_string(attempts);
+    }
     template <typename Launch>
     void ForInputs(std::uint32_t candidateCount, const Launch &launch) {
         const std::uint32_t atOnce = InputsAtOnce();
         for (std::uint32_t first = 0u; first < candidateCount; first += std::min(atOnce, candidateCount - first)) {
             launch(first, (std::min(atOnce, candidateCount - first) - 1u) / GenerationBlockSize + 1u);
-            inputLaunches.Mark(InputPieces);
+            inputLaunches.Mark(InputPieces, std::min(atOnce, candidateCount - first));
         }
     }
 
@@ -1953,7 +1964,7 @@ struct CudaSearchExecutor::Impl {
             for (std::uint32_t left = 1u, round = 0u; left != 0u; ++round) {
                 cudaMemsetAsync(finishesLeft.Get(), 0, finishesLeft.Bytes());
                 launch(first, end, limits, round != 0u);
-                inputLaunches.Mark(FinishPieces);
+                inputLaunches.Mark(FinishPieces, end - first);
                 if (!Sliced()) break;
                 if (round == 0u) milliseconds = inputLaunches.WaitForLast();
                 else several = true;
@@ -1979,7 +1990,7 @@ struct CudaSearchExecutor::Impl {
         const std::uint32_t together = Sliced() ? stepsAtOnce : steps;
         ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t) {
         for (std::uint32_t step = 0u; step < steps; step += together) {
-        if (step != 0u) inputLaunches.Mark(InputPieces);
+        if (step != 0u) inputLaunches.Mark(InputPieces, std::min(InputsAtOnce(), candidateCount - first));
         GenerateSearchCandidatesKernel
                 <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
                 GenerationWorkers(candidateCount), first, first + std::min(InputsAtOnce(), candidateCount - first),
@@ -2342,6 +2353,7 @@ struct CudaSearchExecutor::Impl {
                 if (error != cudaSuccess) return error;
                 owners[here] = coreId;
             }
+            slices.Names(byTable ? "the core by the map's table" : "the core by its lists", blocks);
             error = LaunchRuntimeKernelImpl(byTable ? CoreTableKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
                                             std::index_sequence_for<CoreArguments>{}, byTable ? 0u : CoreSharedBytes(blockWarps));
         }
@@ -2367,7 +2379,7 @@ struct CudaSearchExecutor::Impl {
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
         launch.pool.coldCars = ColdCars();
-        slices.NextKernelBegins();
+        slices.NextKernelBegins(launch.blocks);
         error = LaunchSimulation(launch, true, limits, running);
         if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.more, a.candidateCount, running);
         return error;
@@ -3168,6 +3180,7 @@ struct CudaSearchExecutor::Impl {
 #endif
                 GroupLanes(simulation, slices++);
             }
+            simulationSlices.Names("the search's kernel", simulation.blocks);
             return LaunchSimulation(simulation, resumed || recording, limits,
                                     running);
         };
@@ -3367,7 +3380,7 @@ struct CudaSearchExecutor::Impl {
                     simulationSlices.Finish();
                     MeasurePieces();
                     result.simulationLaunches = simulationSlices.Launches();
-                    result.longestLaunchMilliseconds = std::max({inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds(), LongestFilling()});
+                    TellLongestLaunch(simulationSlices.Longest(), slotCount, &result);
                     return result;
                 }
             }
@@ -3593,15 +3606,14 @@ struct CudaSearchExecutor::Impl {
         if (fresh) MeasurePieces();
         result.simulationLaunches =
                 Sliced() ? simulationSlices.Launches() : 1u;
-        result.longestLaunchMilliseconds = std::max(
-                {fresh ? inputLaunches.LongestMilliseconds() : 0.0,
-                 Sliced() ? simulationSlices.LongestMilliseconds()
-                          : result.simulationKernelMilliseconds,
-                 LongestFilling(),
-                 result.winnerReductionKernelMilliseconds,
-                 Sliced() ? captureSlices.LongestMilliseconds()
-                          : result.winnerStateCaptureKernelMilliseconds,
-                 result.finalizationKernelMilliseconds});
+        {
+            LongestLaunch longest = Sliced() ? simulationSlices.Longest() : LongestLaunch{result.simulationKernelMilliseconds, "the whole simulation"};
+            longest.Or(result.winnerReductionKernelMilliseconds, "finding the batch's best");
+            const LongestLaunch capture = captureSlices.Longest();
+            longest.Or(Sliced() ? capture.milliseconds : result.winnerStateCaptureKernelMilliseconds, Sliced() ? capture.what : "the winner's run");
+            longest.Or(result.finalizationKernelMilliseconds, "the batch's end");
+            TellLongestLaunch(std::move(longest), slotCount, &result, fresh);
+        }
         result.simulationThreadsPerBlock = SimulationBlockSize;
         result.simulationRegistersPerThread =
                 simulationMetrics->registersPerThread;

@@ -335,6 +335,17 @@ private:
     std::uint32_t *words_ = nullptr;
 };
 
+// Of a batch's launches the longest, and which it was.
+struct LongestLaunch {
+    double milliseconds = 0.0;
+    std::string what;
+    void Or(double its, std::string which) {
+        if (its <= milliseconds) return;
+        milliseconds = its;
+        what = std::move(which);
+    }
+};
+
 // Runs a launch in slices until no candidate runs any more: each slice runs
 // every candidate on within `limits`, at most two are queued at once so the
 // GPU never waits for the host, and each is measured. A slice zeroes its
@@ -392,21 +403,43 @@ public:
     }
 
     std::uint32_t Launches() const { return launches_; }
-    double LongestMilliseconds() const { return longest_; }
+    // Its longest launch: which slice of how many, whose kernel, in how many blocks, how many attempts still ran (where they are counted). The
+    // processor's time is said where it was long: the first launch of a kernel in a process loads it, and the card's clock may count that in.
+    LongestLaunch Longest() const {
+        LongestLaunch longest;
+        if (longest_.milliseconds <= 0.0) return longest;
+        char text[256];
+        int length = std::snprintf(text, sizeof text, "%s, slice %u of %u", longest_.what, longest_.number, launches_);
+        const auto add = [&](const char *format, double value) {
+            if (length > 0 && static_cast<std::size_t>(length) < sizeof text) length += std::snprintf(text + length, sizeof text - length, format, value);
+        };
+        if (longest_.blocks != 0u) add(", %.0f blocks", longest_.blocks);
+        if (longest_.going > 1u) add(", %.0f attempts left before it", longest_.going - 1u);
+        if (longest_.host > 5.0) add(", the processor took %.0f ms to launch it", longest_.host);
+        longest.Or(longest_.milliseconds, text);
+        return longest;
+    }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
     // Asked with each slice that is over, in their order: its slot, whether it ran to its time limit, its milliseconds (with all that was done before its
-    // kernel: LongestMilliseconds() and the next slices' length go by the kernel alone, where KernelBegins() said when that is).
+    // kernel: Longest() and the next slices' length go by the kernel alone, where KernelBegins() said when that is).
     std::function<void(std::uint32_t, bool, double)> measured;
     // From within 'launch': the slice's kernel comes now, and what went before it were others (the map table's), or the processor's time.
     void KernelBegins() {
         Slice &slice = slices_[(first_ + queued_) % kSlots];
         slice.apart = slice.kernel.Valid() && cudaEventRecord(slice.kernel.Get()) == cudaSuccess;
     }
-    // From within 'launch': a second kernel comes now. It is a launch of its own: LongestMilliseconds() has each for itself, the next
-    // slices' length goes by both.
-    void NextKernelBegins() {
+    // From within 'launch': whose kernel the slice is, and in how many blocks (for Longest()).
+    void Names(const char *what, std::uint32_t blocks) {
         Slice &slice = slices_[(first_ + queued_) % kSlots];
+        slice.what = what;
+        slice.blocks = blocks;
+    }
+    // From within 'launch': a second kernel comes now. It is a launch of its own: Longest() has each for itself, the next
+    // slices' length goes by both.
+    void NextKernelBegins(std::uint32_t blocks) {
+        Slice &slice = slices_[(first_ + queued_) % kSlots];
+        slice.secondBlocks = blocks;
         slice.two = slice.second.Valid() && cudaEventRecord(slice.second.Get()) == cudaSuccess;
     }
     // So many slices one after the other in which no attempt ended, and five minutes of them, are an error: a kernel that never gets
@@ -427,6 +460,14 @@ private:
         bool timed = false;
         bool apart = false;   // (kernel is recorded)
         bool two = false;     // (second is)
+        const char *what = "";
+        std::uint32_t blocks = 0u, secondBlocks = 0u;
+        double host = 0.0;    // the processor's milliseconds in 'launch'
+    };
+    struct Which {
+        double milliseconds = 0.0, host = 0.0;
+        const char *what = "";
+        std::uint32_t number = 0u, blocks = 0u, going = 0u;
     };
 
     SliceLimits Limits() const {
@@ -449,12 +490,16 @@ private:
         }
         cudaEventRecord(slice.started.Get());
         slice.apart = slice.two = false;
+        slice.what = "the search's kernel";
+        slice.blocks = 0u;
+        const auto asked = std::chrono::steady_clock::now();
         // (and behind the slots' words, when each one's launch began)
         cudaError_t error = cudaMemsetAsync(runningDevice + slot, 0, sizeof(*runningDevice));
         if (error == cudaSuccess) error = cudaMemsetAsync(runningDevice + kSlots + slot, 0, sizeof(*runningDevice));
         if (error == cudaSuccess) {
             error = launch(resumed, limits, runningDevice + slot);
         }
+        slice.host = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
         if (error == cudaSuccess) {
             error = cudaMemcpyAsync(runningHost + slot, runningDevice + slot,
                                     sizeof(*runningHost), cudaMemcpyDeviceToHost);
@@ -507,8 +552,12 @@ private:
             if (measured) measured(slice.slot, timed, milliseconds);
             if (float its = 0.0f; slice.apart && cudaEventElapsedTime(&its, slice.kernel.Get(), slice.finished.Get()) == cudaSuccess) milliseconds = its;
             float one = milliseconds;
-            if (float other = 0.0f; slice.two && cudaEventElapsedTime(&other, slice.second.Get(), slice.finished.Get()) == cudaSuccess) one = std::max(other, milliseconds - other);
-            longest_ = std::max(longest_, static_cast<double>(one));
+            bool second = false;
+            if (float other = 0.0f; slice.two && cudaEventElapsedTime(&other, slice.second.Get(), slice.finished.Get()) == cudaSuccess) {
+                one = std::max(other, milliseconds - other);
+                second = other >= milliseconds - other;
+            }
+            if (one > longest_.milliseconds) longest_ = {one, slice.host, second ? "the other kernel for what the core left" : slice.what, measured_ + 1u, second ? slice.secondBlocks : slice.blocks, going_};
             if (Traces()) trace_.push_back({milliseconds, lastRunning_});
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
@@ -519,6 +568,8 @@ private:
         }
         first_ = (first_ + 1u) % kSlots;
         --queued_;
+        ++measured_;
+        going_ = lastRunning_;
     }
 
     std::array<Slice, kSlots> slices_;
@@ -534,7 +585,9 @@ private:
     std::uint32_t lastRunning_ = 0u;
     std::uint32_t stalls_ = 0u;
     std::chrono::steady_clock::time_point lastEnd_ = std::chrono::steady_clock::now();
-    double longest_ = 0.0;
+    std::uint32_t measured_ = 0u;
+    std::uint32_t going_ = 0u;   // (what the slice before the one at hand left)
+    Which longest_;
     bool cancelled_ = false;
     bool over_ = false;
 };
@@ -548,13 +601,13 @@ public:
         Mark(0u);
     }
     // launched: what lies between the mark before and this one is a launch,
-    // and of which kind (0: is none)
-    void Mark(std::uint32_t launched = 1u) {
+    // of which kind (0: is none) and for how many attempts
+    void Mark(std::uint32_t launched = 1u, std::uint32_t attempts = 0u) {
         if (count_ == marks_.size()) marks_.push_back(std::make_unique<Event>());
         if (!marks_[count_]->Valid()) return;
         cudaEventRecord(marks_[count_]->Get());
         launched_.resize(marks_.size());
-        launched_[count_++] = launched;
+        launched_[count_++] = {launched, attempts};
     }
     // Waits for the last one: its milliseconds (below 0: not known).
     double WaitForLast() const {
@@ -564,21 +617,25 @@ public:
         return milliseconds;
     }
     // (the card has done them all)
-    double LongestMilliseconds(std::uint32_t kind = 0u) const {
+    LongestLaunch Longest(std::uint32_t kind, const char *what) const {
         double longest = 0.0;
+        std::uint32_t attempts = 0u;
         for (std::size_t mark = 1u; mark < count_; ++mark) {
-            if (kind != 0u && launched_[mark] != kind) continue;
+            if (launched_[mark].first != kind) continue;
             float milliseconds = 0.0f;
-            if (launched_[mark] != 0u && cudaEventElapsedTime(&milliseconds, marks_[mark - 1u]->Get(), marks_[mark]->Get()) == cudaSuccess) {
-                longest = std::max(longest, static_cast<double>(milliseconds));
+            if (cudaEventElapsedTime(&milliseconds, marks_[mark - 1u]->Get(), marks_[mark]->Get()) == cudaSuccess && milliseconds > longest) {
+                longest = milliseconds;
+                attempts = launched_[mark].second;
             }
         }
-        return longest;
+        LongestLaunch launch;
+        launch.Or(longest, std::string(what) + (attempts != 0u ? " of " + std::to_string(attempts) + " attempts" : std::string()));
+        return launch;
     }
 
 private:
     std::vector<std::unique_ptr<Event>> marks_;
-    std::vector<std::uint32_t> launched_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> launched_;
     std::size_t count_ = 0u;
 };
 

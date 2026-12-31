@@ -6135,6 +6135,7 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
             execution.longestLaunchMilliseconds > 0.0
             ? execution.longestLaunchMilliseconds
             : execution.kernelMilliseconds;
+    result.metrics.longestLaunch = execution.longestLaunch;
     result.metrics.aroundWallsReruns = execution.aroundWallsReruns;
     result.metrics.simulationThreadsPerBlock =
             execution.simulationThreadsPerBlock;
