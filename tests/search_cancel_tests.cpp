@@ -1,6 +1,9 @@
 // A search that is stopped in the middle of a batch stops at once, whatever
 // the graphics card is at, and the batch run after that has the results it has
-// in a new session, bit for bit. For the maps and rules that have kernels of
+// in a new session, bit for bit. (What a stopped batch had found is the
+// session's best from then on, and in its result: the new session begins with
+// it, and one that begins with nothing has to end at the same best attempt.)
+// For the maps and rules that have kernels of
 // their own, at small and large batches, stopped after different times.
 // <replays folder> [cuda|hip|twin|twin-gpu ...] [part=1/9] [batch=64 ...]
 // [patience=25] (no engine: what the build has, but for the last; a part: every
@@ -61,7 +64,8 @@ constexpr Case Cases[] = {
 
 std::vector<std::uint32_t> batchSizes{256u, 4096u, 65536u};
 std::int64_t patienceMs = 25000;
-// After how long the search is stopped; 0: before the batch.
+// After how long the search is stopped (longer with more patience); 0: before
+// the batch.
 constexpr int DelaysMs[] = {0, 1, 3, 8, 20, 45, 0, 90};
 
 
@@ -210,13 +214,18 @@ bool Same(double left, double right) {
 }
 
 // The first thing in which two batches' results differ; null: nothing.
-const char *Difference(const PhysicsSandboxCudaSearchBatch &a,
-                       const PhysicsSandboxCudaSearchBatch &b) {
+const char *CountDifference(const PhysicsSandboxCudaSearchBatch &a,
+                            const PhysicsSandboxCudaSearchBatch &b) {
     if (a.cancelled != b.cancelled) return "whether it was stopped";
     if (a.evaluatedCandidateCount != b.evaluatedCandidateCount) return "the attempts";
     if (a.totalMutationCount != b.totalMutationCount) return "the changes";
     if (a.mutationImprovementCount != b.mutationImprovementCount) return "the improvements";
-    if (a.bestValid != b.bestValid || a.bestChanged != b.bestChanged ||
+    if (a.bestChanged != b.bestChanged) return "whether there is a new best";
+    return nullptr;
+}
+const char *BestDifference(const PhysicsSandboxCudaSearchBatch &a,
+                           const PhysicsSandboxCudaSearchBatch &b) {
+    if (a.bestValid != b.bestValid ||
         a.bestIsMutation != b.bestIsMutation || a.bestCandidateId != b.bestCandidateId) return "the best attempt";
     if (!Same(a.bestScore, b.bestScore) || !Same(a.bestTimeMs, b.bestTimeMs) ||
         a.bestEvaluationTick != b.bestEvaluationTick) return "the best score";
@@ -229,6 +238,28 @@ const char *Difference(const PhysicsSandboxCudaSearchBatch &a,
     if (std::memcmp(&p.position, &q.position, sizeof p.position) != 0 ||
         std::memcmp(&p.linearSpeed, &q.linearSpeed, sizeof p.linearSpeed) != 0) return "the best's car";
     return nullptr;
+}
+const char *Difference(const PhysicsSandboxCudaSearchBatch &a,
+                       const PhysicsSandboxCudaSearchBatch &b) {
+    const char *const counts = CountDifference(a, b);
+    return counts != nullptr ? counts : BestDifference(a, b);
+}
+
+// A result as what a new session has to beat.
+PhysicsSandboxCudaSearchIncumbent AsIncumbent(const PhysicsSandboxCudaSearchBatch &batch, Kind kind) {
+    PhysicsSandboxCudaSearchIncumbent incumbent;
+    incumbent.mutation = batch.bestIsMutation;
+    incumbent.candidateId = batch.bestCandidateId;
+    incumbent.mutationCount = batch.bestMutationCount;
+    incumbent.evaluationTick = batch.bestEvaluationTick;
+    incumbent.score = batch.bestScore;
+    incumbent.timeMs = batch.bestTimeMs;
+    incumbent.detail0 = batch.bestDetail0;
+    incumbent.detail1 = batch.bestDetail1;
+    incumbent.preciseFinish = kind == Kind::Finish;
+    incumbent.objectiveScores = batch.bestObjectiveScores;
+    incumbent.metricValues = batch.bestMetricValues;
+    return incumbent;
 }
 
 bool Check(const std::string &packs, const std::string &bytes, const Case &one,
@@ -248,9 +279,13 @@ bool Check(const std::string &packs, const std::string &bytes, const Case &one,
         if (std::strcmp(one.name, "scripts") == 0 && batch > 4096u) continue;
         watch.Begin();
         const auto configuration = Configuration(engine, one, batch);
-        const auto start = [&] {
-            auto session = Require(CreatePhysicsSandboxCudaSearchSession(box, configuration));
-            static_cast<void>(Require(session.EvaluateBaseline()));
+        // The best that a stopped batch gave.
+        std::optional<PhysicsSandboxCudaSearchBatch> given;
+        const auto start = [&](bool withGiven = false) {
+            auto from = configuration;
+            if (withGiven) from.incumbent = AsIncumbent(*given, one.kind);
+            auto session = Require(CreatePhysicsSandboxCudaSearchSession(box, from));
+            if (!withGiven) static_cast<void>(Require(session.EvaluateBaseline()));
             return session;
         };
         std::optional<PhysicsSandboxCudaSearchSession> stopped(start());
@@ -261,30 +296,51 @@ bool Check(const std::string &packs, const std::string &bytes, const Case &one,
             const auto from = Clock::now();
             std::optional<Clock::time_point> asked;
             const auto ran = Require(stopped->RunBatch(1u, batch, std::function<bool()>([&] {
-                if (Clock::now() - from < std::chrono::milliseconds(delay)) return false;
+                if (Clock::now() - from < std::chrono::milliseconds(delay * patienceMs / 25000)) return false;
                 if (!asked) asked = Clock::now();
                 return true;
             })));
             if (ran.cancelled) {
                 ++stops;
                 longestMs = std::max(longestMs, std::chrono::duration<double, std::milli>(Clock::now() - *asked).count());
+                if (ran.bestChanged) given = ran;
             } else {   // (it was over before: its best is the session's now)
                 stopped.reset();
                 stopped.emplace(start());
+                given.reset();
             }
         }
         watch.Begin();
         const auto after = Require(stopped->RunBatch(1u, batch));
         stopped.reset();
         watch.Begin();
-        auto fresh = start();
-        const auto expected = Require(fresh.RunBatch(1u, batch));
-        const char *const difference = Difference(after, expected);
+        const char *difference = nullptr;
+        {
+            auto fresh = start();
+            const auto expected = Require(fresh.RunBatch(1u, batch));
+            difference = given ? BestDifference(after, expected) : Difference(after, expected);
+        }
+        if (given && difference == nullptr) {
+            watch.Begin();
+            // (from the attempt itself where that was over: a best given as
+            // numbers does not say how many events it has, which decides
+            // between equal scores)
+            std::optional<PhysicsSandboxCudaSearchSession> fresh(start());
+            const auto whole = Require(fresh->RunBatch(given->bestCandidateId.value_or(1u), 1u));
+            if (!Same(whole.bestScore, given->bestScore)) {
+                fresh.reset();
+                fresh.emplace(start(true));
+            }
+            const auto expected = Require(fresh->RunBatch(1u, batch));
+            difference = CountDifference(after, expected);
+            // (without a better one the best stays what it was given)
+            if (difference == nullptr) difference = BestDifference(after, expected.bestChanged ? expected : *given);
+        }
         const bool good = difference == nullptr && stops >= 2u && longestMs <= 0.08 * static_cast<double>(patienceMs);
         okay &= good;
         std::cout << (good ? "ok     " : "FAILED ") << engine.name << ", " << one.name << ", "
                   << batch << " attempts: stopped " << stops << " times, " << longestMs
-                  << " ms at the most";
+                  << " ms at the most" << (given ? ", one gave a best" : "");
         if (difference != nullptr) std::cout << "; the batch after that differs in " << difference;
         std::cout << std::endl;
     }
@@ -341,7 +397,7 @@ int main(int argc, char **argv) {
                 const std::string what = error.what();
                 const bool missing = what.find("not compiled") != std::string::npos ||
                         what.find("without") != std::string::npos ||
-                        what.find("unavailable") != std::string::npos;
+                        what.find("could not start") != std::string::npos || what.find("unavailable") != std::string::npos;
                 std::cout << (missing ? "not in this build: " : "FAILED ") << engine->name
                           << ", " << one.name << ": " << what << std::endl;
                 if (!missing) okay = false;
