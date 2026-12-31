@@ -4,6 +4,8 @@
 // (RTX 5060, attempts a second by the table against the lists: 1.54 at a finish of Stadium, 0.2 for a car with round wheels, 0.15 where the
 // table is too small for the way), so it is measured: the search begins by the lists, and when it has run long enough to earn a table it goes both
 // ways, one launch after the other, and stays with the table only if that is clearly faster. The results are the same either way.
+// Where the table is expected to win (AMD: 1.13 to 1.55 on all maps but the large ones) the search begins by the table, and a short trial within
+// two batches says whether it stays: the long one took 22 of 31 batches of a search of 10 s.
 // The processor's code alone; the results of the launches come from whoever has them (hip_search_executor.cu, LaunchCore).
 #pragma once
 #include <algorithm>
@@ -35,7 +37,13 @@ public:
     // A launch by the table that takes so long (its cars waited for a table that is made anew) ends the trial, or the table's time: the screen would stand still.
     static constexpr double TooLong = 100.0;
 
-    explicit CoreWay(double first = First) : next_(first) {}
+    // Where the table is expected to win: milliseconds of launches before it is made; launches by the table while its blocks are being made, which say
+    // nothing; the samples of a round, and with how little of the lists' speed one round is enough to give it up. With batches of one launch or two,
+    // which never fill a round, the table stays after so many.
+    static constexpr double Soon = 200.0, Lost = 0.4;
+    static constexpr std::uint32_t Warm = 8u, FewSamples = 4u, FewBatches = 24u;
+
+    explicit CoreWay(double first = First, bool likely = false) : next_(likely ? std::min(first, Soon) : first), likely_(likely) {}
 
     // A batch begins.
     void Begin() {
@@ -43,7 +51,9 @@ public:
         ++batch_;
         index_ = 0u;
         if (phase_ != Phase::Trying) return;
-        if (++trialBatches_ >= MostBatches) { ToLists(); return; }   // (batches too small to say anything)
+        ++trialBatches_;
+        if (likely_ && trialBatches_ >= FewBatches && rounds_.empty()) { phase_ = Phase::Table; low_ = 0u; Forget(); return; }
+        if (trialBatches_ >= MostBatches) { ToLists(); return; }   // (batches too small to say anything)
         if (++roundBatches_ % 2u == 0u && Enough()) RoundOver();
     }
     // Whether there has to be a table for the launches that come.
@@ -52,6 +62,10 @@ public:
     bool Next() {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (phase_ == Phase::Lists) return false;
+        if (phase_ == Phase::Trying && likely_) {   // (lists, table, table, lists: a batch's launches get slower or faster on the way, both see as much of that; the next batch the other way round)
+            if (warm_ < Warm) return true;
+            return ((index_++ + 1u + 2u * (batch_ & 1u)) & 2u) != 0u;
+        }
         if (phase_ == Phase::Trying) return ((index_++ + batch_) & 1u) != 0u;
         return ++checked_ % CheckEvery != 0u;   // (cars may wait for the lists' way, too, where the table has nothing and never will)
     }
@@ -66,7 +80,7 @@ public:
         if (!(milliseconds > 0.0)) return;
         spent_ += milliseconds;
         if (phase_ == Phase::Lists) {
-            if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = 0u; rounds_.clear(); trial_ = trialTicks_ = listed_ = listedTicks_ = 0.0; Forget(); }
+            if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = warm_ = 0u; rounds_.clear(); trial_ = trialTicks_ = listed_ = listedTicks_ = 0.0; Forget(); }
             return;
         }
         if (!whole || !(ticks > 0.0)) return;
@@ -75,9 +89,10 @@ public:
             if (!byTable) { listed_ += milliseconds; listedTicks_ += ticks; }
         }
         if (byTable && milliseconds > TooLong) { gain_ = 0.0; ToLists(); return; }
+        if (phase_ == Phase::Trying && likely_ && warm_ < Warm) { warm_ += byTable ? 1u : 0u; return; }
         const std::uint32_t way = byTable ? 1u : 0u;
         ticks_[way] += ticks; milliseconds_[way] += milliseconds; ++launches_[way];
-        if (Enough() && (phase_ == Phase::Table || index_ > LongBatch)) RoundOver();
+        if (Enough() && (phase_ == Phase::Table || likely_ || index_ > LongBatch)) RoundOver();
     }
     // For measurements.
     const char *Name() const { const std::lock_guard<std::mutex> lock(mutex_); return phase_ == Phase::Lists ? "lists" : phase_ == Phase::Trying ? "trying" : "table"; }
@@ -89,12 +104,19 @@ public:
         std::array<std::uint64_t, 6> its{};
         bool operator==(const Key &other) const { return its == other.its; }
     };
-    static std::shared_ptr<CoreWay> Of(const Key &key) {
+    // likely: the table is expected to win. For a search as another one but for the number of its cars (the last of the key: the batches grow while
+    // their size is chosen) what that one has found out is what is expected.
+    static std::shared_ptr<CoreWay> Of(const Key &key, bool likely = false) {
         static std::mutex mutex;
         static std::vector<std::pair<Key, std::shared_ptr<CoreWay>>> all;
         const std::lock_guard<std::mutex> lock(mutex);
         const auto found = std::find_if(all.begin(), all.end(), [&](const auto &one) { return one.first == key; });
-        std::pair<Key, std::shared_ptr<CoreWay>> its = found != all.end() ? *found : std::make_pair(key, std::make_shared<CoreWay>(Said()));
+        for (const auto &one : all) {
+            if (!std::equal(key.its.begin(), key.its.end() - 1, one.first.its.begin())) continue;
+            const double gain = one.second->Gain();
+            if (gain > 0.0) likely = gain >= Worth;
+        }
+        std::pair<Key, std::shared_ptr<CoreWay>> its = found != all.end() ? *found : std::make_pair(key, std::make_shared<CoreWay>(Said(), likely && std::getenv("FOREVERVALIDATOR_CORE_MAP_AFTER") == nullptr));
         if (found != all.end()) all.erase(found);
         else if (all.size() >= 16u) all.erase(all.begin());   // (the one that was asked for the longest ago)
         all.push_back(its);
@@ -107,7 +129,7 @@ private:
     static double Said() { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MAP_AFTER"); return said != nullptr ? std::atof(said) : First; }
     double Rate(std::uint32_t way) const { return milliseconds_[way] > 0.0 ? ticks_[way] / milliseconds_[way] : 0.0; }
     void Forget() { for (std::uint32_t way = 0u; way < 2u; ++way) { ticks_[way] = milliseconds_[way] = 0.0; launches_[way] = 0u; } roundBatches_ = 0u; }
-    bool Enough() const { return launches_[0] >= Samples && launches_[1] >= Samples; }
+    bool Enough() const { const std::uint32_t least = likely_ && phase_ == Phase::Trying ? FewSamples : Samples; return launches_[0] >= least && launches_[1] >= least; }
     void RoundOver() {
         const double ratio = Rate(1u) / Rate(0u);
         Forget();   // (what was long ago says little of now)
@@ -121,6 +143,13 @@ private:
         const bool rises = ratio > Rises * best;
         rounds_.push_back(ratio);
         const std::size_t count = rounds_.size();
+        if (likely_) {   // (one round, and a second where that spoke against the table)
+            if (count == 1u && ratio >= Lost && ratio < Worth) return;
+            gain_ = count == 1u || rises ? ratio : 0.5 * (ratio + rounds_[0]);
+            if (gain_ >= Keeps) { phase_ = Phase::Table; low_ = 0u; }
+            else ToLists();
+            return;
+        }
         if (count >= 2u && ratio < Hopeless && ratio < 1.25 * best) { gain_ = ratio; ToLists(); return; }
         if (count < Rounds || (rises && count < MostRounds)) return;
         const std::size_t last = count >= CloseRounds ? 4u : 2u;
@@ -137,6 +166,7 @@ private:
         phase_ = Phase::Lists;
         next_ = spent_ + std::max(wait_, Patience * lost);
         wait_ = std::min(2.0 * wait_, Longest);
+        likely_ = false;   // (the next trial is a long one)
         Forget();
     }
 
@@ -146,6 +176,8 @@ private:
     double ticks_[2] = {}, milliseconds_[2] = {};
     double trial_ = 0.0, trialTicks_ = 0.0, listed_ = 0.0, listedTicks_ = 0.0;   // (milliseconds and ticks of the trial at hand: all, and by the lists)
     std::vector<double> rounds_;
+    bool likely_ = false;      // the short trial
+    std::uint32_t warm_ = 0u;  // its first launches by the table that are over
     std::uint32_t low_ = 0u;   // rounds in a row in which the table was not worth it
     std::uint32_t launches_[2] = {}, batch_ = 0u, index_ = 0u, trialBatches_ = 0u, roundBatches_ = 0u, checked_ = 0u;
 };

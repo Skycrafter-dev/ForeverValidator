@@ -145,6 +145,9 @@ GM_INLINE FlatStep StepFlatCar(
     if (FV_UNLIKELY(!flat.Step(dt)) && !flat.StepOrBurnOut(dt)) {
         return FlatStep::IsNotMade;
     }
+    if (FV_UNLIKELY(isSeen && flat.IsWatched())) {
+        flat.ShowContactCheck();
+    }
 #if FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS
     contacts = tick.FindContactsOfPlainCar(
             zone, corpus, flat.Rotation(), flat.Position(), &flat);
@@ -564,7 +567,7 @@ bool CHmsZoneDynamic::PhysicsStep2OptimizedCpuPlain(
     if (context.FlatCar().IsOn()) {
         flat = &context.FlatCar();
     } else {
-        if (car.RepeatsHeldTick(dt)) {
+        if (car.RepeatsHeldTick(dt) && !dyna.HasContactCheckObserver()) {
             car.RepeatHeldTick(isSeen);
             car.EndTick(isSeen);
             return true;

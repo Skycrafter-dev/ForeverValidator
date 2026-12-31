@@ -82,6 +82,39 @@ int main() {
         std::printf("batches of %.1f s, the table %.2f times as fast: %.1f%% less than the better way\n", 0.02 * launches, table / 1000.0, 100.0 * cost);
         Expect(cost <= most, ("the cost of the choice, table " + std::to_string(table)).c_str());
     }
+    // The same where the table is expected to win (AMD), in the first 10 s: batches of 0.33 s, as 131,072 attempts of a Stadium map on an RX 9070 XT, and
+    // smaller ones. It was 13% with the long trial and a table 1.17 times as fast.
+    for (const int launches : {11, 4, 2}) for (const double table : {150.0, 300.0, 500.0, 700.0, 900.0, 1050.0, 1170.0, 1550.0}) {
+        CoreWay way(CoreWay::First, true);
+        double ticks = 0.0, milliseconds = 0.0; int cold = 0, trial = 0; bool made = false;
+        while (milliseconds < 10000.0) {
+            way.Begin();
+            if (way.WantsTable() && !made) { made = true; milliseconds += 60.0; }
+            trial += std::string(way.Name()) == "trying" ? 1 : 0;
+            for (int i = 0; i < launches; ++i) {
+                const bool byTable = made && way.WantsTable() && way.Next(), whole = i + 1 != launches;
+                const double rate = byTable ? (cold++ < 8 ? 0.5 * table : table) : 1000.0, its = whole ? 30.0 : 10.0;
+                ticks += its * rate; milliseconds += its;
+                way.Over(byTable, whole, its * rate, its);
+            }
+        }
+        const double cost = 1.0 - ticks / (std::max(table, 1000.0) * milliseconds);
+        std::printf("expected to win, batches of %.2f s, the table %.2f times as fast: %.1f%% less than the better way, %d batches tried, %s\n", 0.03 * launches, table / 1000.0, 100.0 * cost, trial, way.Name());
+        Expect(cost <= (table > 1000.0 ? 0.025 + 0.06 * (table / 1000.0 - 1.0) : 0.05) && std::string(way.Name()) == (table > 1000.0 ? "table" : "lists") && (launches < 11 || trial <= (table > 1000.0 ? 2 : 3)),
+               ("the cost of the short trial, table " + std::to_string(table)).c_str());
+    }
+    {   // batches grow while their size is chosen: what a smaller one found out is what a larger one expects
+        CoreWay::Key key{{1u, 1u, 1u, 1u, 1u, 100u}};
+        Drive(*CoreWay::Of(key), {1000.0, 1500.0}, 500, 9);
+        key.its[5] = 200u;
+        const Run run = Drive(*CoreWay::Of(key), {1000.0, 1500.0}, 60, 9);
+        Expect(run.way == "table" && run.byTable > 0.8 * run.milliseconds, "a larger batch does not begin anew");
+        CoreWay::Key other{{2u, 1u, 1u, 1u, 1u, 100u}};
+        Drive(*CoreWay::Of(other, true), {1000.0, 500.0}, 60, 9);
+        other.its[5] = 200u;
+        const Run lists = Drive(*CoreWay::Of(other, true), {1000.0, 500.0}, 10, 9);
+        Expect(lists.byTable == 0.0, "nor does one whose table was slower");
+    }
     {   // a table that was of no use is not tried again soon
         CoreWay way(1000.0);
         double at = 0.0, ended = 0.0; bool again = false;

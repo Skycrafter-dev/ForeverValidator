@@ -946,6 +946,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         set_tests_properties(forevervalidator-many-ticks-${replay} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(forevervalidator-contact-checks-tests
+        tests/contact_checks_tests.cpp)
+    target_link_libraries(forevervalidator-contact-checks-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-contact-checks-tests)
+    foreach(replay recorded-countdown tmunlimiter-20-other-car tmunlimiter-20-car-size tmunlimiter-11-clips tmunlimiter-20-moving-block)
+        add_test(NAME forevervalidator-contact-checks-${replay}
+                 COMMAND forevervalidator-contact-checks-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays/${replay}.Replay.Gbx")
+        set_tests_properties(forevervalidator-contact-checks-${replay} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
     add_executable(forevervalidator-search-race-clips-tests
         tests/search_race_clips_tests.cpp)
     target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE
@@ -1176,6 +1189,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator-core-way-tests)
     add_test(NAME forevervalidator-core-way
              COMMAND forevervalidator-core-way-tests)
+
+    add_executable(forevervalidator-launch-start-tests
+        tests/launch_start_tests.cpp)
+    target_include_directories(
+        forevervalidator-launch-start-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    forevervalidator_configure_target(
+        forevervalidator-launch-start-tests)
+    add_test(NAME forevervalidator-launch-start
+             COMMAND forevervalidator-launch-start-tests)
 
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
@@ -1422,6 +1445,12 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     endif()
 
     if(FOREVERVALIDATOR_ENABLE_CUDA)
+        # The kernels of the tests calculate as the library's do.
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--prec-div=true>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--prec-sqrt=true>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false>")
         add_executable(forevervalidator-cuda-arithmetic-tests
             tests/cuda_arithmetic_tests.cpp)
         target_include_directories(
@@ -1577,6 +1606,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             tests/cuda_search_winner_reduction_tests.cu)
         target_include_directories(
             forevervalidator-cuda-search-winner-reduction-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/src")
         forevervalidator_configure_target(
             forevervalidator-cuda-search-winner-reduction-tests)
