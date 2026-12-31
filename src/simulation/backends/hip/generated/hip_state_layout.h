@@ -219,6 +219,12 @@ struct HipRacePhysicsState {
     HipOptional<GmIso4> playerSpawnLocation{};
     HipOptional<GmIso4> lastAcceptedSpawnLocation{};
     bool currentSpawnLocationInitialized = false;
+    // A target that asks for one checkpoint knows before a tick how many
+    // checkpoints and finishes from there it is (race::AwaitEvent), and after
+    // it which slot was taken there, however many the tick took.
+    enum class Awaits : std::uint8_t { Nothing, Event, Read };
+    Awaits awaits = Awaits::Nothing;
+    std::uint16_t awaited = 0u;   // Event: how many are left; Read: the slot
     std::uint32_t preparedEventTimeMs = 0u;
     std::uint32_t replayPlayMode = 0u;
     std::uint32_t replayNbLaps = 1u;
