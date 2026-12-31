@@ -946,6 +946,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         set_tests_properties(forevervalidator-many-ticks-${replay} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(forevervalidator-contact-checks-tests
+        tests/contact_checks_tests.cpp)
+    target_link_libraries(forevervalidator-contact-checks-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-contact-checks-tests)
+    foreach(replay recorded-countdown tmunlimiter-20-other-car tmunlimiter-20-car-size tmunlimiter-11-clips tmunlimiter-20-moving-block)
+        add_test(NAME forevervalidator-contact-checks-${replay}
+                 COMMAND forevervalidator-contact-checks-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays/${replay}.Replay.Gbx")
+        set_tests_properties(forevervalidator-contact-checks-${replay} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
     add_executable(forevervalidator-search-race-clips-tests
         tests/search_race_clips_tests.cpp)
     target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE

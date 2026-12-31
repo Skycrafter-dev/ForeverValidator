@@ -200,6 +200,7 @@ struct CHmsDyna {
     };
     void SetContactCheckObserver(ContactCheckObserver *observer) { contactCheckObserver_ = observer; }
     bool HasContactCheckObserver(void) const { return contactCheckObserver_ != nullptr; }
+    void NotifyContactCheck(void) { contactCheckObserver_->OnContactCheck(); }
 
 private:
     ContactCheckObserver *contactCheckObserver_ = nullptr;

@@ -728,6 +728,7 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         contactCheckBodies.clear();
         if (recordContactChecks) body.Dyna().SetContactCheckObserver(this);
     }
+    void EndContactChecks() { body.Dyna().SetContactCheckObserver(nullptr); }
 
     // Each shape where the contact search finds it: its tree's location
     // composed down from the car's corpus, as the search composes it.
@@ -1089,7 +1090,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOnProcessor(
 
     state.BeginContactChecks();
     state.world.Step();
-    state.body.Dyna().SetContactCheckObserver(nullptr);
+    state.EndContactChecks();
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
     if (state.stuntsEnabled) {
@@ -1169,7 +1170,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
     } else {
         state.world.StepOptimizedCpu();
     }
-    state.body.Dyna().SetContactCheckObserver(nullptr);
+    state.EndContactChecks();
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
     if (state.stuntsEnabled) {
@@ -1286,7 +1287,7 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.world.StepOptimizedCpuNativeBinary32(
                 state.optimizedCpuVehicleForces);
     }
-    state.body.Dyna().SetContactCheckObserver(nullptr);
+    state.EndContactChecks();
     state.ShowFrames(execution);
     if (state.stuntsEnabled) {
         state.UpdateStunts(car, tick, execution);
@@ -1553,6 +1554,7 @@ void ReplaySimulationRuntime::RunNextPlainTick(const ReplayControlTick &tick) {
     state.WatchForFinish(tick);
     state.vehicle.PreparePlainStep(tick);
     state.world.SetSimulationTimeOfCurrent(tick);
+    if (state.recordContactChecks) state.BeginContactChecks();
     bool goesOn = state.world.Zone().PhysicsStep2OptimizedCpuPlain(
             *state.optimizedCpuStaticTransforms,
             state.optimizedCpuVehicleForces,
@@ -1560,6 +1562,7 @@ void ReplaySimulationRuntime::RunNextPlainTick(const ReplayControlTick &tick) {
             state.plain.step,
             true,
             false);
+    if (state.recordContactChecks) state.EndContactChecks();
     if (state.scenery == State::Scenery::OnlyClips &&
         state.RunClipsOfPlainTick(tick)) {
         goesOn = false;
@@ -1642,7 +1645,7 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
     }
     if (count == 0u || state.definition == nullptr ||
         state.phase != Phase::Idle || state.firstStep ||
-        state.scenery == State::Scenery::Moving || state.recordContactChecks ||
+        state.scenery == State::Scenery::Moving ||
         state.captureFinishTransition ||
         state.optimizedCpuStaticTransforms == nullptr ||
         !state.optimizedCpuStaticTransforms->IsCertifiedFor(
@@ -1700,10 +1703,11 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
         state.vehicle.PreparePlainStep(tick);
         state.world.SetSimulationTimeOfCurrent(tick);
         // Clips look at the car's body after every tick.
-        const bool isSeen = count - done <= SeenTicks ||
+        const bool isSeen = count - done <= SeenTicks || state.recordContactChecks ||
                             stuntFrames.has_value() || hasClips ||
                             (recorder != nullptr && (recorder->keepsConditions ||
                                                      recorder->keepsShapes));
+        if (state.recordContactChecks) state.BeginContactChecks();
         bool goesOn = state.world.Zone().PhysicsStep2OptimizedCpuPlain(
                 *state.optimizedCpuStaticTransforms,
                 state.optimizedCpuVehicleForces,
@@ -1711,6 +1715,7 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
                 step,
                 isSeen,
                 stuntFrames.has_value());
+        if (state.recordContactChecks) state.EndContactChecks();
         if (stuntFrames.has_value()) {
             state.ShowFrames(*stuntFrames);
             state.UpdateStunts(state.vehicle.Car(), tick, *stuntFrames);

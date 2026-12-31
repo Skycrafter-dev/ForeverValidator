@@ -112,6 +112,10 @@ struct OptimizedCpuFlatCar {
     // Step leaves the car's place and that of the wheels' trees to itself. Who
     // reads them, and all after the last step of a tick, needs this first.
     FV_TICK_CALL void PublishPose(void);
+    // Whether somebody asks for the car's place at each search for contacts
+    // (CHmsDyna::ContactCheckObserver), and the call for it, after Step.
+    bool IsWatched(void) const noexcept;
+    void ShowContactCheck(void);
     void Leave(void);
     void Return(void);
     // After the steps of a tick that is seen: the car's objects have it all, and

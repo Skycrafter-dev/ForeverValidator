@@ -674,7 +674,6 @@ bool OptimizedCpuFlatCar::Begin(CHmsCorpus &corpus,
     // The first step of a tick copies the solid's parameters to the body. They
     // are the same already, unless someone changed one of the two.
     if (item.GetProperties().kinematicOnly ||
-        dyna_->HasContactCheckObserver() ||
         !(parts.updateWheelVisuals && parts.integrateWheels &&
           parts.integrateEngine) ||
         parts.zeroHorizontalSpeed || parts.speedBlocked ||
@@ -1921,6 +1920,16 @@ void OptimizedCpuFlatCar::PublishPose(void) {
 
     MoveWheels(wheelY_.all);
     context_->collisionBoundsPlan_.RefreshRuntimeCertified();
+}
+
+bool OptimizedCpuFlatCar::IsWatched(void) const noexcept {
+    return dyna_->HasContactCheckObserver();
+}
+
+void OptimizedCpuFlatCar::ShowContactCheck(void) {
+    PublishPose();
+    _mm_storeu_ps(&dyna_->CurrentState().rotationQuat.w, quat_);
+    dyna_->NotifyContactCheck();
 }
 
 GM_INLINE void OptimizedCpuFlatCar::MoveWheels(__m128 heights) const {
