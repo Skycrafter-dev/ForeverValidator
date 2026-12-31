@@ -2494,13 +2494,23 @@ __device__ bool SegmentEntry(
     return true;
 }
 
-// No default values: an expression's stack of them would be written whole
-// before each evaluation.
+// (The default values are needed: without them nvcc's code for {x} left
+// "vector" as it was in the memory, and a number was taken for a vector.)
 struct DeviceConditionValue {
-    double x;
-    double y;
-    double z;
-    bool vector;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    bool vector = false;
+};
+
+// An expression's stack: bytes, or the default values would be written into
+// all of it before each evaluation. Only what was pushed is read.
+struct DeviceConditionStack {
+    static constexpr std::uint32_t Places = 32u;
+    alignas(DeviceConditionValue) unsigned char bytes[Places * sizeof(DeviceConditionValue)];
+    __device__ __forceinline__ DeviceConditionValue &operator[](std::uint32_t place) {
+        return reinterpret_cast<DeviceConditionValue *>(bytes)[place];
+    }
 };
 
 __device__ double ConditionLength(const GmVec3 &value) {
@@ -2895,7 +2905,7 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
     if (instructionCount == 0u) {
         return {1.0, true};
     }
-    DeviceConditionValue stack[32];
+    DeviceConditionStack stack;
     std::uint32_t size = 0u;
     for (std::uint32_t index = 0u; index < instructionCount; ++index) {
         const HipSearchConditionInstruction instruction = instructions[index];

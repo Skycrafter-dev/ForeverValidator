@@ -59,6 +59,7 @@ ENTITIES = (
     "ContainsVolume",
     "SegmentEntry",
     "struct DeviceConditionValue",
+    "struct DeviceConditionStack",
     "ConditionLength",
     "ConditionLocalSpeed",
     "ConditionAngles",

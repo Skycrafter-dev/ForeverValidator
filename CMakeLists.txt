@@ -971,6 +971,28 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         endforeach()
     endforeach()
 
+    add_executable(forevervalidator-condition-values-tests
+        tests/condition_values_tests.cpp)
+    target_link_libraries(forevervalidator-condition-values-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-condition-values-tests)
+    foreach(engine cuda hip twin-gpu)
+        foreach(part RANGE 1 3)
+            add_test(NAME forevervalidator-condition-values-${engine}-${part}
+                     COMMAND forevervalidator-condition-values-tests
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/3)
+            add_test(NAME forevervalidator-condition-values-${engine}-${part}-old-kernel
+                     COMMAND forevervalidator-condition-values-tests
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/3)
+            set_tests_properties(forevervalidator-condition-values-${engine}-${part}
+                                 forevervalidator-condition-values-${engine}-${part}-old-kernel
+                                 PROPERTIES SKIP_RETURN_CODE 77)
+            set_tests_properties(forevervalidator-condition-values-${engine}-${part}-old-kernel
+                                 PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_NO_SEARCH_CORE=1")
+        endforeach()
+    endforeach()
+
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)
     target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE
