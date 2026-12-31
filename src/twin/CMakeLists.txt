@@ -371,6 +371,7 @@ set(TW_MATH_TESTS "${TW_REPO_ROOT}/tests/twin/math")
 # acceptance test).
 add_executable(tw_math_tests "${TW_MATH_TESTS}/tw_math_tests.cpp")
 target_link_libraries(tw_math_tests PRIVATE tw_math Threads::Threads)
+target_include_directories(tw_math_tests PRIVATE "${TW_REPO_ROOT}/include")   # (tw_search_angle.h)
 tw_configure(tw_math_tests)
 add_library(tw_math_audit OBJECT "${TW_MATH_TESTS}/tw_math_audit.cpp")
 target_link_libraries(tw_math_audit PRIVATE tw_math)
