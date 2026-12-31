@@ -1200,10 +1200,17 @@ std::uint32_t BlockThreads() {   // FOREVERVALIDATOR_TWIN_GPU_BLOCK: threads per
 namespace {
 // The longest a launch of the lanes runs before it hands over to the batch's next one: every launch ends within a tick of it.
 // A display's watchdog resets the driver after 2 s (Windows; amdgpu since Linux 6.19), and what shares the card waits for a
-// launch's end. Each handover costs a little (lanes that wait for the last one's tick): launches of 30 ms cost 2% of a finish
-// search and nothing of a checkpoint's on an RTX 5060; on an RX 9070 XT, against 75 ms, 0-3%, and 4-7% of a finish search.
-// FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS: another time, 0: a batch in one launch (checks, measurement).
+// launch's end. Each handover costs a little (lanes that wait for the last one's tick): on an RTX 5060 launches of 30 ms cost 2%
+// of a finish search and nothing of a checkpoint's; on an RX 9070 XT 100 ms cost up to 4%, 200 ms under 1%. AMD on Windows shows
+// nothing new during a launch: shorter there. FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS: another time, 0: a batch in one launch (checks,
+// measurement).
+#if defined(__HIPCC__) && defined(_WIN32)
+constexpr double kLaunchMs = 100.0;
+#elif defined(__HIPCC__)
+constexpr double kLaunchMs = 200.0;
+#else
 constexpr double kLaunchMs = 30.0;
+#endif
 double LaunchMs() {
     static const double ms = [] {
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS");
