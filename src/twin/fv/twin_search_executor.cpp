@@ -806,6 +806,7 @@ public:
             return false;
         };
         config_ = std::move(configuration);
+        config_.triggerTables.PointAtThem(&config_.evaluator);
         source_ = std::move(source);
         setupTimes_.clear();
         setupMark_ = Clock::now();
@@ -1111,6 +1112,7 @@ public:
             if (overlap) old = TakeBaseline();
 #endif
             config_ = configuration;
+            config_.triggerTables.PointAtThem(&config_.evaluator);
             source_ = source;
             program_ = std::move(program);
             for (auto &worker : workers_) worker->generator.Fit();
@@ -1158,7 +1160,7 @@ public:
                     const std::vector<CudaSearchConditionInstruction> none;
                     const std::vector<CudaSearchConditionInstruction> &condition =
                             config_.condition ? config_.condition->instructions : none;
-                    if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator,
+                    if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator, TriggerTables(),
                                           offsetof(CudaSearchEvaluatorConfiguration, aroundWalls), aroundWalls_,
                                           aroundWalls_ != nullptr ? config_.aroundWallsTables.size() : 0u, condition.data(),
                                           sizeof(CudaSearchConditionInstruction) * condition.size(), &error)) {
@@ -2702,8 +2704,9 @@ private:
             }
             const std::vector<CudaSearchConditionInstruction> none;
             const std::vector<CudaSearchConditionInstruction> &condition = config_.condition ? config_.condition->instructions : none;
-            if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator, offsetof(CudaSearchEvaluatorConfiguration, aroundWalls),
-                                  aroundWalls_, aroundWalls_ != nullptr ? config_.aroundWallsTables.size() : 0u, condition.data(),
+            if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator, TriggerTables(),
+                                  offsetof(CudaSearchEvaluatorConfiguration, aroundWalls), aroundWalls_,
+                                  aroundWalls_ != nullptr ? config_.aroundWallsTables.size() : 0u, condition.data(),
                                   sizeof(CudaSearchConditionInstruction) * condition.size(), &error)) {
                 gpu_.reset();
                 return fail(error);
@@ -3003,6 +3006,16 @@ private:
             std::fill(slots.begin(), slots.end(), SlotResult{});
             RunGpuBatchOnce(first, count, baseline, incumbent, cancel, slots);
         }
+    }
+
+    // What the evaluator's distance pointers point to, for SetTargets.
+    std::vector<tw::gpu::TargetTable> TriggerTables() const {
+        std::vector<tw::gpu::TargetTable> tables;
+        const auto *const evaluator = reinterpret_cast<const unsigned char *>(&config_.evaluator);
+        config_.triggerTables.Visit(config_.evaluator, [&](const auto &pointer, const void *data, std::size_t bytes) {
+            tables.push_back({static_cast<std::size_t>(reinterpret_cast<const unsigned char *>(&pointer) - evaluator), data, bytes});
+        });
+        return tables;
     }
 
     // The tables' corners the device marked missed: filled on the host copy (the session's threads), the device's copy

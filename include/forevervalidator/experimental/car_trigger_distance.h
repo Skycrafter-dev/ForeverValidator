@@ -2,6 +2,10 @@
 
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(__CUDACC__) && !defined(__HIPCC__)
+#include <emmintrin.h>
+#endif
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define FV_TRIGGER_DISTANCE_HD __host__ __device__
@@ -165,6 +169,219 @@ FV_TRIGGER_DISTANCE_HD inline Vec IntoUnitSpace(const Pose &pose, Vec vertex) {
 FV_TRIGGER_DISTANCE_HD inline double Measure(const Pose &pose, Vec a, Vec b, Vec c) {
     return UnitTriangleDistance(IntoUnitSpace(pose, a), IntoUnitSpace(pose, b),
                                 IntoUnitSpace(pose, c), pose.radii);
+}
+
+// Which shape and triangle are the nearest, with small numbers first: a search
+// asks for the least of all distances, and Measure takes hundreds of steps for
+// each. These here are close enough to tell which pairs cannot be the nearest
+// (or touch), and only the others go to Measure. All places are from the car's,
+// so their size is that of the way to the trigger.
+struct RoughVec {
+    float x, y, z;
+};
+FV_TRIGGER_DISTANCE_HD inline RoughVec operator+(RoughVec a, RoughVec b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+FV_TRIGGER_DISTANCE_HD inline RoughVec operator-(RoughVec a, RoughVec b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+FV_TRIGGER_DISTANCE_HD inline RoughVec operator*(RoughVec a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+FV_TRIGGER_DISTANCE_HD inline float Dot(RoughVec a, RoughVec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+FV_TRIGGER_DISTANCE_HD inline RoughVec Cross(RoughVec a, RoughVec b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+FV_TRIGGER_DISTANCE_HD inline RoughVec Rough(Vec a) {
+    return {static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z)};
+}
+FV_TRIGGER_DISTANCE_HD inline RoughVec Lowest(RoughVec a, RoughVec b) {
+    return {a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z};
+}
+FV_TRIGGER_DISTANCE_HD inline RoughVec Highest(RoughVec a, RoughVec b) {
+    return {a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z};
+}
+struct RoughQuat {
+    float x, y, z, w;
+};
+FV_TRIGGER_DISTANCE_HD inline RoughVec Rotate(RoughQuat q, RoughVec v) {
+    const RoughVec axis{q.x, q.y, q.z};
+    const RoughVec t = Cross(axis, v) * 2.0f;
+    return v + t * q.w + Cross(axis, t);
+}
+
+struct RoughShape {
+    RoughVec center;
+    RoughVec axes[3];   // each over its radius: into the unit sphere's space
+    RoughVec radii;
+    float longest;
+};
+FV_TRIGGER_DISTANCE_HD inline RoughShape MakeRoughShape(
+        RoughVec center, RoughVec axisX, RoughVec axisY, RoughVec axisZ, RoughVec radii) {
+    const float longest = radii.x > radii.y ? radii.x : radii.y;
+    return {center, {axisX * (1.0f / radii.x), axisY * (1.0f / radii.y), axisZ * (1.0f / radii.z)}, radii,
+            longest > radii.z ? longest : radii.z};
+}
+
+// From a shape's centre to the box around a triangle, squared.
+FV_TRIGGER_DISTANCE_HD inline float RoughBoxSquare(RoughVec low, RoughVec high, RoughVec p) {
+    const auto beyond = [](float before, float after) {
+        const float more = before > after ? before : after;
+        return more > 0.0f ? more : 0.0f;
+    };
+    const float x = beyond(low.x - p.x, p.x - high.x);
+    const float y = beyond(low.y - p.y, p.y - high.y);
+    const float z = beyond(low.z - p.z, p.z - high.z);
+    return x * x + y * y + z * z;
+}
+
+// What a way taken in floats between boxes and places of the car may be off by:
+// a place is within 2^-13 m on any map, and each step rounds by 2^-24 of the way.
+inline constexpr float kRoughShare = 1.000004f, kRoughMetres = 0.002f;
+
+struct RoughBox {
+    RoughVec low, high;
+};
+
+// Which shapes may be as near to a box as `most`: as asking RoughBoxSquare for
+// each, but four at a time where the processor does it. Never leaves out one
+// that is (the caller asks again for those it names).
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(__CUDACC__) && !defined(__HIPCC__)
+inline constexpr bool kRoughShapeLanes = true;
+struct RoughShapeLanes {
+    static constexpr std::uint32_t Most = 16u;
+    float x[Most], y[Most], z[Most], longest[Most];
+    std::uint32_t count = 0u;
+    void Add(const RoughShape &shape) {
+        x[count] = shape.center.x, y[count] = shape.center.y, z[count] = shape.center.z;
+        longest[count++] = shape.longest;
+    }
+    void Close() {   // (whole fours)
+        for (std::uint32_t s = count; s % 4u != 0u; ++s) x[s] = y[s] = z[s] = longest[s] = 0.0f;
+    }
+    std::uint32_t Near(RoughVec low, RoughVec high, float most) const {
+        const auto beyond = [](const float *at, float before, float after) {
+            const __m128 p = _mm_loadu_ps(at);
+            const __m128 more = _mm_max_ps(_mm_sub_ps(_mm_set1_ps(before), p), _mm_sub_ps(p, _mm_set1_ps(after)));
+            const __m128 way = _mm_max_ps(more, _mm_setzero_ps());
+            return _mm_mul_ps(way, way);
+        };
+        std::uint32_t near = 0u;
+        for (std::uint32_t s = 0u; s < count; s += 4u) {
+            const __m128 square = _mm_add_ps(_mm_add_ps(beyond(x + s, low.x, high.x), beyond(y + s, low.y, high.y)),
+                                             beyond(z + s, low.z, high.z));
+            const __m128 within = _mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_set1_ps(most), _mm_loadu_ps(longest + s)),
+                                                        _mm_set1_ps(kRoughShare)), _mm_set1_ps(kRoughMetres));
+            const __m128 far = _mm_and_ps(_mm_cmpgt_ps(within, _mm_setzero_ps()), _mm_cmpgt_ps(square, _mm_mul_ps(within, within)));
+            near |= (static_cast<std::uint32_t>(_mm_movemask_ps(far)) ^ 15u) << s;
+        }
+        return near;
+    }
+};
+// The box around a triangle, from `way`.
+inline RoughBox BoxOfTriangle(const float *corners, RoughVec way) {
+    const auto corner = [&](int c) {
+        const float *const at = corners + 3 * c;
+        return _mm_movelh_ps(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(at))), _mm_load_ss(at + 2));
+    };
+    const __m128 from = _mm_setr_ps(way.x, way.y, way.z, 0.0f);
+    const __m128 a = _mm_sub_ps(corner(0), from), b = _mm_sub_ps(corner(1), from), c = _mm_sub_ps(corner(2), from);
+    float low[4], high[4];
+    _mm_storeu_ps(low, _mm_min_ps(_mm_min_ps(a, b), c));
+    _mm_storeu_ps(high, _mm_max_ps(_mm_max_ps(a, b), c));
+    return {{low[0], low[1], low[2]}, {high[0], high[1], high[2]}};
+}
+#else
+inline constexpr bool kRoughShapeLanes = false;
+FV_TRIGGER_DISTANCE_HD inline RoughBox BoxOfTriangle(const float *corners, RoughVec way) {
+    const RoughVec a = RoughVec{corners[0], corners[1], corners[2]} - way;
+    const RoughVec b = RoughVec{corners[3], corners[4], corners[5]} - way;
+    const RoughVec c = RoughVec{corners[6], corners[7], corners[8]} - way;
+    return {Lowest(Lowest(a, b), c), Highest(Highest(a, b), c)};
+}
+struct RoughShapeLanes {
+    static constexpr std::uint32_t Most = ~0u;
+    FV_TRIGGER_DISTANCE_HD void Add(const RoughShape &) {}
+    FV_TRIGGER_DISTANCE_HD void Close() {}
+    FV_TRIGGER_DISTANCE_HD std::uint32_t Near(RoughVec, RoughVec, float) const { return ~0u; }
+};
+#endif
+
+struct RoughDistance {
+    float metres;   // as Measure's
+    float error;    // no farther off than this
+    bool isBehind;  // Measure answers the largest double, for sure
+    bool isInFront; // it does not, for sure
+};
+
+// The closest point of the triangle comes from its edges and, if it lies
+// there, from the foot of the perpendicular: unlike the quotients of
+// ClosestToOrigin, of which small triangles far away leave nothing in floats,
+// all of these are off by a few roundings of the way to the triangle.
+FV_TRIGGER_DISTANCE_HD inline RoughDistance MeasureRoughly(
+        const RoughShape &shape, RoughVec cornerA, RoughVec cornerB, RoughVec cornerC) {
+    const auto into = [&](RoughVec corner) {
+        const RoughVec from = corner - shape.center;
+        return RoughVec{Dot(shape.axes[0], from), Dot(shape.axes[1], from), Dot(shape.axes[2], from)};
+    };
+    const RoughVec a = into(cornerA), b = into(cornerB), c = into(cornerC);
+    const RoughVec ab = b - a, bc = c - b, ca = a - c;
+    const float abSquare = Dot(ab, ab), bcSquare = Dot(bc, bc), caSquare = Dot(ca, ca);
+    const float aSquare = Dot(a, a);
+    float reach = aSquare;
+    const float bSquare = Dot(b, b), cSquare = Dot(c, c);
+    reach = reach > bSquare ? reach : bSquare;
+    reach = sqrtf(reach > cSquare ? reach : cSquare) + 16.0f;
+
+    RoughDistance result{};
+    const RoughVec normal = Cross(ca, ab);   // (b - a) x (c - a)
+    const float side = Dot(a, normal);
+    const float abLength = sqrtf(abSquare), caLength = sqrtf(caSquare);
+    const float sideError = 2.0e-6f * reach * (abLength * caLength + reach * (abLength + caLength));
+    result.isBehind = side > sideError;
+    result.isInFront = side < -sideError;
+    // Of a triangle whose corners lie on a line, but for roundings, Measure
+    // answers what these make of it: nothing is known of that here.
+    const float normalSquare = Dot(normal, normal);
+    const float longestSquare = abSquare + bcSquare + caSquare;
+    if (result.isBehind) return result;
+    // A side that looks this way has its closest point anywhere on it, at much
+    // the same distance to the sphere; but in metres it is another one, as the
+    // radii differ. So a tilt by the roundings counts with the whole way.
+    const float along = 8.0e-7f * reach * reach * sqrtf(longestSquare / normalSquare);
+    const float size = sqrtf(longestSquare);
+    result.error = 2.0e-3f + shape.longest * (3.0e-5f * reach + (along < size ? along : size));
+    if (!(normalSquare > 1.0e-10f * reach * reach * longestSquare)) {
+        result.isInFront = result.isBehind = false;
+        result.error = FLT_MAX;
+    }
+
+    RoughVec closest = a;
+    float least = FLT_MAX;
+    const auto look = [&](RoughVec from, RoughVec edge, float edgeSquare) {
+        const float part = edgeSquare > 0.0f ? -Dot(from, edge) / edgeSquare : 0.0f;
+        const bool isWithin = part > 0.0f && part < 1.0f;
+        const RoughVec point = isWithin ? from + edge * part : part > 0.0f ? from + edge : from;
+        // Next to a corner a point of the edge is as near as the corner, but
+        // for roundings. If there is one, it is the nearer.
+        const float square = Dot(point, point) * (isWithin ? 1.0f - 6.0e-7f : 1.0f);
+        if (square < least) {
+            closest = point;
+            least = square;
+        }
+    };
+    look(a, ab, abSquare);
+    look(b, bc, bcSquare);
+    look(c, ca, caSquare);
+    if (normalSquare > 0.0f) {
+        const RoughVec foot = normal * (side / normalSquare);
+        if (Dot(Cross(ab, foot - a), normal) >= 0.0f && Dot(Cross(bc, foot - b), normal) >= 0.0f &&
+            Dot(Cross(ca, foot - c), normal) >= 0.0f) {
+            closest = foot;
+        }
+    }
+    const float length = sqrtf(Dot(closest, closest));
+    // Inside the sphere any way out will do: Measure's is below 0, too.
+    const float share = length > 1.0e-6f ? 1.0f - 1.0f / length : -1.0f;
+    const RoughVec gap{closest.x * share * shape.radii.x, closest.y * share * shape.radii.y,
+                       closest.z * share * shape.radii.z};
+    const float metres = sqrtf(Dot(gap, gap));
+    result.metres = length > 1.0f ? metres : -metres;
+    return result;
 }
 
 }  // namespace forevervalidator::experimental::car_trigger_distance

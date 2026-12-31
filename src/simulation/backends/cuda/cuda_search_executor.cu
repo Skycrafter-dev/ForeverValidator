@@ -1,5 +1,6 @@
 
 #include "simulation/backends/cuda/cuda_search_executor.h"
+#include <forevervalidator/experimental/trigger_groups.h>
 #include <forevervalidator/experimental/around_walls_fill.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
@@ -2774,55 +2775,235 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         const CudaCandidatePhysicsState &state, double selector) {
     namespace metric = ::forevervalidator::experimental::car_trigger_distance;
     const auto asVec = [](const GmVec3 &value) -> metric::Vec { return {value.x, value.y, value.z}; };
+    const auto asRough = [](const GmVec3 &value) -> metric::RoughVec { return {value.x, value.y, value.z}; };
     const auto &body = state.body.current;
     const metric::Vec position = asVec(body.position);
     const auto &q = body.rotationQuat;
     const metric::Quat rotation{q.x, q.y, q.z, q.w};
+    const metric::RoughQuat roughRotation{q.x, q.y, q.z, q.w};
     const GmVec3 carScale = state.raceClips.carScale;
     const ShapesOfCar car = CarShapes(evaluator, state.raceClips.car);
-    double best = DBL_MAX;
-    for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount; ++i) {
-        const double *trigger = evaluator.distanceTriggers[i];
-        // The table tags finish as -1; the script requests it as -2.
-        if (selector == -2.0 ? trigger[0] != -1.0
-                : selector == -1.0 ? trigger[0] < 0.0 : trigger[0] != selector) continue;
-        const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
-        const auto first = static_cast<std::uint32_t>(trigger[1]);
-        const auto count = static_cast<std::uint32_t>(trigger[2]);
-        for (std::uint32_t s = 0u; s < car.count; ++s) {
+    const auto radiiOf = [&](std::uint32_t s) -> metric::Vec {
+        const double *shape = car.shapes[s];
+        const GmVec3 scale = RadiiScale(carScale, car.round[s] != 0u);
+        return {ForCarScale(shape[7], scale.x), ForCarScale(shape[8], scale.y), ForCarScale(shape[9], scale.z)};
+    };
+    const auto centerOf = [&](std::uint32_t s) -> metric::Vec {
+        const double *shape = car.shapes[s];
+        return {ForCarScale(shape[0], carScale.x), ForCarScale(shape[1], carScale.y), ForCarScale(shape[2], carScale.z)};
+    };
+
+    // The shapes in small numbers, from the car's place.
+    constexpr std::uint32_t MostShapes = sizeof(evaluator.distanceShapes) / sizeof(evaluator.distanceShapes[0]);
+    metric::RoughShape rough[MostShapes];
+    std::uint32_t shapes = 0u;
+    bool lacksWheel = false;   // (what comes after it is not measured)
+    for (std::uint32_t s = 0u; s < car.count; ++s) {
+        metric::RoughVec center, x, y, z;
+        const std::int32_t wheel = car.wheels[s];
+        if (wheel < 0) {
             const double *shape = car.shapes[s];
-            const GmVec3 radiiScale = RadiiScale(carScale, car.round[s] != 0u);
-            const metric::Vec radii{ForCarScale(shape[7], radiiScale.x), ForCarScale(shape[8], radiiScale.y),
-                                    ForCarScale(shape[9], radiiScale.z)};
-            const auto wheel = car.wheels[s];
-            metric::Pose pose{};
-            if (wheel >= 0) {
-                if (static_cast<std::uint32_t>(wheel) >= cuda::facts::WheelCount(state.vehicle))
-                    return DBL_MAX;
-                const auto &local = state.vehicle.wheels.values[wheel].currentPose;
-                pose = metric::WheelPose(position, rotation, asVec(local.translation),
-                                         asVec(local.rotation.basisX), asVec(local.rotation.basisY),
-                                         asVec(local.rotation.basisZ), radii);
-            } else {
-                pose = metric::BodyPose(position, rotation,
-                                        {ForCarScale(shape[0], carScale.x), ForCarScale(shape[1], carScale.y),
-                                         ForCarScale(shape[2], carScale.z)},
-                                        {shape[3], shape[4], shape[5], shape[6]}, radii);
+            const metric::RoughQuat turn{static_cast<float>(shape[3]), static_cast<float>(shape[4]),
+                                         static_cast<float>(shape[5]), static_cast<float>(shape[6])};
+            center = metric::Rough(centerOf(s));
+            x = metric::Rotate(turn, {1.0f, 0.0f, 0.0f});
+            y = metric::Rotate(turn, {0.0f, 1.0f, 0.0f});
+            z = metric::Rotate(turn, {0.0f, 0.0f, 1.0f});
+        } else if (static_cast<std::uint32_t>(wheel) < cuda::facts::WheelCount(state.vehicle)) {
+            const auto &local = state.vehicle.wheels.values[wheel].currentPose;
+            center = asRough(local.translation);
+            x = asRough(local.rotation.basisX);
+            y = asRough(local.rotation.basisY);
+            z = asRough(local.rotation.basisZ);
+        } else {
+            lacksWheel = true;
+            break;
+        }
+        rough[s] = metric::MakeRoughShape(metric::Rotate(roughRotation, center), metric::Rotate(roughRotation, x),
+                                          metric::Rotate(roughRotation, y), metric::Rotate(roughRotation, z),
+                                          metric::Rough(radiiOf(s)));
+        ++shapes;
+    }
+
+    metric::RoughShapeLanes lanes;
+    static_assert(MostShapes <= metric::RoughShapeLanes::Most && MostShapes <= 32u);
+    if (metric::kRoughShapeLanes) {
+        for (std::uint32_t s = 0u; s < shapes; ++s) lanes.Add(rough[s]);
+        lanes.Close();
+    }
+
+    // The pairs that may be the nearest: mostly those of the triangles around
+    // one corner. Each with what it is at least.
+    constexpr std::uint32_t MostPairs = 16u;
+    struct Pair {
+        float least;
+        std::uint32_t trigger, triangle, shape;
+    } pairs[MostPairs];
+    std::uint32_t pairCount = 0u;
+    float most = FLT_MAX;   // the nearest is no farther than this
+    double best = DBL_MAX;
+    const auto keepNearPairs = [&] {
+        std::uint32_t kept = 0u;
+        for (std::uint32_t k = 0u; k < pairCount; ++k) {
+            if (!(pairs[k].least > most)) pairs[kept++] = pairs[k];
+        }
+        pairCount = kept;
+    };
+    const auto poseOf = [&](std::uint32_t s) -> metric::Pose {
+        const metric::Vec radii = radiiOf(s);
+        if (car.wheels[s] >= 0) {
+            const auto &local = state.vehicle.wheels.values[car.wheels[s]].currentPose;
+            return metric::WheelPose(position, rotation, asVec(local.translation),
+                                     asVec(local.rotation.basisX), asVec(local.rotation.basisY),
+                                     asVec(local.rotation.basisZ), radii);
+        }
+        const double *shape = car.shapes[s];
+        return metric::BodyPose(position, rotation, centerOf(s),
+                                {shape[3], shape[4], shape[5], shape[6]}, radii);
+    };
+    const auto measurePairs = [&] {
+        for (std::uint32_t k = 0u; k < pairCount; ++k) {
+            const Pair &pair = pairs[k];
+            const metric::Pose pose = poseOf(pair.shape);
+            const TriggerPlace place = PlaceTrigger(evaluator, pair.trigger, state.raceClips.blockClockMs);
+            const double distance = metric::Measure(
+                    pose, place.Corner(pair.triangle, 0), place.Corner(pair.triangle, 1), place.Corner(pair.triangle, 2));
+            if (distance < best) best = distance;
+        }
+        pairCount = 0u;
+    };
+    // How near a box comes to the car's place, and whether a shape of the car
+    // may be as near to what is in it as what is known already.
+    float carReach = 0.0f;
+    for (std::uint32_t s = 0u; s < shapes; ++s) {
+        const float reach = sqrtf(metric::Dot(rough[s].center, rough[s].center)) + rough[s].longest;
+        if (reach > carReach) carReach = reach;
+    }
+    const auto isFar = [&](float square, float reach) {
+        const float within = (most + reach) * metric::kRoughShare + metric::kRoughMetres;
+        return within > 0.0f && square > within * within;
+    };
+    const auto selects = [&](const double *trigger) {
+        // The table tags finish as -1; the script requests it as -2.
+        return !(selector == -2.0 ? trigger[0] != -1.0 : selector == -1.0 ? trigger[0] < 0.0 : trigger[0] != selector);
+    };
+    const auto wayFrom = [&](const CudaSearchRoughTrigger &rough) -> metric::RoughVec {
+        return {body.position.x - rough.place[0], body.position.y - rough.place[1], body.position.z - rough.place[2]};
+    };
+    const auto triggerSquare = [&](std::uint32_t i) {
+        const CudaSearchRoughTrigger &rough = evaluator.distanceRoughTriggers[i];
+        if (rough.isRough != 0u) {
+            return metric::RoughBoxSquare({rough.lower[0], rough.lower[1], rough.lower[2]},
+                                          {rough.upper[0], rough.upper[1], rough.upper[2]}, wayFrom(rough));
+        }
+        const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
+        const metric::Vec at = place.placed.AtRest(position);
+        const double *const box = place.trigger;
+        return metric::RoughBoxSquare(metric::Rough(metric::Vec{box[3], box[4], box[5]} - at),
+                                      metric::Rough(metric::Vec{box[6], box[7], box[8]} - at), {0.0f, 0.0f, 0.0f});
+    };
+    // The nearest first: then the others are mostly too far away already by
+    // their boxes, the triggers and then the triangles.
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
+    // On the processor doubles cost as much as floats: each pair at once, and
+    // the car's shapes and the triangles' boxes only once.
+    metric::Pose poses[MostShapes];
+    std::uint32_t posed = 0u;
+    constexpr std::uint32_t MostBoxes = 64u;
+    metric::RoughBox boxes[MostBoxes];
+#endif
+    std::uint32_t nearest = UINT32_MAX;
+    float nearestSquare = FLT_MAX;
+    for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount; ++i) {
+        if (!selects(evaluator.distanceTriggers[i])) continue;
+        const float square = triggerSquare(i);
+        if (nearest == UINT32_MAX || square < nearestSquare) {
+            nearest = i;
+            nearestSquare = square;
+        }
+        if (lacksWheel) break;
+    }
+    if (nearest == UINT32_MAX) return DBL_MAX;
+    for (std::uint32_t turn = 0u; turn <= evaluator.carTriggerExpressionCount; ++turn) {
+        const std::uint32_t i = turn == 0u ? nearest : turn - 1u;
+        if (turn != 0u && (i == nearest || !selects(evaluator.distanceTriggers[i]) || isFar(triggerSquare(i), carReach))) continue;
+        const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
+        const auto first = static_cast<std::uint32_t>(place.trigger[1]);
+        const auto count = static_cast<std::uint32_t>(place.trigger[2]);
+        if (count == 0u) continue;
+        const CudaSearchRoughTrigger &roughTrigger = evaluator.distanceRoughTriggers[i];
+        const metric::RoughVec way = wayFrom(roughTrigger);
+        const auto cornerOf = [&](std::uint32_t t, int corner) -> metric::RoughVec {
+            if (roughTrigger.isRough == 0u) return metric::Rough(place.Corner(t, corner) - position);
+            const float *const at = evaluator.distanceRoughTriangles[t] + corner * 3;
+            return metric::RoughVec{at[0], at[1], at[2]} - way;
+        };
+        std::uint32_t nearestTriangle = 0u;
+        float nearestTriangleSquare = FLT_MAX;
+        for (std::uint32_t look = 0u; look <= 2u * count; ++look) {
+            const bool looksOnly = look < count;
+            const std::uint32_t t = looksOnly ? look : look == count ? nearestTriangle : look - count - 1u;
+            if (look > count && t == nearestTriangle) continue;
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
+            metric::RoughBox made;
+            metric::RoughBox &box = t < MostBoxes ? boxes[t] : made;
+            if (looksOnly || t >= MostBoxes) {
+                if (roughTrigger.isRough != 0u) {
+                    box = metric::BoxOfTriangle(evaluator.distanceRoughTriangles[first + t], way);
+                } else {
+                    const metric::RoughVec a = cornerOf(first + t, 0), b = cornerOf(first + t, 1), c = cornerOf(first + t, 2);
+                    box = {metric::Lowest(metric::Lowest(a, b), c), metric::Highest(metric::Highest(a, b), c)};
+                }
             }
-            const auto &c = pose.center;
-            const double radius = fmax(fmax(radii.x, radii.y), radii.z);
-            if (place.BoxDistance(c.x, c.y, c.z) - radius >= best) continue;
-            for (std::uint32_t t = first; t < first + count; ++t) {
-                const double distance = metric::Measure(
-                        pose, place.Corner(t, 0), place.Corner(t, 1), place.Corner(t, 2));
-                // The public expression measures clearance: touching and
-                // penetration both mean zero, not a negative depth.
-                if (isfinite(distance) && distance <= 0.0) return 0.0;
+            const metric::RoughVec low = box.low, high = box.high;
+#else
+            const metric::RoughVec a = cornerOf(first + t, 0);
+            const metric::RoughVec b = cornerOf(first + t, 1);
+            const metric::RoughVec c = cornerOf(first + t, 2);
+            const metric::RoughVec low = metric::Lowest(metric::Lowest(a, b), c), high = metric::Highest(metric::Highest(a, b), c);
+#endif
+            const float square = metric::RoughBoxSquare(low, high, {0.0f, 0.0f, 0.0f});
+            if (looksOnly) {
+                if (square < nearestTriangleSquare) {
+                    nearestTriangle = t;
+                    nearestTriangleSquare = square;
+                }
+                continue;
+            }
+            if (isFar(square, carReach)) continue;
+            const std::uint32_t near = lanes.Near(low, high, most);
+            if (metric::kRoughShapeLanes && near == 0u) continue;
+            for (std::uint32_t s = 0u; s < shapes; ++s) {
+                if (metric::kRoughShapeLanes && (near >> s & 1u) == 0u) continue;
+                if (isFar(metric::RoughBoxSquare(low, high, rough[s].center), rough[s].longest)) continue;
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
+                if ((posed >> s & 1u) == 0u) {
+                    poses[s] = poseOf(s);
+                    posed |= 1u << s;
+                }
+                const double distance = metric::Measure(poses[s], place.Corner(first + t, 0), place.Corner(first + t, 1), place.Corner(first + t, 2));
                 if (distance < best) best = distance;
+                if (best < static_cast<double>(most)) most = static_cast<float>(best);   // (isFar allows for the rounding)
+                continue;
+#else
+                const metric::RoughDistance found = metric::MeasureRoughly(rough[s], a, b, c);
+                const float least = found.metres - found.error;
+                if (found.isBehind || least > most) continue;
+                if (found.isInFront && found.metres + found.error < most) most = found.metres + found.error;
+                if (pairCount == MostPairs) keepNearPairs();
+                if (pairCount == MostPairs) measurePairs();
+                pairs[pairCount++] = {least, i, first + t, s};
+#endif
             }
         }
+        if (lacksWheel) break;
     }
-    return best;
+    keepNearPairs();
+    measurePairs();
+    // The public expression measures clearance: touching and penetration both
+    // mean zero, not a negative depth.
+    if (best <= 0.0) return 0.0;
+    return lacksWheel ? DBL_MAX : best;
 }
 
 struct DeviceExpressionResult {
@@ -3405,36 +3586,36 @@ __device__ inline double NearestTrigger(
         const double slot = evaluator.distanceTriggers[i][0];
         anyOpen |= slot < 0.0 || !SlotPassed(passed, static_cast<std::uint32_t>(slot));
     }
-    double straight[CudaSearchMaximumDistanceTriggers];
+    const auto straightOf = [&](std::uint32_t i) {
+        const double slot = evaluator.distanceTriggers[i][0];
+        if (anySlot && anyOpen && slot >= 0.0 && SlotPassed(passed, static_cast<std::uint32_t>(slot))) return 1e300;
+        return straightTo(PlaceTrigger(evaluator, i, blockClockMs));
+    };
     double best = 1e300;
-    for (std::uint32_t i = 0u; i < evaluator.distanceTriggerCount; ++i) {
-        const double *trigger = evaluator.distanceTriggers[i];
-        straight[i] = 1e300;
-        if (anySlot && anyOpen && trigger[0] >= 0.0 &&
-            SlotPassed(passed, static_cast<std::uint32_t>(trigger[0]))) {
-            continue;
-        }
-        straight[i] = straightTo(PlaceTrigger(evaluator, i, blockClockMs));
-        best = fmin(best, straight[i]);
+    if (evaluator.aroundWalls == nullptr) {
+        for (std::uint32_t i = 0u; i < evaluator.distanceTriggerCount; ++i) best = fmin(best, straightOf(i));
+        return best;
     }
-    if (evaluator.aroundWalls == nullptr) return best;
     // Around walls: straight-nearest first; the way around is never
     // shorter, so a trigger straight-farther than the best way so far is
-    // not measured.
-    best = 1e300;
-    for (;;) {
-        std::uint32_t next = evaluator.distanceTriggerCount;
-        for (std::uint32_t i = 0u; i < evaluator.distanceTriggerCount; ++i) {
-            if (straight[i] < 1e300 &&
-                (next == evaluator.distanceTriggerCount || straight[i] < straight[next])) {
-                next = i;
+    // not measured. Of many triggers, some at a time.
+    constexpr std::uint32_t AtOnce = 32u;
+    double straight[AtOnce];
+    for (std::uint32_t first = 0u; first < evaluator.distanceTriggerCount; first += AtOnce) {
+        const std::uint32_t left = evaluator.distanceTriggerCount - first;
+        const std::uint32_t count = left < AtOnce ? left : AtOnce;
+        for (std::uint32_t i = 0u; i < count; ++i) straight[i] = straightOf(first + i);
+        for (;;) {
+            std::uint32_t next = count;
+            for (std::uint32_t i = 0u; i < count; ++i) {
+                if (straight[i] < 1e300 && (next == count || straight[i] < straight[next])) next = i;
             }
+            if (next == count || straight[next] >= best) break;
+            best = fmin(best, evaluator.distanceTriggerMotions[first + next] != 0u
+                                      ? straight[next]
+                                      : AroundDistance(evaluator, car, first + next, straight[next], p, rotation, carScale));
+            straight[next] = 1e300;
         }
-        if (next == evaluator.distanceTriggerCount || straight[next] >= best) break;
-        best = fmin(best, evaluator.distanceTriggerMotions[next] != 0u
-                                  ? straight[next]
-                                  : AroundDistance(evaluator, car, next, straight[next], p, rotation, carScale));
-        straight[next] = 1e300;
     }
     return best;
 }
@@ -3951,6 +4132,15 @@ struct DistanceTriggerBounds {
     std::int32_t slot;   // -1: a finish
     std::uint32_t first;
     std::uint32_t count;
+    std::uint32_t trigger;   // the evaluator's
+};
+// Triggers near each other (TriggerGroups).
+struct DistanceGroupBounds {
+    float lower[3];
+    float upper[3];
+    float room;
+    std::uint32_t first;
+    std::uint32_t count;
 };
 struct DistanceTriangleBounds {
     float normal[3];   // (0: too thin to tell its sides)
@@ -3958,44 +4148,56 @@ struct DistanceTriangleBounds {
     float lower[3];
     float upper[3];
 };
+// What follows it: its groups, all their triggers and the triangles.
 struct DistanceBounds {
+    std::uint32_t groupCount;
     std::uint32_t triggerCount;
+    std::uint32_t triangleCount;
     std::uint32_t anySlot;
-    DistanceTriggerBounds triggers[CudaSearchMaximumDistanceTriggers];
-    DistanceTriangleBounds triangles[CudaSearchMaximumDistanceTriangles];
+
+    __host__ __device__ const DistanceGroupBounds *Groups() const {
+        return reinterpret_cast<const DistanceGroupBounds *>(this + 1);
+    }
+    __host__ __device__ const DistanceTriggerBounds *Triggers() const {
+        return reinterpret_cast<const DistanceTriggerBounds *>(Groups() + groupCount);
+    }
+    __host__ __device__ const DistanceTriangleBounds *Triangles() const {
+        return reinterpret_cast<const DistanceTriangleBounds *>(Triggers() + triggerCount);
+    }
 };
 
-// False: triggers these bounds do not hold for (some move). They are then
-// measured in double precision only.
-__host__ inline bool BuildDistanceBounds(
-        const CudaSearchEvaluatorConfiguration &evaluator,
-        DistanceBounds *out) {
-    DistanceBounds &bounds = *out;
-    std::memset(static_cast<void *>(&bounds), 0, sizeof(bounds));
+// Empty: triggers these bounds do not hold for (some move). They are then
+// measured in double precision only. The evaluator points at tables of the
+// host.
+__host__ inline std::vector<unsigned char> BuildDistanceBounds(
+        const CudaSearchEvaluatorConfiguration &evaluator) {
     if (FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS == 0 ||
         evaluator.kind != CudaSearchEvaluatorKind::Distance ||
-        evaluator.distanceTriggerCount == 0u ||
-        evaluator.distanceTriggerCount > CudaSearchMaximumDistanceTriggers) {
-        return false;
+        evaluator.distanceTriggerCount == 0u) {
+        return {};
     }
+    DistanceBounds bounds{};
     const auto usual = [](double value) {
         return value > -1e5 && value < 1e5;
     };
     bounds.triggerCount = evaluator.distanceTriggerCount;
     bounds.anySlot =
             evaluator.values[0] == 0.0 && evaluator.values[3] < 0.0 ? 1u : 0u;
-    for (std::uint32_t i = 0u; i < bounds.triggerCount; ++i) {
+    const experimental::TriggerGroups grouped = experimental::TriggerGroups::Of(
+            evaluator.distanceTriggers, 3u, bounds.triggerCount);
+    bounds.groupCount = static_cast<std::uint32_t>(grouped.firsts.size() - 1u);
+    std::vector<DistanceGroupBounds> groups(bounds.groupCount);
+    std::vector<DistanceTriggerBounds> triggers(bounds.triggerCount);
+    std::vector<DistanceTriangleBounds> triangles;
+    for (std::uint32_t at = 0u; at < bounds.triggerCount; ++at) {
+        const std::uint32_t i = grouped.order[at];
         const double *trigger = evaluator.distanceTriggers[i];
-        if (evaluator.distanceTriggerMotions[i] != 0u) return false;
+        if (evaluator.distanceTriggerMotions[i] != 0u) return {};
         for (int k = 0; k < 9; ++k) {
-            if (!usual(trigger[k])) return false;
+            if (!usual(trigger[k])) return {};
         }
-        if (trigger[1] < 0.0 || trigger[2] < 0.0 ||
-            trigger[1] + trigger[2] >
-                    static_cast<double>(CudaSearchMaximumDistanceTriangles)) {
-            return false;
-        }
-        DistanceTriggerBounds &own = bounds.triggers[i];
+        DistanceTriggerBounds &own = triggers[at];
+        own.trigger = i;
         own.slot = trigger[0] < 0.0 ? -1 : static_cast<std::int32_t>(trigger[0]);
         own.first = static_cast<std::uint32_t>(trigger[1]);
         own.count = static_cast<std::uint32_t>(trigger[2]);
@@ -4007,9 +4209,12 @@ __host__ inline bool BuildDistanceBounds(
                                                      std::fabs(trigger[6 + k])));
         }
         own.room = static_cast<float>(2e-3 + 4e-6 * farthest);
-        for (std::uint32_t t = own.first; t < own.first + own.count; ++t) {
+        if (own.first + own.count > evaluator.distanceTriangleCount) return {};
+        const std::uint32_t firstTriangle = own.first;
+        own.first = static_cast<std::uint32_t>(triangles.size());
+        for (std::uint32_t t = firstTriangle; t < firstTriangle + own.count; ++t) {
             const double *corners = evaluator.distanceTriangles[t];
-            DistanceTriangleBounds &triangle = bounds.triangles[t];
+            DistanceTriangleBounds &triangle = triangles.emplace_back();
             double sides[2][3];
             double longest = 0.0;
             for (int k = 0; k < 3; ++k) {
@@ -4019,7 +4224,7 @@ __host__ inline bool BuildDistanceBounds(
                 const double low = std::fmin(std::fmin(a, b), c);
                 const double high = std::fmax(std::fmax(a, b), c);
                 if (!(low >= trigger[3 + k] && high <= trigger[6 + k])) {
-                    return false;
+                    return {};
                 }
                 triangle.lower[k] = static_cast<float>(low);
                 triangle.upper[k] = static_cast<float>(high);
@@ -4048,7 +4253,33 @@ __host__ inline bool BuildDistanceBounds(
             }
         }
     }
-    return true;
+    for (std::uint32_t g = 0u; g < bounds.groupCount; ++g) {
+        DistanceGroupBounds &group = groups[g];
+        group.first = grouped.firsts[g];
+        group.count = grouped.firsts[g + 1u] - group.first;
+        for (int k = 0; k < 3; ++k) {
+            group.lower[k] = INFINITY;
+            group.upper[k] = -INFINITY;
+        }
+        for (std::uint32_t at = group.first; at < group.first + group.count; ++at) {
+            for (int k = 0; k < 3; ++k) {
+                group.lower[k] = std::fmin(group.lower[k], triggers[at].lower[k]);
+                group.upper[k] = std::fmax(group.upper[k], triggers[at].upper[k]);
+            }
+            group.room = std::fmax(group.room, triggers[at].room);
+        }
+    }
+    bounds.triangleCount = static_cast<std::uint32_t>(triangles.size());
+    std::vector<unsigned char> packed(sizeof(bounds));
+    std::memcpy(packed.data(), &bounds, sizeof(bounds));
+    const auto append = [&](const auto &rows) {
+        const auto *const bytes = reinterpret_cast<const unsigned char *>(rows.data());
+        packed.insert(packed.end(), bytes, bytes + rows.size() * sizeof(rows[0]));
+    };
+    append(groups);
+    append(triggers);
+    append(triangles);
+    return packed;
 }
 
 // From a box (of one point, or more) to another.
@@ -4107,19 +4338,34 @@ __device__ __noinline__ double DistanceAtCheckWithin(
                 ? fmaxf(fmaxf(size.x, size.y), size.z) : INFINITY;
         farthest = fmaxf(farthest, reach[s]);
     }
+    const DistanceTriggerBounds *const triggers = bounds.Triggers();
+    const DistanceTriangleBounds *const triangles = bounds.Triangles();
     bool open = false;
     if (bounds.anySlot != 0u) {
         for (std::uint32_t i = 0u; i < bounds.triggerCount; ++i) {
-            open = open || bounds.triggers[i].slot < 0 ||
+            open = open || triggers[i].slot < 0 ||
                     !SlotPassed(passed, static_cast<std::uint32_t>(
-                                                bounds.triggers[i].slot));
+                                                triggers[i].slot));
         }
     }
 
     double best = 1e300;
     float bound = RoundedUp(cutoff);
+    // (one loop for groups and triggers: the threads measure together)
+    std::uint32_t group = 0u;
     for (std::uint32_t i = 0u; i < bounds.triggerCount; ++i) {
-        const DistanceTriggerBounds &trigger = bounds.triggers[i];
+        for (; group < bounds.groupCount && bounds.Groups()[group].first == i; ++group) {
+            const DistanceGroupBounds &around = bounds.Groups()[group];
+            if (bounds.groupCount == 1u ||
+                BoxGap(lower, upper, around.lower, around.upper) * Less -
+                                farthest - around.room < bound) {
+                ++group;
+                break;
+            }
+            i += around.count;
+        }
+        if (i == bounds.triggerCount) break;
+        const DistanceTriggerBounds &trigger = triggers[i];
         if (open && trigger.slot >= 0 &&
             SlotPassed(passed, static_cast<std::uint32_t>(trigger.slot))) {
             continue;
@@ -4140,8 +4386,9 @@ __device__ __noinline__ double DistanceAtCheckWithin(
                     ? most : fminf(most, gap * More - reach[s] + room);
         }
         if (least >= bound) continue;
-        const TriggerPlace place{evaluator.distanceTriggers[i],
+        const TriggerPlace place{evaluator.distanceTriggers[trigger.trigger],
                                  evaluator.distanceTriangles, {}};
+        const auto firstTriangle = static_cast<std::uint32_t>(place.trigger[1]);
         double straight = 1e300;
         for (std::uint32_t s = 0u; s < car.count; ++s) {
             if (BoxGap(centers[s], centers[s], trigger.lower, trigger.upper) *
@@ -4162,8 +4409,7 @@ __device__ __noinline__ double DistanceAtCheckWithin(
             const auto atLeast = [&](std::uint32_t pair) {
                 const std::uint32_t s = pair / trigger.count;
                 const DistanceTriangleBounds &triangle =
-                        bounds.triangles[trigger.first + pair -
-                                         s * trigger.count];
+                        triangles[trigger.first + pair - s * trigger.count];
                 const float *c = centers[s];
                 const float height = triangle.normal[0] * c[0] +
                         triangle.normal[1] * c[1] +
@@ -4190,7 +4436,7 @@ __device__ __noinline__ double DistanceAtCheckWithin(
             for (std::uint32_t next = 0u; pair < pairs;) {
                 const std::uint32_t s = pair / trigger.count;
                 const std::uint32_t t =
-                        trigger.first + pair - s * trigger.count;
+                        firstTriangle + pair - s * trigger.count;
                 const GmIso4 world = cuda::collision::detail::ShapeWorldPose(
                         car.sources[s], shapes, candidate, body);
                 const GmVec3 &size =
@@ -4211,7 +4457,7 @@ __device__ __noinline__ double DistanceAtCheckWithin(
                     evaluator.aroundWalls == nullptr
                             ? straight
                             : AroundDistance(
-                                      evaluator, car, i, straight,
+                                      evaluator, car, trigger.trigger, straight,
                                       {candidate.body.current.position.x,
                                        candidate.body.current.position.y,
                                        candidate.body.current.position.z},
@@ -7358,7 +7604,8 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<CudaSearchMutationSegment> mutationSegments;
     DeviceAllocation<double> smoothWeights;
     DeviceAllocation<CudaSearchEvaluatorConfiguration> evaluator;
-    DeviceAllocation<DistanceBounds> distanceBounds;
+    DeviceAllocation<unsigned char> distanceBounds;
+    DeviceAllocation<unsigned char> triggerTables;
     DeviceAllocation<unsigned char> aroundWallsTables;
     // The candidates' histories, for programs that read the latest ticks.
     DeviceAllocation<std::uint64_t> temporalHistories;
@@ -7725,6 +7972,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(smoothWeights);
         ADD_BYTES(evaluator);
         ADD_BYTES(distanceBounds);
+        ADD_BYTES(triggerTables);
         ADD_BYTES(aroundWallsTables);
         ADD_BYTES(temporalHistories);
         ADD_BYTES(condition);
@@ -8611,8 +8859,8 @@ struct CudaSearchExecutor::Impl {
         std::uint64_t total = 0u;
         for (std::uint32_t trigger = 0u;
              trigger < configuration.evaluator.distanceTriggerCount; ++trigger) {
-            if (configuration.evaluator.distanceTriggerMotions[trigger] != 0u) continue;   // (has no table)
-            const std::uint64_t offset = configuration.evaluator.aroundWallsOffsets[trigger];
+            if (configuration.triggerTables.triggerMotions[trigger] != 0u) continue;   // (has no table)
+            const std::uint64_t offset = configuration.triggerTables.aroundWallsOffsets[trigger];
             around_walls::Header header;
             std::memcpy(&header, host.data() + offset, sizeof header);
             unsigned char *device = aroundWallsTables.Get() + offset;
@@ -8911,7 +9159,7 @@ struct CudaSearchExecutor::Impl {
             launch.pool,
             TemporalView(),
             launch.snapshots,
-            static_cast<const DistanceBounds *>(distanceBounds.Get()),
+            reinterpret_cast<const DistanceBounds *>(distanceBounds.Get()),
             ScriptLaunch());
     }
 
@@ -8934,7 +9182,7 @@ struct CudaSearchExecutor::Impl {
         a.mutableBoundaryControls = mutableBoundaryControls.Get();
         a.baselineTicks = baselineTicks.Get();
         a.evaluator = evaluator.Get();
-        a.distanceBounds = distanceBounds.Get();
+        a.distanceBounds = reinterpret_cast<const DistanceBounds *>(distanceBounds.Get());
         a.stunts = SimulatesStunts();
         a.condition = condition.Get();
         if (configuration.condition) {
@@ -11042,6 +11290,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->evaluator.Allocate(1u) ||
             !impl->aroundWallsTables.Allocate(
                     preparedConfiguration.aroundWallsTables.size()) ||
+            !impl->triggerTables.Allocate(
+                    preparedConfiguration.triggerTables.PackedBytes()) ||
             !impl->condition.Allocate(
                     preparedConfiguration.condition
                             ? preparedConfiguration.condition->instructions.size()
@@ -11230,11 +11480,20 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         uploadedEvaluator.aroundWalls =
                 preparedConfiguration.aroundWallsTables.empty()
                 ? nullptr : impl->aroundWallsTables.Get();
-        error = cudaMemcpy(
-                impl->evaluator.Get(),
-                &uploadedEvaluator,
-                sizeof(uploadedEvaluator),
-                cudaMemcpyHostToDevice);
+        const std::vector<unsigned char> triggerTables =
+                preparedConfiguration.triggerTables.PackedFor(
+                        impl->triggerTables.Get(), &uploadedEvaluator);
+        error = triggerTables.empty()
+                ? cudaSuccess
+                : cudaMemcpy(impl->triggerTables.Get(), triggerTables.data(),
+                             triggerTables.size(), cudaMemcpyHostToDevice);
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(
+                    impl->evaluator.Get(),
+                    &uploadedEvaluator,
+                    sizeof(uploadedEvaluator),
+                    cudaMemcpyHostToDevice);
+        }
         if (error != cudaSuccess) {
             if (diagnostic != nullptr) {
                 *diagnostic = CudaFailure(
@@ -11244,12 +11503,15 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             return {};
         }
         impl->initialUploadBytes += sizeof(preparedConfiguration.evaluator);
-        const auto distanceBounds = std::make_unique<DistanceBounds>();
-        if (BuildDistanceBounds(uploadedEvaluator, distanceBounds.get()) &&
-            impl->distanceBounds.Allocate(1u)) {
+        impl->initialUploadBytes += triggerTables.size();
+        preparedConfiguration.triggerTables.PointAtThem(&uploadedEvaluator);
+        const std::vector<unsigned char> distanceBounds =
+                BuildDistanceBounds(uploadedEvaluator);
+        if (!distanceBounds.empty() &&
+            impl->distanceBounds.Allocate(distanceBounds.size())) {
             error = cudaMemcpy(
-                    impl->distanceBounds.Get(), distanceBounds.get(),
-                    sizeof(*distanceBounds), cudaMemcpyHostToDevice);
+                    impl->distanceBounds.Get(), distanceBounds.data(),
+                    distanceBounds.size(), cudaMemcpyHostToDevice);
             if (error != cudaSuccess) {
                 if (diagnostic != nullptr) {
                     *diagnostic = CudaFailure(
@@ -11257,7 +11519,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 }
                 return {};
             }
-            impl->initialUploadBytes += sizeof(*distanceBounds);
+            impl->initialUploadBytes += distanceBounds.size();
         }
         impl->ahead.goesOn = preparedConfiguration.incumbent.has_value();
         if (preparedConfiguration.incumbent) {

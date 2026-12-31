@@ -69,6 +69,18 @@ HipSearchExecutorConfiguration ToHipConfiguration(
     result.smoothWeights = source.smoothWeights;
     result.evaluator = BitCopy<HipSearchEvaluatorConfiguration>(
             source.evaluator);
+    result.triggerTables.triggers = source.triggerTables.triggers;
+    result.triggerTables.triangles = source.triggerTables.triangles;
+    for (const CudaSearchRoughTrigger &trigger : source.triggerTables.roughTriggers) {
+        result.triggerTables.roughTriggers.push_back(BitCopy<HipSearchRoughTrigger>(trigger));
+    }
+    result.triggerTables.roughTriangles = source.triggerTables.roughTriangles;
+    result.triggerTables.triggerMotions = source.triggerTables.triggerMotions;
+    for (const CudaSearchTriggerMotion &motion : source.triggerTables.motions) {
+        result.triggerTables.motions.push_back(BitCopy<HipSearchTriggerMotion>(motion));
+    }
+    result.triggerTables.motionKeys = source.triggerTables.motionKeys;
+    result.triggerTables.aroundWallsOffsets = source.triggerTables.aroundWallsOffsets;
     result.aroundWallsTables = source.aroundWallsTables;
     result.aroundWallsFilled = source.aroundWallsFilled;
     if (source.condition) {

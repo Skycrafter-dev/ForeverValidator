@@ -160,6 +160,13 @@ struct SearchStats {
                                       // judge, the whole thread
 };
 // One session's device engine: its world's packs, its start states; jobs run in batches.
+// SetTargets: a table that the evaluator configuration has a pointer to, at `field` bytes into it.
+struct TargetTable {
+    std::size_t field;
+    const void *data;
+    std::size_t bytes;
+};
+
 class SearchEngine {
 public:
     SearchEngine();
@@ -196,11 +203,12 @@ public:
     // with the batch before it, only follows it without a gap)
     bool Submit(int set, const JudgeConfig &config, std::size_t n, std::size_t controlCount, std::string *error, int after = -1);
     const SearchResult *Collect(int set, SearchStats *stats, std::string *error);
-    // JudgeConfig::targets: FV's evaluator configuration (bytes; its around-walls table pointer at `tablesField`, pointed at
-    // the device copy of `tables`) and condition program, for every later Submit.
+    // JudgeConfig::targets: FV's evaluator configuration (its bytes, pointing at the host's tables; the device's copy at
+    // copies of `triggers` and, the pointer at `tablesField`, of `tables`, those around walls) and condition program, for
+    // every later Submit.
     std::size_t TargetBytes() const;   // sizeof the evaluator configuration the device reads
-    bool SetTargets(const void *evaluator, std::size_t evaluatorBytes, std::size_t tablesField, const unsigned char *tables,
-                    std::size_t tableBytes, const void *condition, std::size_t conditionBytes, std::string *error);
+    bool SetTargets(const void *evaluator, std::size_t evaluatorBytes, const std::vector<TargetTable> &triggers,
+                    std::size_t tablesField, const unsigned char *tables, std::size_t tableBytes, const void *condition, std::size_t conditionBytes, std::string *error);
     bool SetStuntSeed(const ::forevervalidator::simulation::stunts::CandidateSidecar &seed,
                       std::string *error);
     std::size_t MaximumStuntJobs(std::size_t ticksPerJob) const;
