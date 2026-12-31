@@ -2,6 +2,7 @@
 #define TMNF_REPLAY_SIMULATION_SESSION_H
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -148,9 +149,8 @@ public:
     ReplaySimulationSession &operator=(const ReplaySimulationSession &) = delete;
 
     std::unique_ptr<ReplaySimulationSession> ClonePrepared() const;
-    // The same prepared scene on another CPU backend (Reference or
-    // OptimizedCpu); used by the twin search to re-check winners on FV
-    // reference. Null for GPU backends.
+    // The same prepared scene on another backend: on a graphics card it is
+    // uploaded, not loaded again. Null for Twin, which has no session.
     std::unique_ptr<ReplaySimulationSession> ClonePrepared(
             forevervalidator::SimulationBackend backend) const;
 
@@ -171,13 +171,14 @@ public:
     std::vector<GmIso4> StartLineSpawnLocations() const;
     // Tells the map's scripts what the game knows about its blocks.
     void DescribeBlocks(TMUnlimiterMapScripts &scripts) const;
-    // The twin search's compiled world for this scene, under the key of what
-    // it was compiled from (a search starts a twin session again for every
-    // promoted best, on the same scene). Null when another key or none is
-    // kept; dropped with the scene (Reset, PreloadChallenge,
-    // InstallStaticScene).
-    std::shared_ptr<const void> CachedTwinWorld(std::uint64_t key) const;
-    void KeepTwinWorld(std::uint64_t key, std::shared_ptr<const void> world) const;
+    // The twin's compiled world for this scene, under the key of what it is
+    // compiled from: made by build unless this session or a copy of it has
+    // one (a search starts a twin session again for every promoted best, and
+    // rebuilds the bests on a copy). One that is being made is waited for.
+    // Dropped with the scene (Reset, PreloadChallenge, InstallStaticScene).
+    std::shared_ptr<const void> TwinWorldFor(
+            std::uint64_t key,
+            const std::function<std::shared_ptr<const void>()> &build) const;
 
     void Reset();
     bool PreloadChallenge(CGameCtnChallengeConstruction &construction);

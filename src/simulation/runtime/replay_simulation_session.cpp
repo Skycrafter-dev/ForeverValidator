@@ -991,15 +991,22 @@ struct ReplaySimulationInstance {
 };
 
 struct ReplaySimulationSession::Impl {
-    // CachedTwinWorld / KeepTwinWorld
-    std::mutex twinWorldMutex;
-    std::uint64_t twinWorldKey = 0u;
+    // TwinWorldFor: what the copies of a scene know of its worlds, each held
+    // by the sessions that use it.
+    struct TwinWorlds {
+        std::mutex mutex;
+        std::vector<std::pair<std::uint64_t, std::weak_ptr<const void>>> made;
+    };
+    std::shared_ptr<TwinWorlds> twinWorlds = std::make_shared<TwinWorlds>();
     std::shared_ptr<const void> twinWorld;
 
     void DropTwinWorld() {
-        std::lock_guard<std::mutex> lock(twinWorldMutex);
         twinWorld.reset();
+        twinWorlds = std::make_shared<TwinWorlds>();
     }
+
+    bool FlattenSceneForCard(const StaticSceneModelCollection &models);
+    void UploadSceneToCard();
 
     explicit Impl(forevervalidator::SimulationBackend requestedBackend)
         : backend(requestedBackend ==
@@ -1698,8 +1705,7 @@ ReplaySimulationSession::~ReplaySimulationSession() = default;
 std::unique_ptr<ReplaySimulationSession>
 ReplaySimulationSession::ClonePrepared(
         forevervalidator::SimulationBackend backend) const {
-    if (backend != forevervalidator::SimulationBackend::Reference &&
-        backend != forevervalidator::SimulationBackend::OptimizedCpu) {
+    if (backend == forevervalidator::SimulationBackend::Twin) {
         return {};
     }
     try {
@@ -1707,12 +1713,22 @@ ReplaySimulationSession::ClonePrepared(
         if (!clone->impl->mapScene.ClonePreparedFrom(impl->mapScene)) {
             return {};
         }
+        clone->impl->twinWorlds = impl->twinWorlds;
         clone->impl->meshSidecars = impl->meshSidecars;
         clone->impl->staticCollisionTriangles =
                 impl->staticCollisionTriangles;
+        clone->impl->checkpointTriggerSurfaces =
+                impl->checkpointTriggerSurfaces;
+        clone->impl->blockMotions = impl->blockMotions;
         clone->impl->staticRenderScene = impl->staticRenderScene;
         clone->impl->incrementalValidationSeed =
                 impl->incrementalValidationSeed;
+        if (clone->impl->RunsOnGpu()) {
+            if (!clone->impl->FlattenSceneForCard(impl->mapScene.Models())) {
+                return {};
+            }
+            clone->impl->UploadSceneToCard();
+        }
         return clone;
     } catch (const std::bad_alloc &) {
         return {};
@@ -1750,24 +1766,7 @@ std::vector<GmIso4> ReplaySimulationSession::StartLineSpawnLocations() const {
 
 std::unique_ptr<ReplaySimulationSession>
 ReplaySimulationSession::ClonePrepared() const {
-    try {
-        auto clone = std::make_unique<ReplaySimulationSession>(impl->backend);
-        if (!clone->impl->mapScene.ClonePreparedFrom(impl->mapScene)) {
-            return {};
-        }
-        clone->impl->meshSidecars = impl->meshSidecars;
-        clone->impl->staticCollisionTriangles =
-                impl->staticCollisionTriangles;
-        clone->impl->checkpointTriggerSurfaces =
-                impl->checkpointTriggerSurfaces;
-        clone->impl->blockMotions = impl->blockMotions;
-        clone->impl->staticRenderScene = impl->staticRenderScene;
-        clone->impl->incrementalValidationSeed =
-                impl->incrementalValidationSeed;
-        return clone;
-    } catch (const std::bad_alloc &) {
-        return {};
-    }
+    return ClonePrepared(impl->backend);
 }
 
 void ReplaySimulationSession::Reset() {
@@ -1810,33 +1809,43 @@ bool ReplaySimulationSession::PreloadChallenge(
            ReplayMapSceneResult::Ready;
 }
 
-std::shared_ptr<const void> ReplaySimulationSession::CachedTwinWorld(std::uint64_t key) const {
-    std::lock_guard<std::mutex> lock(impl->twinWorldMutex);
-    return impl->twinWorldKey == key ? impl->twinWorld : nullptr;
+std::shared_ptr<const void> ReplaySimulationSession::TwinWorldFor(
+        std::uint64_t key,
+        const std::function<std::shared_ptr<const void>()> &build) const {
+    Impl::TwinWorlds &worlds = *impl->twinWorlds;
+    std::lock_guard<std::mutex> lock(worlds.mutex);
+    worlds.made.erase(
+            std::remove_if(worlds.made.begin(), worlds.made.end(),
+                           [](const auto &one) { return one.second.expired(); }),
+            worlds.made.end());
+    for (const auto &[madeKey, made] : worlds.made) {
+        if (madeKey != key) continue;
+        if (auto world = made.lock()) {
+            impl->twinWorld = world;
+            return world;
+        }
+    }
+    std::shared_ptr<const void> world = build();
+    if (world != nullptr) {
+        worlds.made.emplace_back(key, world);
+        impl->twinWorld = world;
+    }
+    return world;
 }
 
-void ReplaySimulationSession::KeepTwinWorld(std::uint64_t key, std::shared_ptr<const void> world) const {
-    std::lock_guard<std::mutex> lock(impl->twinWorldMutex);
-    impl->twinWorldKey = key;
-    impl->twinWorld = std::move(world);
-}
-
-bool ReplaySimulationSession::InstallStaticScene(
-        StaticSceneModelCollection models) {
-    impl->DropTwinWorld();
-    std::vector<ReplayStaticCollisionTriangle> triangles;
-    sandbox::PhysicsSandboxRenderSceneHandle renderScene =
-            BuildStaticRenderScene(models);
+// For a graphics card's session: the map as its engine reads it.
+bool ReplaySimulationSession::Impl::FlattenSceneForCard(
+        const StaticSceneModelCollection &models) {
     forevervalidator::simulation::CudaHostScene cudaScene;
-    if (impl->backend == forevervalidator::SimulationBackend::Cuda ||
-        impl->backend == forevervalidator::SimulationBackend::Vulkan ||
-        impl->backend == forevervalidator::SimulationBackend::Hip) {
+    if (backend == forevervalidator::SimulationBackend::Cuda ||
+        backend == forevervalidator::SimulationBackend::Vulkan ||
+        backend == forevervalidator::SimulationBackend::Hip) {
         const auto cudaBuild =
                 forevervalidator::simulation::BuildCudaHostScene(
                         models, &cudaScene);
         if (cudaBuild != forevervalidator::simulation::
                                  CudaSceneBuildResult::Success) {
-            impl->cudaInitializationDiagnostic =
+            cudaInitializationDiagnostic =
                     std::string("CUDA scene flattening failed: ") +
                     forevervalidator::simulation::
                             CudaSceneBuildResultName(cudaBuild);
@@ -1845,17 +1854,34 @@ bool ReplaySimulationSession::InstallStaticScene(
     }
 #if FOREVERVALIDATOR_HAS_HIP
     forevervalidator::simulation::HipHostScene hipScene;
-    if (impl->backend == forevervalidator::SimulationBackend::Hip) {
+    if (backend == forevervalidator::SimulationBackend::Hip) {
         const auto hipBuild = forevervalidator::simulation::
                 BuildHipHostScene(models, &hipScene);
         if (hipBuild != forevervalidator::simulation::
                                 HipSceneBuildResult::Success) {
-            impl->cudaInitializationDiagnostic =
+            cudaInitializationDiagnostic =
                     "HIP scene flattening failed";
             return false;
         }
     }
 #endif
+    cudaHostScene = std::move(cudaScene);
+    sceneScripts.reset();
+#if FOREVERVALIDATOR_HAS_HIP
+    hipHostScene = std::move(hipScene);
+#endif
+    return true;
+}
+
+bool ReplaySimulationSession::InstallStaticScene(
+        StaticSceneModelCollection models) {
+    impl->DropTwinWorld();
+    std::vector<ReplayStaticCollisionTriangle> triangles;
+    sandbox::PhysicsSandboxRenderSceneHandle renderScene =
+            BuildStaticRenderScene(models);
+    if (!impl->FlattenSceneForCard(models)) {
+        return false;
+    }
     std::vector<ReplayCheckpointTriggerSurface> triggers;
     std::vector<ReplayBlockMotion> motions;
     if (!renderScene ||
@@ -1882,34 +1908,33 @@ bool ReplaySimulationSession::InstallStaticScene(
         return false;
     }
     impl->staticRenderScene = std::move(renderScene);
-    impl->cudaHostScene = std::move(cudaScene);
-    impl->sceneScripts.reset();
-#if FOREVERVALIDATOR_HAS_HIP
-    impl->hipHostScene = std::move(hipScene);
-#endif
     return true;
 }
 
 void ReplaySimulationSession::ActivateStaticScene() {
     impl->mapScene.Activate();
-    if (impl->backend == forevervalidator::SimulationBackend::Cuda) {
-        impl->cudaSceneTransfer =
-                impl->cudaDeviceScene.Upload(impl->cudaHostScene);
-        impl->cudaInitializationDiagnostic =
-                impl->cudaSceneTransfer->diagnostic;
+    impl->UploadSceneToCard();
+}
+
+void ReplaySimulationSession::Impl::UploadSceneToCard() {
+    if (backend == forevervalidator::SimulationBackend::Cuda) {
+        cudaSceneTransfer =
+                cudaDeviceScene.Upload(cudaHostScene);
+        cudaInitializationDiagnostic =
+                cudaSceneTransfer->diagnostic;
 #if FOREVERVALIDATOR_HAS_HIP
-    } else if (impl->backend == forevervalidator::SimulationBackend::Hip) {
-        impl->hipSceneTransfer =
-                impl->hipDeviceScene.Upload(impl->hipHostScene);
-        impl->cudaInitializationDiagnostic =
-                impl->hipSceneTransfer->diagnostic;
+    } else if (backend == forevervalidator::SimulationBackend::Hip) {
+        hipSceneTransfer =
+                hipDeviceScene.Upload(hipHostScene);
+        cudaInitializationDiagnostic =
+                hipSceneTransfer->diagnostic;
 #endif
-    } else if (impl->backend ==
+    } else if (backend ==
                forevervalidator::SimulationBackend::Vulkan) {
-        impl->vulkanSceneTransfer =
-                impl->vulkanDeviceScene.Upload(impl->cudaHostScene);
-        impl->cudaInitializationDiagnostic =
-                impl->vulkanSceneTransfer->diagnostic;
+        vulkanSceneTransfer =
+                vulkanDeviceScene.Upload(cudaHostScene);
+        cudaInitializationDiagnostic =
+                vulkanSceneTransfer->diagnostic;
     }
 }
 

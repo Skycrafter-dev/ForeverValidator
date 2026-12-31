@@ -150,30 +150,6 @@ bool KeepsTwinWorlds() {
     return keeps;
 }
 
-// What a twin world is compiled from (tw::fv::BuildTwinWorld): the key it is
-// kept under in its session (ReplaySimulationSession::CachedTwinWorld). The
-// definition is the session's own (a sandbox makes both when it loads a
-// scenario); each executor gets a copy of it, so its address is not part of
-// the key.
-std::uint64_t TwinWorldKey(const tw::fv::TwinWorldSource &world, forevervalidator::TwinPolicy policy) {
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto add = [&hash](const void *data, std::size_t size) {
-        const auto *bytes = static_cast<const unsigned char *>(data);
-        for (std::size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
-    };
-    const auto models = reinterpret_cast<std::uintptr_t>(world.models);
-    const auto collision = static_cast<int>(world.collision);
-    const auto policyValue = static_cast<int>(policy);
-    const unsigned char flags[3] = {world.shortcutMode, world.includeWorldEnclosure, world.excludeMovingPairCorpora};
-    add(&models, sizeof models);
-    add(&world.startSpawn, sizeof world.startSpawn);
-    add(&world.requiredLaps, sizeof world.requiredLaps);
-    add(flags, sizeof flags);
-    add(&collision, sizeof collision);
-    add(&policyValue, sizeof policyValue);
-    return hash;
-}
-
 #if FOREVERVALIDATOR_TWIN_GPU
 // The GPU's flat world (tw::gpu::BuildHostWorld) for a twin world, built once while that world lives: a search
 // starts its session again for every promoted best, on the same (kept) twin world.
@@ -891,21 +867,11 @@ public:
             world.collision = source_.options.collision;
             replayPlayMode_ = static_cast<std::uint32_t>(world.shortcutMode ? EChallengePlayMode::Shortcut
                                                                             : EChallengePlayMode::Race);
-            // Compiled once per scene: a search starts this session again for every promoted best.
-            const std::uint64_t worldKey = TwinWorldKey(world, source_.options.policy);
-            if (KeepsTwinWorlds()) {
-                twinWorld_ = std::static_pointer_cast<const experimental::twin::TwinWorld>(
-                        source_.session->CachedTwinWorld(worldKey));
-            }
+            world.prestartMs = config_.prestartDurationMs;
             SetupStage("branch");
-            if (!twinWorld_) {
-                twinWorld_ = tw::fv::BuildTwinWorld(world, source_.options.policy, tw::fv::TwinWorldLabel{}, &build);
-                if (!twinWorld_) return fail("world build: " + build);
-                if (KeepsTwinWorlds()) source_.session->KeepTwinWorld(worldKey, twinWorld_);
-                SetupStage("world");
-            } else {
-                SetupStage("world (kept)");
-            }
+            twinWorld_ = tw::fv::TwinWorldOfSession(*source_.session, world, source_.options.policy, tw::fv::TwinWorldLabel{}, &build);
+            if (!twinWorld_) return fail("world build: " + build);
+            SetupStage("world");
             tw::model::TwinState start;
             if (twinWorld_->Internal().packs->scripts != nullptr) {
                 auto scripts = std::make_shared<tw::fv::ScriptStart>();
