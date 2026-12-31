@@ -19,6 +19,11 @@ FV_LAUNCH_HD constexpr std::uint64_t LaunchBegan(std::uint64_t now, std::uint32_
     const std::uint32_t ago = LaunchMark(now) - found;
     return found == 0u || ago > 0x7fffffffu ? now : now - ago;
 }
+// Whether a car that has driven a tick in this launch leaves the next one to a later launch: when the time is up, or would be before that tick
+// ends, if it takes as long as the last one. (On a very large map one tick took 20 ms, and with a slice of 30 ms a launch lasted 40.)
+FV_LAUNCH_HD constexpr bool SliceIsOver(std::uint64_t now, std::uint64_t started, std::uint64_t lastTick, std::uint64_t time) {
+    return now - started + lastTick >= time;
+}
 }  // namespace forevervalidator::simulation
 
 #undef FV_LAUNCH_HD

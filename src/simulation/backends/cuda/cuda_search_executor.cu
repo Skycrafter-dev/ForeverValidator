@@ -6692,6 +6692,7 @@ __global__ __launch_bounds__(
     __shared__ std::uint32_t paused;
     // (a candidate of this block's ran in this launch)
     __shared__ std::uint32_t worked;
+    std::uint64_t lastTick = 0u;   // how long the last tick that this worker drove took, by the slices' clock
     const auto simulate = [&](const std::uint32_t lane,
                               const std::uint32_t from) -> bool {
     const std::uint32_t slot =
@@ -6874,12 +6875,18 @@ __global__ __launch_bounds__(
         resumeWords[lane] = ResumeOver;
     }
     bool paused = false;
+    std::uint64_t tickBegan = 0u;
     for (std::uint32_t ran = 0u; tickIndex < timelineTickCount;
          ++tickIndex, ++ran) {
+        if (limits.time != 0u) {
+            const std::uint64_t now = SliceTimer();
+            if (ran != 0u) lastTick = now - tickBegan;
+            tickBegan = now;
+        }
         if (sliced && ran != 0u &&
             (ran >= limits.ticks || tickIndex >= coldUntil ||
              (limits.time != 0u &&
-              SliceTimer() - started >= limits.time))) {
+              SliceIsOver(tickBegan, started, lastTick, limits.time)))) {
             paused = true;
             break;
         }
@@ -7343,7 +7350,7 @@ __global__ __launch_bounds__(
                 // (others may be left that no block has taken. One that has
                 // only seen candidates with nothing to run goes on)
                 const bool over = (first ? pool.cold != nullptr : worked != 0u) && limits.time != 0u &&
-                        SliceTimer() - started >= limits.time;
+                        SliceIsOver(SliceTimer(), started, lastTick, limits.time);
                 block = *reinterpret_cast<volatile std::uint32_t *>(
                         pool.taken);
                 if (block < pool.blocks) {
@@ -7903,12 +7910,15 @@ __global__ void CaptureSearchWinnerStateKernel(
     if (sliced) {
         resumeWords[0] = 1u;
     }
+    std::uint64_t tickBegan = started;
     for (std::uint32_t ran = 0u; tickIndex <= targetTick;
          ++tickIndex, ++ran) {
+        const std::uint64_t now = limits.time != 0u ? SliceTimer() : 0u, lastTick = now - tickBegan;
+        tickBegan = now;
         if (sliced && ran != 0u &&
             (ran >= limits.ticks ||
              (limits.time != 0u &&
-              SliceTimer() - started >= limits.time))) {
+              SliceIsOver(now, started, lastTick, limits.time)))) {
             StoreCaptureState(state, *capturedWinnerState);
             ResumeRecord<true> record(resumeWords, 1u, 0u);
             TransferCaptureLoop(

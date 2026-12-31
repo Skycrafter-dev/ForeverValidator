@@ -10,6 +10,7 @@
 
 using forevervalidator::simulation::LaunchBegan;
 using forevervalidator::simulation::LaunchMark;
+using forevervalidator::simulation::SliceIsOver;
 
 namespace {
 // The milliseconds of a launch, and the ticks that its blocks drove. shared: they all go by the first one's beginning.
@@ -49,6 +50,15 @@ int main() {
         }
     }
     expect(LaunchBegan(1000u, 0u) == 1000u && LaunchBegan(1000u, LaunchMark(1004u)) == 1000u && LaunchBegan(1000u, LaunchMark(500u)) == 500u, "when a launch began");
+    // (cars whose ticks take so long, in slices of 30 ms: how long the launch is, and how many ticks each drives)
+    const auto drives = [](std::uint64_t tick, std::uint64_t slice) {
+        std::uint64_t now = 1000u, ticks = 0u;
+        do { now += tick; ++ticks; } while (!SliceIsOver(now, 1000u, tick, slice));
+        return std::pair<std::uint64_t, std::uint64_t>{now - 1000u, ticks};
+    };
+    expect(drives(2000000u, 3000000u) == std::pair<std::uint64_t, std::uint64_t>{2000000u, 1u}, "ticks of 20 ms: a launch holds the card for two of them");
+    expect(drives(4000000u, 3000000u).second == 1u, "a tick longer than the slice is never driven");
+    expect(drives(10000u, 3000000u) == std::pair<std::uint64_t, std::uint64_t>{2990000u, 299u}, "ticks of 0.1 ms: the slice is not used");
     std::printf(failures == 0 ? "launch start: all as expected\n" : "launch start: %d failed\n", failures);
     return failures == 0 ? 0 : 1;
 }
