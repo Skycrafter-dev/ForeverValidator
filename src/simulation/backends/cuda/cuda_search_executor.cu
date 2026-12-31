@@ -8326,6 +8326,12 @@ struct CudaSearchExecutor::Impl {
     struct CoreSlice { bool byTable = false, first = false; };
     std::array<CoreSlice, SlicedLaunch::kSlots> coreSlices{};
     std::uint32_t coreDrivenBefore = 0u;
+    // Which way is expected to win (RX 9070 XT: the table 1.17 times the lists on a plain Stadium map, 1.55 at its finish, 1.13 for a distance; 0.52 on a very large map).
+#if defined(__HIP_PLATFORM_AMD__)
+    static constexpr bool TableLikely = true;
+#else
+    static constexpr bool TableLikely = false;
+#endif
     // (for tests, which want the table from the first launch on)
     static bool AlwaysByTable() { static const bool always = std::getenv("FOREVERVALIDATOR_CORE_MAP_ALWAYS") != nullptr || std::getenv("FOREVERVALIDATOR_CORE_MAP_LEAST") != nullptr; return always; }
     void CoreSliceOver(std::uint32_t slot, bool whole, double milliseconds) {
@@ -8591,7 +8597,7 @@ struct CudaSearchExecutor::Impl {
         coreMapSource.reset(new CoreMapSource{made, key});
         if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
         coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u), key.scene[0], key.scene[1], key.car,
-                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}});
+                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely);
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
