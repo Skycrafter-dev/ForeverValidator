@@ -879,6 +879,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 
     car.stops = 0u;
     std::uint32_t ticks = 0u, drove = 0u;
+    bool ended = false;   // the car's tick is over and not judged yet
 #if defined(LANE_SAYS)
     std::uint32_t said[4]{};
 #endif
@@ -969,9 +970,16 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         const bool gone = car.goes && !car.has;
+        if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u; leaves(); }
+        // A car whose tick is over waits here for those that are within theirs still: judging a tick (a program's instructions, what it reads of the car)
+        // costs the warp as much for one car as for 32, and none of them can begin its next tick before the others anyway.
+        ended = ended || (car.goes && !gone && car.left == 0u);
+        if (__any_sync(Everyone, car.has && car.left != 0u) && static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) < a.beginsAt) continue;
+        const bool judge = ended;
+        ended = false;
         std::int64_t stuntPoints = -1;
         if constexpr (CoreRich) {
-            if (car.goes && !gone && car.left == 0u) {
+            if (judge) {
                 if (a.stunts) {
                     if (!EndTickWithStunts(its, state, judged, controlState, a.baselineTicks[tickIndex], a.prestartDurationMs)) {
                         a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
@@ -983,8 +991,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 state.vehicle.contacts.bodyContactNormalSum = {};
             }
         }
-        if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u; leaves(); }
-        if (car.goes && !gone && car.has && car.left == 0u) {   // its tick is over
+        if (judge && car.has) {   // its tick is over
             ++drove;
 #if defined(CORE_SAYS_SAMPLES)
             SayCoreTick("core", slot, tickIndex, state);
