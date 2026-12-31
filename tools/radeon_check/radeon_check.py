@@ -90,7 +90,7 @@ def safe(scratch):
     return scratch != 0 and (scratch * 32 + 1023) // 1024 % 4 != 0
 
 
-TABLE = "by the map table (off on Radeon cards)"
+TABLE = "by the map table (not used without a safe size)"
 KINDS = (("SearchCoreScriptKernel", "new, maps with scripts"), ("SearchCoreClipsKernel", "new, race clips"), ("SearchCoreCarsKernel", "new, other cars"),
          ("SearchCoreWideKernel", "new, clips and other cars with conditions, programs or stunts"), ("SearchCoreKernel", "new, Stadium"),
          ("SearchCoreTableKernel", TABLE), ("SearchCoreClipsTableKernel", TABLE), ("SearchCoreCarsTableKernel", TABLE),
