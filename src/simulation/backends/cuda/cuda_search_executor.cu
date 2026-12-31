@@ -416,6 +416,10 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
     DeviceAllocation<nearlist::MoverBox> coreMovers;   // (with blocks that move)
+    DeviceAllocation<nearlist::MovedSurface> coreMovedSurfaces;   // (their surfaces, and where they are at each clock: where the core touches them itself)
+    DeviceAllocation<CudaSceneSurfacePlace> coreMovedPlaces;
+    bool coreMovedTriggers = false;
+    bool MoversLeave() const { return moverBoxes != 0u && coreMovedPlaces.Get() == nullptr; }   // (cars near them are the present kernel's)
     float moverReach = 0.0f;
     std::uint32_t moverBoxes = 0u, moverFirstMs = 0u, moverStepMs = 1u, moverRows = 0u;
     // Near them the present kernel drives. How a car goes on from there is what is fastest on the map at hand, which the batches measure:
@@ -639,6 +643,18 @@ struct CudaSearchExecutor::Impl {
         const nearlist::MoverRows rows = nearlist::RowsOfMovers(scene.data(), built, configuration.branchState.raceClips.blockClockMs, configuration.tickDurationMs, movers ? static_cast<std::uint32_t>(configuration.baselineTicks.size()) + 1u : 0u);
         moverBoxes = static_cast<std::uint32_t>(built.movers.size()); moverFirstMs = rows.firstMs; moverStepMs = rows.stepMs; moverRows = rows.count;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
+        coreMovedSurfaces.Reset(); coreMovedPlaces.Reset();
+        if (rows.count != 0u && properties.major >= 8 && std::getenv("FOREVERVALIDATOR_NO_CORE_MOVERS") == nullptr) {
+            // (some 100 bytes for each surface at each tick; without them cars near a moving block are the present kernel's. Not on cards whose warps go in step, step.cuh)
+            const std::vector<nearlist::MovedSurface> moved = nearlist::MovedSurfaces(scene.data(), built);
+            const std::size_t places = moved.size() * rows.count;
+            coreMovedTriggers = std::any_of(moved.begin(), moved.end(), [](const nearlist::MovedSurface &one) { return (one.box & nearlist::MovedTrigger) != 0u; });
+            const bool there = places != 0u && places * sizeof(CudaSceneSurfacePlace) <= std::size_t{64u} << 20u && coreMovedSurfaces.Allocate(moved.size()) && coreMovedPlaces.Allocate(places) &&
+                    cudaMemcpy(coreMovedSurfaces.Get(), moved.data(), coreMovedSurfaces.Bytes(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                    PlaceMovedSurfaces(configuration.deviceScene, coreMovedSurfaces.Get(), static_cast<std::uint32_t>(moved.size()), rows.firstMs, rows.stepMs, rows.count, coreMovedPlaces.Get()) == cudaSuccess &&
+                    cudaDeviceSynchronize() == cudaSuccess;
+            if (!there) { static_cast<void>(cudaGetLastError()); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); }
+        }
         ShareCars();
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) || !coreMovers.Allocate(rows.boxes.size()) ||
             (!rows.boxes.empty() && cudaMemcpy(coreMovers.Get(), rows.boxes.data(), coreMovers.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
@@ -649,7 +665,7 @@ struct CudaSearchExecutor::Impl {
             (!kinds.empty() && cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
-            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
             // (once more when there is more of it: Mend)
             if (coreLater == nullptr) coreLater = std::make_unique<CudaPackedStaticConfigurationHeader>(packed);
             coreTriedAt = std::chrono::steady_clock::now();
@@ -850,6 +866,8 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(coreDrives);
         ADD_BYTES(coreKinds);
         ADD_BYTES(coreMovers);
+        ADD_BYTES(coreMovedSurfaces);
+        ADD_BYTES(coreMovedPlaces);
         ADD_BYTES(coreNear);
         ADD_BYTES(coreCold);
         ADD_BYTES(coreRecords);
@@ -1116,7 +1134,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t ColdCars() const {
         static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_COLD_CARS");
         if (said != nullptr) return std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)));
-        return moverBoxes != 0u ? SimulationBlockSize : FOREVERVALIDATOR_CORE_COLD_CARS;
+        return MoversLeave() ? SimulationBlockSize : FOREVERVALIDATOR_CORE_COLD_CARS;
     }
 #if !defined(__HIP_PLATFORM_AMD__)
     // The largest stack that a launch of this process made the card's driver take (gpu_memory_budget.h), and the threads that the card can hold.
@@ -1145,7 +1163,7 @@ struct CudaSearchExecutor::Impl {
         static_cast<void>(cudaGetLastError());
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: its stack (%s)\n", cudaGetErrorString(error));
         usesCore = false;
-        coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+        coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
         return ScratchLanes(configuration.maximumBatchSize) == scratchLanes || ResizeBatchCapacity(configuration.maximumBatchSize, nullptr, true);
     }
 #endif
@@ -1153,8 +1171,8 @@ struct CudaSearchExecutor::Impl {
     // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts). With blocks that move whole batches may be its own (MoverWay):
     // all of the GPU, or as much as a third of the memory allows.
     void ShareScratch() {
-        coreScratchShare = moverBoxes != 0u ? 1u : FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
-        const std::size_t most = MemoryRoom() / (moverBoxes != 0u ? 3u : 8u);
+        coreScratchShare = MoversLeave() ? 1u : FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
+        const std::size_t most = MemoryRoom() / (MoversLeave() ? 3u : 8u);
         while (coreScratchShare < 256u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > most) coreScratchShare *= 2u;
     }
 #endif
@@ -1222,7 +1240,7 @@ struct CudaSearchExecutor::Impl {
             return 0u;
         }
 #if FOREVERVALIDATOR_SEARCH_CORE
-        if (usesCore && moverBoxes == 0u) lanes = 1u;   // (the baseline's; the others' are coreRecords, but those of MoverWay::Present)
+        if (usesCore && !MoversLeave()) lanes = 1u;   // (the baseline's; the others' are coreRecords, but those of MoverWay::Present)
 #endif
         return 2u * lanes * SimulationRecordWords();
     }
@@ -2196,6 +2214,10 @@ struct CudaSearchExecutor::Impl {
         a.moverFirstMs = moverFirstMs; a.moverStepMs = moverStepMs; a.moverRows = moverRows;
         a.moverTicks = moverWay.Ticks(timelineTickCount);
         a.moverReach = moverReach;
+        a.movedSurfaces = coreMovedSurfaces.Get();
+        a.movedPlaces = coreMovedPlaces.Get();
+        a.movedCount = static_cast<std::uint32_t>(coreMovedSurfaces.Count());
+        a.movedTriggers = coreMovedTriggers;
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
 #if FOREVERVALIDATOR_CORE_MAP
@@ -3143,7 +3165,7 @@ struct CudaSearchExecutor::Impl {
                 simulationResume.Get(), CandidatePool{}, snapshots};
         simulation.pool.resumeStride = scratchLanes;
 #if FOREVERVALIDATOR_SEARCH_CORE
-        const bool nearMovers = usesCore && pooled && moverBoxes != 0u;
+        const bool nearMovers = usesCore && pooled && MoversLeave();
         if (nearMovers) moverWay.Begin(slotCount);
         // (a batch of the present kernel's own, as if there were no core: it has every block of the GPU, and its cars in groups)
         const bool presentAlone = nearMovers && moverWay.way == MoverWay::Present && MoverWay::Said() == 0u;

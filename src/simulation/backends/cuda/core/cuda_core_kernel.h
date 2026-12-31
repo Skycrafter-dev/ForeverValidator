@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include <cstddef>
+#include <cstdint>
 
 namespace forevervalidator::simulation {
 
@@ -25,6 +26,9 @@ cudaError_t SetCudaCoreTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreCarsTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreClipsTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreWideConstants(const void *constants, std::size_t bytes);
+// With blocks that move: where each of so many surfaces (nearlist::MovedSurface) is at each clock (CudaSceneSurfacePlace, a row of surfaces after the
+// other), by the operations of the present kernel.
+cudaError_t PlaceMovedSurfaces(const void *scene, const void *surfaces, std::uint32_t surfaceCount, std::uint32_t firstMs, std::uint32_t stepMs, std::uint32_t rows, void *places);
 cudaError_t SetCudaCoreJudgedConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreFinishConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreFinishTableConstants(const void *constants, std::size_t bytes);

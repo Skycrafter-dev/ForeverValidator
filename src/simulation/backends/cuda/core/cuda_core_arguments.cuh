@@ -206,6 +206,10 @@ struct CoreArguments {
     std::uint32_t moverCount, moverTicks;
     std::uint32_t moverFirstMs, moverStepMs, moverRows;
     float moverReach;
+    const nearlist::MovedSurface *movedSurfaces;   // (null: the core cannot touch them)
+    const CudaSceneSurfacePlace *movedPlaces;
+    std::uint32_t movedCount;
+    bool movedTriggers;   // (some of them are triggers)
     bool distancesLater;   // (DistancesLater)
     cuda::finish::Refinement *finishRefinements;   // (null: the refinement's kernel measures every finish)
     unsigned long long *finishBests;               // (EarlierFinishes)

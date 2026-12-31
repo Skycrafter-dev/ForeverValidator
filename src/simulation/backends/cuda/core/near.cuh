@@ -582,8 +582,9 @@ struct Search {
     __device__ __forceinline__ void Exact(std::uint32_t from, std::uint32_t pooled, const Asked &it, const Place &where) {
         Exact<Kinds>(from, pooled, it.hit >> 12u, it.pair & 7u, Named{where.surface & NoSurface, (it.pair >> 13u & 1u) != 0u ? where.second & NoSurface : where.cell});
     }
-    template <bool Kinds>
-    __device__ __forceinline__ void Exact(std::uint32_t from, std::uint32_t pooled, std::uint32_t whose, std::uint32_t hotShape, const Named &named) {
+    // (Moves: the triangle's surface is a moving block's, and its place at this clock is 'moved')
+    template <bool Kinds, bool Moves = false>
+    __device__ __forceinline__ void Exact(std::uint32_t from, std::uint32_t pooled, std::uint32_t whose, std::uint32_t hotShape, const Named &named, [[maybe_unused]] const CudaSceneSurfacePlace *moved = nullptr) {
         const auto *const places = parts.places; const auto *const leaves = parts.leaves; const auto *const materials = parts.materials;
         bool found = false, trigger = false, listed = true, sphere = false;
         Touch touch;
@@ -598,7 +599,7 @@ struct Search {
             const Shape &shape = own.shape[s];
             const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, shape, s);
             radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
-            const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
+            const CudaSceneSurfacePlace place = cd::ReadScene(Moves ? moved : places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
             const Ground its = cd::ReadScene(parts.ground + surface);
             // (cd::PlaceShapeOnMesh; the box of what is around 0 has its place for its center)
@@ -620,7 +621,7 @@ struct Search {
         if constexpr (AnyCar) if (from + lane < pooled && (AnyOf<Kinds>(whose).spheres >> s & 1u) != 0u) {   // (a sphere: all of its contact here)
             const std::uint32_t cell = named.cell, surface = named.surface;
             const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, CarOf<Kinds>(whose).shape[s], s);
-            const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
+            const CudaSceneSurfacePlace place = cd::ReadScene(Moves ? moved : places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
             if (cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds)) {
                 const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<true>(place.worldToLocal, radii, {}, shapeWorld);
@@ -924,6 +925,66 @@ struct Search {
         } while (next < parts);
         SyncWarp();
     }
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+    // After Run: the surfaces of moving blocks, for the cars that are near one (which: 1 those that are no triggers, 2 the triggers, 3 both, 0 none: MeetsMover). Each thread walks through their meshes as the present way does (cd::ShapeMesh), all meet at the exact collision.
+    template <bool Kinds>
+    __device__ __forceinline__ void RunMoved(const Moved &all, std::uint32_t row, std::uint32_t which) {
+        if (which == 0u) row = 0u;   // (a thread that is not asked is at any time at all, and reads the first place all the same)
+        const MoverBox *const boxes = all.boxes + (static_cast<std::size_t>(row) + 1u) * all.boxCount;   // (the first ones are of all of their ways)
+        const CudaSceneSurfacePlace *const places = all.places + static_cast<std::size_t>(row) * all.surfaceCount;
+        const CudaSceneMeshCell *const cells = cd::SceneSection<CudaSceneMeshCell>(packed, packed->meshCells);
+        const GmVec3 at = {b.place[lane].x, b.place[lane].y, b.place[lane].z};
+        MovedSurface its = cd::ReadScene(all.surfaces);   // (a thread without work asks for a triangle of the first one)
+        struct { std::uint32_t surface, cell, shape; } named{its.surface, its.firstCell, 0u};
+        const CudaSceneSurfacePlace *where = places;
+        GmBoxAligned box{};
+        std::uint32_t next = 0u, one = 0u, shapes = 0u, cell = 0u, cellCount = 0u, last = NoList;   // (shapes: how many of the eight are still to come on this surface)
+        bool meets = false, goes = which != 0u;
+        for (;;) {
+            bool found = false;
+            while (goes && !found) {
+                if (cell < cellCount) {
+                    const CudaSceneMeshCell entry = cd::ReadScene(cells + its.firstCell + cell);
+                    if (!cd::BoundsIntersect(box, entry.bounds)) { cell += entry.subtreeEntryCount; continue; }
+                    found = entry.hasTriangle != 0u;
+                    named.cell = its.firstCell + cell++;
+                } else if (shapes != 0u) {   // the next shape on this surface
+                    const std::uint32_t hotShape = 8u - shapes--;
+                    const Car &own = CarOf<Kinds>(lane);
+                    if (!(own.hot.y[hotShape] < 9.0e4f)) continue;   // (ShapeThere)
+                    named.shape = hotShape;
+                    const std::uint32_t s = own.hot.shape[hotShape];
+                    const Shape &shape = own.shape[s];
+                    const GmIso4 toMesh = cd::Compose(ShapeWorld<Kinds>(lane, shape, s), cd::ReadScene(where).worldToLocal);
+                    box = {toMesh.translation, Halves(toMesh.rotation, {shape.radius[0], shape.radius[1], shape.radius[2]})};
+                    cell = 0u; cellCount = its.cellCount;
+                } else if (next < all.surfaceCount) {   // the next surface
+                    one = next++;
+                    its = cd::ReadScene(all.surfaces + one);
+                    if (((its.box & MovedTrigger) != 0u ? which >> 1u : which & 1u) == 0u) continue;
+                    if ((its.box & ~MovedTrigger) != last) {
+                        last = its.box & ~MovedTrigger;
+                        const MoverBox around = cd::ReadScene(boxes + last);
+                        meets = !(fabsf(at.x - around.center[0]) > around.half[0] + all.reach || fabsf(at.y - around.center[1]) > around.half[1] + all.reach || fabsf(at.z - around.center[2]) > around.half[2] + all.reach);
+                    }
+                    if (!meets) continue;
+                    where = places + one;
+                    const GmVec3 there = cd::TransformPoint(cd::ReadScene(where).worldToLocal, at);
+                    const GmBoxAligned whole = cd::ReadScene(cells + its.firstCell).bounds;
+                    if (fabsf(there.x - whole.center.x) > whole.halfExtents.x + all.reach || fabsf(there.y - whole.center.y) > whole.halfExtents.y + all.reach || fabsf(there.z - whole.center.z) > whole.halfExtents.z + all.reach) continue;
+                    named.surface = its.surface;
+                    shapes = 8u;
+                    cell = cellCount = 0u;
+                } else {
+                    goes = false;
+                }
+            }
+            if (!__any_sync(0xffffffffu, found)) break;
+            Exact<Kinds, true>(0u, found ? 32u : 0u, lane, named.shape, Named{named.surface, named.cell}, where);
+        }
+        SyncWarp();
+    }
+#endif
     // The same for all warps of a block (step.cuh): their hits are shared out evenly among them, so that none waits long for the one with the most. A warp that is busy
     // has none and takes none; it does something else in the meantime. Every warp of the block that still goes calls it, once a round.
     template <class Meanwhile> __device__ __forceinline__ void RunTogether(const Mine &mine, bool turn, const GmVec3 &lower, const GmVec3 &upper, Steps &steps, bool busy, Meanwhile &&meanwhile) {
@@ -965,15 +1026,29 @@ struct Search {
     }
 };
 
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+// Search::RunMoved for a warp that is at its contacts: 'touches' is how many it has, and it says how many it has then. (Out of line, once for all who ask: few warps are near a moving block.)
+template <typename = void>
+__device__ __noinline__ std::uint32_t MovedContacts(const CudaPackedSceneHeader *packed, const Car &car, const AnyShapes *any, const Kind *kinds, const Scene parts, Block &b, Back *back, std::uint32_t lane, std::uint32_t touches, const Moved moved, std::uint32_t row, std::uint32_t which) {
+    Search search{packed, car, parts, b, back, lane, (1u << lane) - 1u, touches};
+    search.any = any;
+    search.kinds = kinds;
+    if (kinds != nullptr) search.template RunMoved<true>(moved, row, which); else search.template RunMoved<false>(moved, row, which);
+    return search.touches;
+}
+#endif
 // The same where the cars differ in their shapes. (Out of line: the usual way does not pay for it.)
 template <typename = void>
-__device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const Car &car, const Kind *kinds, const Scene parts, Block &b, Back *back, std::uint32_t lane, std::uint32_t kind, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper) {
+__device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const Car &car, const Kind *kinds, const Scene parts, Block &b, Back *back, std::uint32_t lane, std::uint32_t kind, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper, [[maybe_unused]] const Moved *moved = nullptr, [[maybe_unused]] std::uint32_t row = 0u, [[maybe_unused]] std::uint32_t which = 0u) {
     Search search{packed, car, parts, b, back, lane, (1u << lane) - 1u};
     search.kinds = kinds;
     if constexpr (StepWarps != 1u) search.Alone();
     search.Publish(mine, pose, wheelY, kind);
     SyncWarp();
     search.template Run<true>(mine, turn, pose, wheelY, lower, upper);
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+    if (moved != nullptr) return MovedContacts(packed, car, nullptr, kinds, parts, b, back, lane, search.touches, *moved, row, which) <= MostContacts;
+#endif
     return search.room;
 }
 // The same for a warp that has just made lists for some of its cars alone, while the others of its block are at their search (RunTogether, which says whether there was room).

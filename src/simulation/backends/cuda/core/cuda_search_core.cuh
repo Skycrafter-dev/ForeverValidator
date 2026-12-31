@@ -787,6 +787,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips ? a.kinds : nullptr, (CoreRich && !CoreScripted) || CoreClips ? Constants().clipCars : nearlist::ClipCars{}
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
         , a.map
+#elif defined(FOREVERVALIDATOR_CORE_MOVES)
+        , nearlist::Moved{a.movers, a.movedSurfaces, a.movedPlaces, a.moverCount, a.movedCount, a.moverFirstMs, a.moverStepMs, a.movedPlaces != nullptr ? a.moverRows : 0u, a.moverReach}
 #endif
     };
 
@@ -1163,6 +1165,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     for (std::uint32_t round = 0u;; ++round) {
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
+        [[maybe_unused]] bool asks = false;   // (a tick begins near a trigger that moves)
         const bool between = !__any_sync(Everyone, car.has && car.left != 0u) || static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) >= a.beginsAt;
         if (between && ticks != 0u) car.stops = car.stops || late();   // (a turn makes one tick at the least: a launch whose time is up before the first one would be repeated for ever)
         if (between && !car.stops) {
@@ -1191,6 +1194,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 ++ticks;
             }
             if (ready && begins) {
+                car.moves = 0u;
                 const std::int64_t suffixTime = publicTime - a.mutableFromTimeMs;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
                 car.scriptInputs = ReplayScriptInputs{};
@@ -1215,8 +1219,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     pauses = 0u;
                     finishesHere = false;
                     leaves();
-                } else if (movers && (a.moverTicks >= a.timelineTickCount ||
-                                      NearMovers(a, state.raceClips.blockClockMs, state.body.current.position, a.moverReach + FarthestInTick(state.body.current.linearSpeed, a.tickDurationMs)))) {
+                } else if (movers && ((a.movedPlaces == nullptr && a.moverTicks >= a.timelineTickCount) ||
+                                      NearMovers(a, state.raceClips.blockClockMs, state.body.current.position, a.moverReach + FarthestInTick(state.body.current.linearSpeed, a.tickDurationMs))) &&
+                           !(a.movedPlaces != nullptr && (car.moves = 1u) != 0u)) {
                     if constexpr (CoreRich && !CoreScripted) leavesMovers();
                 } else {
                     car.judging = judges && !car.targetDone && publicTime >= a.evaluationStartTimeMs;
@@ -1238,6 +1243,13 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         cuda::race::AwaitEvent(state.race, AwaitedEvent(*a.evaluator, state.race.progress.requiredCheckpointCount));
                     }
                     car.Begin(configuration, tick);
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+                    if (car.moves != 0u && a.movedTriggers) {   // (MeetMovingTriggers)
+                        const GmVec3 &speed = state.body.current.linearSpeed;
+                        if (speed.y * speed.y + speed.x * speed.x + speed.z * speed.z > 1.0e-5f) car.moves = 3u;
+                        asks = true;
+                    }
+#endif
                     if constexpr (CoreScripted) if (car.looks != 0u) {   // (what the tick's scripts made of the car)
                         slotsBefore = state.race.checkpointSlotsPassed;
                         observer = {a.evaluator, car.Own(configuration), &slotsBefore, &checkDistance, &checks, a.distanceBounds, 1e300};
@@ -1253,6 +1265,18 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 }
             }
         }
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+        if (a.movedTriggers && between && __any_sync(Everyone, asks)) {
+            nearlist::Arrive(near, steps);
+            if (car.InMovedTrigger(scene, Constants().car, memory, near, asks)) {
+                car.why = 0u;
+                pauses = 0u;
+                finishesHere = false;
+                leaves();
+                coldFor = 8u;
+            }
+        }
+#endif
         car.goes = car.has && car.left != 0u;
         if (!__any_sync(Everyone, car.goes != 0u)) {
             if (car.stops || !__any_sync(Everyone, car.has || (!car.waits && !empty))) break;
@@ -1286,7 +1310,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 a.finishRefinements[slot].estimate.estimatedNs = until;
             }
         }
-        if constexpr (CoreRich && !CoreScripted) if (movers && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
+        if constexpr (CoreRich && !CoreScripted) if (movers && car.moves == 0u && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
             const GmVec3 &at = state.body.current.position;
             const float x = at.x - previousPosition.x, y = at.y - previousPosition.y, z = at.z - previousPosition.z;
             if (!(sqrtf(x * x + y * y + z * z) <= FarthestInTick(previousVelocity, a.tickDurationMs))) {
