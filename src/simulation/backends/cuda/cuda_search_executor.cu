@@ -6356,7 +6356,7 @@ struct CandidatePool {
     // The core's round of turns (CoreArguments). Fewer than coldLeast wait for a later one, as long as the core has others to go on with.
     const std::uint32_t *coreTurns = nullptr, *coreGoesOn = nullptr, *coreRounds = nullptr;
     const std::uint32_t *coreWarps = nullptr;
-    std::uint32_t coldLeast = 0u;
+    std::uint32_t coldLeast = 0u, coldCars = 0u;   // (coldCars: so many to a warp at the most)
 };
 
 // The order that groups of 32 are made in between two slices: cars that take
@@ -7147,7 +7147,7 @@ __global__ __launch_bounds__(
         // (few to a warp: such ticks have little in common)
         pool.blocks = min(coldCount, gridDim.x);
         // (and no more than a few: a launch has to end in time)
-        coldCount = min(coldCount, pool.blocks * FOREVERVALIDATOR_CORE_COLD_CARS);
+        coldCount = min(coldCount, pool.blocks * min(pool.coldCars, blockDim.x));
     }
     for (bool first = true;; first = false) {
         if (threadIdx.x == 0u) {
@@ -9023,6 +9023,12 @@ struct CudaSearchExecutor::Impl {
     }
 
 #if FOREVERVALIDATOR_SEARCH_CORE
+    // Near blocks that move, cars by the thousand wait for the present kernel: warps full of them.
+    std::uint32_t ColdCars() const {
+        static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_COLD_CARS");
+        if (said != nullptr) return std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)));
+        return moverBoxes != 0u ? SimulationBlockSize : FOREVERVALIDATOR_CORE_COLD_CARS;
+    }
     // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
     // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts). With blocks that move whole batches may be its own (MoverWay):
     // all of the GPU, or as much as a third of the memory allows.
@@ -10225,6 +10231,7 @@ struct CudaSearchExecutor::Impl {
         launch.pool.coreRounds = rounds;
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
+        launch.pool.coldCars = ColdCars();
         error = LaunchSimulation(launch, true, limits, running);
         if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.more, a.candidateCount, running);
         return error;
