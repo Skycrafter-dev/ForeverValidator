@@ -7,7 +7,7 @@ struct BodyAngularVelocityReading { float pitch, yaw, roll; };
 
 // Dot the world angular speed with the *sampled* physics basis. Use the
 // native binary32 operation order; do not normalize, decompose a quaternion,
-// or take differences of Euler angles. Shared by CPU, device and Twin.
+// or take differences of Euler angles. Shared by CPU and device.
 template<class Basis, class Vector>
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__

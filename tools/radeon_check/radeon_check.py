@@ -167,7 +167,7 @@ def build(o, rocm, gfx):
     configure = ["cmake", "-S", HERE, "-B", o.build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_HIP_PLATFORM=amd", "-DCMAKE_HIP_COMPILER=" + clang,
                  "-DCMAKE_HIP_COMPILER_ROCM_ROOT=" + rocm, "-DCMAKE_PREFIX_PATH=" + rocm, "-DCMAKE_HIP_ARCHITECTURES=" + gfx, "-DCMAKE_HIP_FLAGS=" + flags,
                  "-DFOREVERVALIDATOR_HIP_INCLUDE_DIR=" + rocm + "/include", "-DFOREVERVALIDATOR_ENABLE_HIP=ON", "-DFOREVERVALIDATOR_ENABLE_CUDA=OFF",
-                 "-DFOREVERVALIDATOR_ENABLE_VULKAN=OFF", "-DFOREVERVALIDATOR_BUILD_CLI=OFF", "-DFOREVERVALIDATOR_BUILD_TESTS=OFF", "-DFOREVERVALIDATOR_BUILD_TWIN=OFF",
+                 "-DFOREVERVALIDATOR_ENABLE_VULKAN=OFF", "-DFOREVERVALIDATOR_BUILD_CLI=OFF", "-DFOREVERVALIDATOR_BUILD_TESTS=OFF",
                  "-DFOREVERVALIDATOR_ENABLE_RELEASE_IPO=OFF"] + ["-D" + d for d in o.define]
     print("Building for %s with %d compilers at once (--jobs). The kernels are large: this takes a while. Log: %s" % (gfx, o.jobs, log), flush=True)
     started = time.time()

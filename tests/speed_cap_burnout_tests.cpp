@@ -20,13 +20,13 @@
 #include <vector>
 
 #include "simulation/runtime/replay_simulation_session.h"
-#include "validation/api/physics_sandbox_twin_test_access.h"
+#include "validation/api/physics_sandbox_runtime_test_access.h"
 
 namespace {
 
 using namespace forevervalidator;
 using namespace forevervalidator::experimental;
-using Access = twin_test::PhysicsSandboxTwinTestAccess;
+using Access = runtime_test::PhysicsSandboxRuntimeTestAccess;
 
 constexpr std::uint32_t MostTicks = 1500u;
 constexpr std::uint32_t TicksBetween = 50u;

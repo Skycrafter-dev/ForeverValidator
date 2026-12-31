@@ -55,7 +55,7 @@ public:
     bool StartLineSpawnLocation(std::uint32_t number, GmIso4 &location) const;
     // Tells the map's scripts what the game knows about its blocks.
     void DescribeBlocks(TMUnlimiterMapScripts &scripts) const;
-    // The installed static models (twin world compile, docs/twin/m2-world.md).
+    // The installed static models.
     const StaticSceneModelCollection &Models() const noexcept { return models_; }
     const CHmsCollisionManagerSZone &PersistentCollisionZoneForTesting(
             void) const noexcept {

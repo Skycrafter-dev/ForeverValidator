@@ -4376,7 +4376,7 @@ __device__ __noinline__ double DistanceAtCheck(
 // The point of the track that q stands for is on the triangle, at |q o r| <=
 // |q| R from c, so both are at least dist(c, triangle) - R; and that distance
 // is at least the one to the triangle's plane, to its box and to the
-// trigger's box. (As the Twin's: twin/gpu/tw_gpu_distance.cuh.)
+// trigger's box.
 struct DistanceTriggerBounds {
     float lower[3];
     float upper[3];

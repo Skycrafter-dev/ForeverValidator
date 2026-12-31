@@ -73,16 +73,15 @@ and restoring is cheap.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/speed-dark.svg">
-  <img src=".github/readme/speed-light.svg" alt="Ticks simulated per second: reference 26k and optimized CPU 98k on one core, 848k on 6 cores, twin engine preview 32M to 251M on an RTX 5060" width="100%">
+  <img src=".github/readme/speed-light.svg" alt="Ticks simulated per second: reference 26k and optimized CPU 98k on one core, 848k on 6 cores" width="100%">
 </picture>
 
 All exact backends give identical results; CPU numbers are the median over 10
 Stadium campaign replays. The `cuda` search runs up to 173k candidate runs per
 second on an RTX 5060.
 
-A second engine, the twin, is in development (not released yet). It has the
-same physics, written from scratch for search speed. It isn't
-bit-exact, so every new best run it finds is re-checked by the exact engine.
+Twin, a second engine that was approximate, was removed in 0.5.2. Its last
+version is on the branch and tag `twin-final`.
 
 ## Validate a replay
 

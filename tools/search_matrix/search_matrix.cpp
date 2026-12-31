@@ -3,14 +3,11 @@
 //   forevervalidator-search-matrix PACKS ENGINE [options] LABEL=REPLAY[@BRANCH_MS]...
 //   forevervalidator-search-matrix PACKS describe REPLAY...
 //
-// ENGINE: cuda | hip | twin-gpu | twin-cpu | cpu | delegate
+// ENGINE: cuda | hip | cpu
 //   cuda, hip   the exact GPU search (PhysicsSandboxCudaSearchSession on such a sandbox)
-//   twin-gpu    the Twin search with its physics on the GPU, twin-cpu on -t threads
 //   cpu         ForeverTAS's exact CPU search without its evaluators: a clone per thread, back to the branch,
 //               other inputs, then ticks the way the kind lets ForeverTAS run them (64 back to back, or one
 //               at a time); its candidates are this tool's own, not the GPU's
-//   delegate    the Twin search's loop over the Optimized CPU: the exact engine's results on the GPU's candidates
-//               (velocity, point, pose, volume, stunt and finish targets without conditions)
 //
 // Options:
 //   -k KIND,...     only these kinds (a name, or a prefix ending in *); -K KIND,...: all but these
@@ -18,7 +15,6 @@
 //   -n N            measured batches (default: 65536 attempts' worth, 3 to 12)
 //   -s SECONDS      no further batch of a row once its batches took this long (default 2; more than 2: as many batches as that takes)
 //   -t N            CPU threads (default: all)
-//   -c N            attempts whose ticks are counted for engines that do not count them (default 256, 0: no count)
 //   -e N            every attempt: attempts 1..N one by one, each in a session without an incumbent, so none is cut
 //                   short or hidden by a better one; prints a hash of each (instead of the speed)
 //   -S DIR          a test build with the records patch writes every attempt's result there (compare_records.py)
@@ -31,9 +27,8 @@
 // JSON lines on stdout. A row's "hashes" are the running hash after the baseline and after each batch of everything
 // a batch returns (counts, totals, improvements, the best's score, tick, details and inputs): two versions agree on
 // a row when the shorter list is the beginning of the longer one. "ticks" are ticks really simulated: the engine's
-// own count (twin, cpu, and the exact GPU engines' newer kernel, which says it), or for the older exact kernel the count of a Twin CPU session with the same judge, attempts
-// and incumbent, every attempt from the branch ("ticks_from": "twin-count"; the Twin's car takes nearly the same
-// way). tools/search_matrix/matrix_table.py makes the table.
+// own count ("ticks_from": "engine"), or for the GPU engines' older kernel, which has none, every tick of the row's
+// window ("window": too many where a judge ends attempts early). tools/search_matrix/matrix_table.py makes the table.
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/experimental/trigger_zone.h>
 #include <forevervalidator/native.h>
@@ -708,7 +703,7 @@ struct Options {
     std::string packs, engine;
     std::vector<std::string> only, without;
     std::vector<std::uint32_t> batches{256u, 16384u, 0u};   // 0: the largest that fits
-    std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), counted = 256u, each = 0u;
+    std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), each = 0u;
     double seconds = 2.0, launchMs = 30.0, mostMs = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
     std::string after, samples;
     bool asksCard = false;
@@ -717,17 +712,6 @@ struct Options {
 bool Matches(const std::vector<std::string> &names, const std::string &name) {
     return std::any_of(names.begin(), names.end(), [&](const std::string &n) {
         return n == name || (!n.empty() && n.back() == '*' && name.compare(0, n.size() - 1u, n, 0, n.size() - 1u) == 0); });
-}
-
-bool IsTwin(const std::string &engine) { return engine == "twin-gpu" || engine == "twin-cpu" || engine == "delegate"; }
-
-PhysicsSandboxTwinSearchOptions TwinOptions(const Options &o, const std::string &engine) {
-    PhysicsSandboxTwinSearchOptions t;
-    t.threads = engine == "twin-gpu" ? std::max(1u, o.threads / 2u) : o.threads;   // (as ForeverTAS)
-    t.gpu = engine == "twin-gpu";
-    t.debugDelegateToOptimizedCpu = engine == "delegate";
-    t.verifyWinners = false;
-    return t;
 }
 
 void HashBatch(Fnv &f, const Batch &b) {
@@ -749,20 +733,18 @@ bool IsMemory(const PhysicsSandboxError &e) { return e.code == PhysicsSandboxErr
 
 struct Measured {
     double seconds = 0.0, cpuSeconds = 0.0, createMs = 0.0, baselineMs = 0.0, firstMs = 0.0, setupSeconds = 0.0;
-    std::uint64_t attempts = 0u, ticks = 0u, shared = 0u, launches = 0u, resident = 0u;
+    std::uint64_t attempts = 0u, ticks = 0u, launches = 0u, resident = 0u;
     std::uint32_t batches = 0u, regs = 0u, promotions = 0u, reruns = 0u;
     std::uint64_t local = 0u, improvements = 0u;
     double longestMs = 0.0, occupancy = 0.0, kernelMs = 0.0, simulationMs = 0.0, mutationMs = 0.0, refineMs = 0.0, winnerMs = 0.0;
     std::uint64_t driven = 0u;   // ticks, as the exact engine counts them (version 6)
     std::string way;             // what it said while the session was made and in the last batch
-    double hostGenerationMs = 0.0, hostPhysicsMs = 0.0, hostEvaluationMs = 0.0;
     std::vector<std::string> hashes;
     double cardFreeMiB = 0.0;
 };
 
 void AddMetrics(Measured &m, const Batch &b) {
     const auto &x = b.metrics;
-    m.ticks += x.hostSimulatedTicks; m.shared += x.hostSharedPrefixTicks;
     m.launches += x.simulationLaunches; m.resident = std::max(m.resident, x.residentDeviceBytes);
     m.longestMs = std::max(m.longestMs, x.longestLaunchMilliseconds);
     m.regs = x.simulationRegistersPerThread; m.local = x.simulationLocalBytesPerThread;
@@ -770,8 +752,7 @@ void AddMetrics(Measured &m, const Batch &b) {
     m.kernelMs += x.kernelMilliseconds; m.simulationMs += x.simulationKernelMilliseconds;
     m.mutationMs += x.mutationKernelMilliseconds; m.refineMs += x.finishRefinementKernelMilliseconds;
     m.winnerMs += x.winnerKernelMilliseconds;
-    m.hostGenerationMs += x.hostGenerationMilliseconds; m.hostPhysicsMs += x.hostPhysicsMilliseconds;
-    m.hostEvaluationMs += x.hostEvaluationMilliseconds; m.reruns += x.aroundWallsReruns;
+    m.reruns += x.aroundWallsReruns;
     m.improvements += b.mutationImprovementCount;
 }
 
@@ -871,7 +852,7 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
 #endif
     Fnv hash;
     const auto failure = [](const PhysicsSandboxError &e) { return Failure{TextOf(e), IsMemory(e)}; };
-    Said said(o.engine == "cuda" || o.engine == "hip");
+    Said said(true);
     c.maximumBatchSize = batch;
     if (kind.mode == Mode::Promote) c.candidatesPerBaseline = batch;
     const auto t0 = Clock::now();
@@ -937,28 +918,6 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
     }
     if (o.asksCard) m.cardFreeMiB = CardFreeMiB();   // (with the search still there)
     return std::nullopt;
-}
-
-// Ticks per attempt when each runs from the branch until its judge stops it, counted on the Twin CPU engine.
-std::optional<double> CountTicks(const Options &o, PhysicsSandbox &cpu, Configuration c) {
-    if (o.counted == 0u) return std::nullopt;
-    c.maximumBatchSize = o.counted;
-    c.orderedAdmission = false;
-    c.scoringReadFields.clear();
-    c.twin = TwinOptions(o, "twin-cpu");
-#if !defined(_WIN32)
-    ::setenv("FOREVERVALIDATOR_TWIN_SEARCH_DEDUPE", "0", 1);
-#endif
-    std::optional<double> ticks;
-    auto made = CreatePhysicsSandboxCudaSearchSession(cpu, c);
-    if (made && made.Value().EvaluateBaseline()) {
-        const auto ran = made.Value().RunBatch(0u, o.counted);
-        if (ran) ticks = double(ran.Value().metrics.hostSimulatedTicks + ran.Value().metrics.hostSharedPrefixTicks) / o.counted;
-    }
-#if !defined(_WIN32)
-    ::unsetenv("FOREVERVALIDATOR_TWIN_SEARCH_DEDUPE");
-#endif
-    return ticks;
 }
 
 // The same numbers with every compiler.
@@ -1102,13 +1061,12 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
     const std::uint32_t timeline = std::uint32_t((window->to - window->branch) / 10);
     head.Number("branch_ms", double(window->branch)).Number("window_ticks", timeline);
 
-    const bool twin = IsTwin(o.engine), onCpu = twin || o.engine == "cpu";
+    const bool onCpu = o.engine == "cpu";
     PhysicsSandbox &box = onCpu ? *map.cpu : *map.device;
     const PhysicsSandboxState &start = onCpu ? *map.cpuStart : *map.deviceStart;
     std::string error;
     if (!GoTo(box, start, window->branch, &error)) return stop("failed", error);
-    if (twin) c.twin = TwinOptions(o, o.engine);
-    if (o.engine == "cpu") {
+    if (onCpu) {
         Measured m;
         if (const auto f = RunCpu(o, kind, box, *window, kind.window == "finish" && kind.name != "finish-plain", m)) return stop("failed", f->message);
         Row row = head;
@@ -1122,11 +1080,6 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
     }
     if (o.each != 0u) return EveryAttempt(o, head, box, c);
 
-    std::optional<double> perAttempt;
-    if (!twin && kind.mode != Mode::Promote) {
-        if (!GoTo(*map.cpu, *map.cpuStart, window->branch, &error)) return stop("failed", error);
-        perAttempt = CountTicks(o, *map.cpu, c);
-    }
     const auto branch = box.CaptureState();
     if (!branch) return stop("failed", TextOf(branch.Error()));
     for (const std::uint32_t asked : o.batches) {
@@ -1142,31 +1095,22 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                         .Text("message", f->message).Print();
                 break;
             }
-            // (the Twin's shared beginnings are read from the baseline, not simulated)
-            const double ticks = twin ? double(m.ticks) : m.driven != 0u ? double(m.driven)
-                    : perAttempt.value_or(double(timeline)) * double(m.attempts);
+            const double ticks = m.driven != 0u ? double(m.driven) : double(timeline) * double(m.attempts);
             char path[200];
-            if (twin) {
-                std::snprintf(path, sizeof path, "%s, host generation %.2f, judge %.2f us/attempt",
-                              o.engine != "twin-gpu" ? "host" : m.hostGenerationMs * 1e3 / double(m.attempts) > 0.2 ? "host jobs" : "device jobs",
-                              m.hostGenerationMs * 1e3 / double(m.attempts), m.hostEvaluationMs * 1e3 / double(m.attempts));
-            } else {
-                std::snprintf(path, sizeof path, "kernel %u regs, %llu B local, occupancy %.2f", m.regs,
-                              static_cast<unsigned long long>(m.local), m.occupancy);
-            }
+            std::snprintf(path, sizeof path, "kernel %u regs, %llu B local, occupancy %.2f", m.regs,
+                          static_cast<unsigned long long>(m.local), m.occupancy);
             std::string hashes;
             for (const std::string &h : m.hashes) hashes += (hashes.empty() ? "[" : ", ") + Quote(h);
             Row row = head;
             row.Text("status", "ok").Number("batch", batch).Text("asked", asked != 0u ? "given" : "max").Number("batches", m.batches)
                     .Number("attempts", double(m.attempts)).Number("seconds", m.seconds).Number("cpu_seconds", m.cpuSeconds)
                     .Number("attempts_per_s", double(m.attempts) / m.seconds).Number("ticks", ticks).Number("ticks_per_s", ticks / m.seconds)
-                    .Text("ticks_from", twin || m.driven != 0u ? "engine" : perAttempt ? "twin-count" : "window")
-                    .Number("ticks_per_attempt", ticks / double(m.attempts)).Number("shared_ticks", double(m.shared))
+                    .Text("ticks_from", m.driven != 0u ? "engine" : "window")
+                    .Number("ticks_per_attempt", ticks / double(m.attempts))
                     .Number("launches", double(m.launches)).Number("longest_launch_ms", m.longestMs).Number("resident_bytes", double(m.resident)).Number("card_free_mib", m.cardFreeMiB)
                     .Text("path", path).Number("create_ms", m.createMs).Number("baseline_ms", m.baselineMs).Number("first_batch_ms", m.firstMs)
                     .Number("kernel_ms", m.kernelMs).Number("simulation_ms", m.simulationMs).Number("mutation_ms", m.mutationMs)
-                    .Number("refine_ms", m.refineMs).Number("winner_ms", m.winnerMs).Number("host_generation_ms", m.hostGenerationMs)
-                    .Number("host_physics_ms", m.hostPhysicsMs).Number("host_evaluation_ms", m.hostEvaluationMs)
+                    .Number("refine_ms", m.refineMs).Number("winner_ms", m.winnerMs)
                     .Number("improvements", double(m.improvements)).Number("promotions", m.promotions).Number("promotion_seconds", m.setupSeconds)
                     .Number("around_walls_reruns", m.reruns).Number("first_batch_attempts", batch).Number("higher_is_better", HigherIsBetter(c)).Text("way", m.way).Raw("hashes", hashes + "]").Print();
             if (o.mostMs > 0.0 && m.longestMs > o.mostMs) std::_Exit(5);
@@ -1234,7 +1178,6 @@ int main(int argc, char **argv) {
             } else if (a[1] == 'n') o.measured = std::uint32_t(std::atoi(v.c_str()));
             else if (a[1] == 's') o.seconds = std::atof(v.c_str());
             else if (a[1] == 't') o.threads = std::uint32_t(std::max(1, std::atoi(v.c_str())));
-            else if (a[1] == 'c') o.counted = std::uint32_t(std::atoi(v.c_str()));
             else if (a[1] == 'e') o.each = std::uint32_t(std::atoi(v.c_str()));
             else if (a[1] == 'l') o.launchMs = std::atof(v.c_str());
             else if (a[1] == 'a') o.after = v;
@@ -1246,8 +1189,8 @@ int main(int argc, char **argv) {
         else maps.push_back(a);
     }
     const bool exact = o.engine == "cuda" || o.engine == "hip";
-    if (maps.empty() || (!exact && !IsTwin(o.engine) && o.engine != "cpu")) {
-        std::fprintf(stderr, "usage: forevervalidator-search-matrix PACKS cuda|hip|twin-gpu|twin-cpu|cpu|delegate|describe [options] LABEL=REPLAY[@BRANCH_MS]...\n");
+    if (maps.empty() || (!exact && o.engine != "cpu")) {
+        std::fprintf(stderr, "usage: forevervalidator-search-matrix PACKS cuda|hip|cpu|describe [options] LABEL=REPLAY[@BRANCH_MS]...\n");
         return 2;
     }
     const std::vector<Kind> kinds = Kinds();

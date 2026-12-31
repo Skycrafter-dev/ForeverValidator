@@ -48,9 +48,9 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
     include(cmake/CudaCompilerFaults.cmake)
     if(CMAKE_CUDA_SIMULATE_ID STREQUAL "MSVC")
         # cl.exe as nvcc's host compiler: the GCC builtins and attributes that
-        # the card's sources spell (the Twin's have it from src/twin too)
+        # the card's sources spell
         add_compile_options(
-            "$<$<COMPILE_LANGUAGE:CUDA>:--pre-include=${CMAKE_CURRENT_SOURCE_DIR}/src/twin/gpu/tw_cuda_msvc_compat.h>")
+            "$<$<COMPILE_LANGUAGE:CUDA>:--pre-include=${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_msvc_compat.h>")
     endif()
     find_package(CUDAToolkit REQUIRED)
     if(NOT ("${FOREVERVALIDATOR_CUDA_SPLIT_COMPILE_JOBS}"
@@ -693,28 +693,6 @@ if(FOREVERVALIDATOR_BUILD_SEARCH_MATRIX)
     forevervalidator_configure_target(forevervalidator-search-matrix)
 endif()
 
-# Experimental twin engine (docs/twin/integration.md): twin libraries, the
-# "twin" backend in forevervalidator_core, experimental/twin.h, CTest tests.
-option(FOREVERVALIDATOR_BUILD_TWIN
-       "Build the twin engine (src/twin) and the twin backend" OFF)
-option(FOREVERVALIDATOR_BUILD_TWIN_GPU
-       "Build the twin's GPU engine (src/twin/gpu): CUDA, or HIP when HIP is on and CUDA off" OFF)
-# The twin's GPU engine is CUDA source; with FV's HIP backend and no CUDA it is
-# compiled as HIP (src/twin/gpu/hip).
-set(TW_GPU_HIP OFF)
-if(FOREVERVALIDATOR_BUILD_TWIN AND FOREVERVALIDATOR_BUILD_TWIN_GPU AND NOT FOREVERVALIDATOR_ENABLE_CUDA)
-    if(FOREVERVALIDATOR_ENABLE_HIP)
-        set(TW_GPU_HIP ON)
-    else()
-        enable_language(CUDA)
-        include(cmake/CudaCompilerFaults.cmake)
-        find_package(CUDAToolkit REQUIRED)
-    endif()
-endif()
-if(FOREVERVALIDATOR_BUILD_TWIN)
-    add_subdirectory(src/twin)
-endif()
-
 if(FOREVERVALIDATOR_BUILD_TESTS)
     enable_testing()
 
@@ -982,12 +960,6 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             set_tests_properties(forevervalidator-search-race-clips-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
     endforeach()
-    foreach(part RANGE 1 33)
-        add_test(NAME forevervalidator-search-race-clips-twin-${part}
-                 COMMAND forevervalidator-search-race-clips-tests
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/33)
-        set_tests_properties(forevervalidator-search-race-clips-twin-${part} PROPERTIES SKIP_RETURN_CODE 77)
-    endforeach()
 
     add_executable(forevervalidator-search-cancel-tests
         tests/search_cancel_tests.cpp)
@@ -996,7 +968,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core
         Threads::Threads)
     forevervalidator_configure_target(forevervalidator-search-cancel-tests)
-    foreach(engine cuda hip twin twin-gpu)
+    foreach(engine cuda hip)
         foreach(part RANGE 1 9)
             add_test(NAME forevervalidator-search-cancel-${engine}-${part}
                      COMMAND forevervalidator-search-cancel-tests
@@ -1011,7 +983,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_native
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-condition-values-tests)
-    foreach(engine cuda hip twin-gpu)
+    foreach(engine cuda hip)
         foreach(part RANGE 1 3)
             add_test(NAME forevervalidator-condition-values-${engine}-${part}
                      COMMAND forevervalidator-condition-values-tests
