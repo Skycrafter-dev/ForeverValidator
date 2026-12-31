@@ -144,8 +144,6 @@ struct CoreArguments {
     DeviceSample *candidateBestSamples;
     std::uint32_t *finishCheckpointTicks;
     HipCandidatePhysicsState *finishCheckpointStates;
-    hip::finish::Refinement *finishRefinements;   // (null: the refinement's kernel measures every finish)
-    unsigned long long *finishBests;               // (EarlierFinishes)
     const HipSearchInputEvent *baselineInputs;
     const HipSearchInputEvent *candidateEvents;
     const std::int32_t *candidateInputValues;
@@ -195,6 +193,8 @@ struct CoreArguments {
     std::uint32_t moverFirstMs, moverStepMs, moverRows;
     float moverReach;
     bool distancesLater;   // (DistancesLater)
+    hip::finish::Refinement *finishRefinements;   // (null: the refinement's kernel measures every finish)
+    unsigned long long *finishBests;               // (EarlierFinishes)
 };
 __device__ __forceinline__ bool HasForks(const CoreArguments &a) { return FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 && a.forks != nullptr; }
 static_assert(sizeof(CoreArguments) <= 4096u);
