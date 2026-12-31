@@ -778,6 +778,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #else
     cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
 #endif
+    car.Empty();
 #if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
