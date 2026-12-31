@@ -1597,6 +1597,7 @@ private:
                 }
             }
             if (kind == CudaSearchEvaluatorKind::Scripted) {
+                setPrevious();   // (its programs read the tick before too)
                 const bool hadWinner = best_.valid;
                 const double previousBestTimeMs = best_.timeMs;
                 if (twin_search::UpdateScriptedSearchSample(c.evaluator, state, iteration, e_.clock_,
@@ -3285,6 +3286,7 @@ private:
                     j.controls = offset[i];
                     j.ticks = static_cast<std::uint32_t>(sw.controls.size()) - sw.first;
                     j.firstTick = sw.first;
+                    j.before = sw.first != 0u ? sw.controls[sw.first - 1u] : 0u;
                     j.iteration = twin_search::ProgramIteration(b.first + jobs[i], baseline);
                     sw.judge->Export(&j.judge);
                     if (objectives != nullptr) sw.judge->ExportObjectives(objectives + tw::gpu::kScriptedDoubles * i);
@@ -4591,6 +4593,7 @@ private:
                         tw::gpu::SearchJob job;
                         job.start = from;
                         job.firstTick = from;
+                        job.before = from != 0u ? TwinPhysics::ToTwinControl(worker.ticks[from - 1u]) : 0u;
                         job.ticks = ticks;
                         std::string error;
                         DropAhead();       // the probe takes one of the job sets

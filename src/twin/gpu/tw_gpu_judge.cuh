@@ -307,6 +307,14 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     if constexpr (kScripts) ReadScripts(s, *scripts, state);
 }
 
+// The tick's inputs as the car took them (not twin state: the control word's).
+__device__ __forceinline__ void ReadInputs(std::uint32_t control, CudaCandidatePhysicsState &state) {
+    const race::TwTickInputs inputs = race::TwCtlPhysicsInputs(control);
+    state.vehicle.controls.lowSpeedGateA = inputs.gas;
+    state.vehicle.controls.lowSpeedGateB = inputs.brake;
+    state.vehicle.controls.steeringControl = inputs.steer;
+}
+
 __device__ inline void SetBest(JudgeState &j, const DeviceSample &s, std::uint32_t evaluationTick) {
     j.score = s.score;
     j.timeMs = s.timeMs;
@@ -344,13 +352,14 @@ static_assert(sizeof(PreviousTick::values) / sizeof(double) == CudaSearchMaximum
 // The values the programs read as the previous tick's (ReadPreviousValues: car and wheel values), from the judged
 // tick's state for the next one (TickJudge::Previous).
 template <bool kScripts = false>
-__device__ inline void RememberValues(const JudgeConfig &c, const model::TwinState &s, PreviousTick &previous,
+__device__ inline void RememberValues(const JudgeConfig &c, const model::TwinState &s, std::uint32_t control, PreviousTick &previous,
                                       const dev::ScriptedCar *scripts = nullptr) {
     if (c.targets == 0u || c.evaluator == nullptr) return;
     const CudaSearchEvaluatorConfiguration &e = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
     if (e.previousValueCount == 0u) return;
     CudaCandidatePhysicsState state;
     ReadState<kScripts>(s, previous, 0xFFFFFFFFu, c, state, scripts);
+    ReadInputs(control, state);
     ReadPreviousValues(e, state, previous.values);
 }
 
@@ -363,7 +372,7 @@ __device__ inline void RememberValues(const JudgeConfig &c, const model::TwinSta
 #ifndef TW_GPU_LEAN_TARGETS
 #define TW_GPU_LEAN_TARGETS 1
 #endif
-constexpr double kNotReached = 1e12;   // Distance: a score from here on is a distance, below it the time the target was reached
+constexpr double kNotReached = 5e11;   // Distance: a score from here on is a distance (1e12 and more, or a car's depth in the trigger less), below it the time the target was reached
 
 // Whether the tick at publicTime and every later one can only give a worse time than the batch's incumbent. The session's
 // choice among a batch's candidates and the incumbent (Execute: the best pick, the count of improvements, both only of scores
@@ -523,11 +532,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     }
     CudaCandidatePhysicsState state;
     ReadState<kScripts>(s, previous, cpLastSlot, c, state, scripts);
-    // the tick's inputs as the car took them (not twin state: the control word's)
-    const race::TwTickInputs inputs = race::TwCtlPhysicsInputs(control);
-    state.vehicle.controls.lowSpeedGateA = inputs.gas;
-    state.vehicle.controls.lowSpeedGateB = inputs.brake;
-    state.vehicle.controls.steeringControl = inputs.steer;
+    ReadInputs(control, state);
     if (recordedStuntFinish) state.race.progress.raceCompleted = true;
     const bool completed = state.race.progress.raceCompleted;
     if (history != nullptr) {
