@@ -444,7 +444,10 @@ __global__ void ShareCandidateResultsKernel(
         std::uint32_t evaluationTickCount,
         DeviceSample *candidateBestSamples,
         DeviceCandidateStatus *statuses,
-        cuda::finish::Refinement *finishRefinements) {
+        cuda::finish::Refinement *finishRefinements,
+        std::uint64_t *moreRows,   // (a Custom target's lines beyond those in its samples, scripted_lines.h; null: none)
+        std::uint32_t moreRowWords,
+        std::uint32_t moreRowStride) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
     std::uint32_t driver = drivers[slot];
@@ -461,6 +464,8 @@ __global__ void ShareCandidateResultsKernel(
     candidateBestSamples[slot + 1u] = sample;
     statuses[slot] = statuses[driver];
     if (finishRefinements != nullptr) finishRefinements[slot] = finishRefinements[driver];
+    for (std::uint32_t word = 0u; word < moreRowWords; ++word)
+        moreRows[static_cast<std::size_t>(slot) * moreRowStride + word] = moreRows[static_cast<std::size_t>(driver) * moreRowStride + word];
 }
 
 #endif

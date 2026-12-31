@@ -11074,7 +11074,8 @@ struct HipSearchExecutor::Impl {
             ShareCandidateResultsKernel<<<(slotCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
                     alikeWords.Get() + 2u * static_cast<std::size_t>(slotCount), eventCounts.Get(), slotCount, firstCandidateId, evaluationTickCount,
                     candidateBestSamples.Get(), statuses.Get(),
-                    configuration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? finishRefinements.Get() : nullptr);
+                    configuration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? finishRefinements.Get() : nullptr,
+                    MoreRowWords() != 0u ? temporalHistories.Get() + (TemporalWords() - MoreRowWords()) : nullptr, MoreRowWords(), TemporalStride());
         }
 #if defined(CORE_SAYS_SAMPLES)
         if (std::getenv("FOREVERVALIDATOR_CORE_SAMPLES")) for (std::uint32_t i = 0u; i <= slotCount; ++i) {
