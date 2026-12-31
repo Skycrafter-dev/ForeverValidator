@@ -205,7 +205,7 @@ struct HipSearchConditionWindow {
 };
 
 inline constexpr std::uint32_t HipSearchMaximumConditionWindows = 16u;
-inline constexpr std::uint32_t VulkanSearchMaximumPreviousValues = 8u;
+inline constexpr std::uint32_t HipSearchVulkanMaximumPreviousValues = 8u;
 // (PhysicsSandboxHipMaximumPreviousValues)
 inline constexpr std::uint32_t HipSearchMaximumPreviousValues = 32u;
 
@@ -220,7 +220,7 @@ struct HipSearchConditionInstruction {
 inline constexpr std::uint32_t HipSearchMaximumScriptedObjectives = 16u;
 // (a drawn shape takes one a corner and a few)
 inline constexpr std::uint32_t HipSearchMaximumScriptedInstructions = 2048u;
-inline constexpr std::uint32_t VulkanSearchMaximumScriptedInstructions = 256u;
+inline constexpr std::uint32_t HipSearchVulkanMaximumScriptedInstructions = 256u;
 inline constexpr std::uint32_t HipSearchMaximumCustomVolumeVertices = 256u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceTriangles = 1024u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceShapes = 16u;
@@ -280,7 +280,7 @@ struct HipSearchEvaluatorConfiguration {
             scriptedObjectives[HipSearchMaximumScriptedObjectives]{};
     // (Vulkan's shaders read the program here, the others scriptedInstructions)
     HipSearchConditionInstruction
-            vulkanScriptedInstructions[VulkanSearchMaximumScriptedInstructions]{};
+            vulkanScriptedInstructions[HipSearchVulkanMaximumScriptedInstructions]{};
     std::uint32_t customVolumeVertexCount = 0u;
     double customVolumeVertices[HipSearchMaximumCustomVolumeVertices][2]{};
     // Distance: triggers (map slot or -1 for a finish line, first
@@ -324,7 +324,7 @@ struct HipSearchEvaluatorConfiguration {
     std::uint32_t conditionWindowsMetBefore = 0u;
     std::int64_t conditionWindowsEndMs = 0;
     std::uint32_t vulkanPreviousValueCount = 0u;   // (none on Vulkan)
-    HipSearchConditionValue vulkanPreviousValues[VulkanSearchMaximumPreviousValues]{};
+    HipSearchConditionValue vulkanPreviousValues[HipSearchVulkanMaximumPreviousValues]{};
     // Append these host/device-only extensions after the Vulkan layout.
     std::uint32_t carTriggerExpressionCount = 0u;  // full bound range including the distance prefix
     std::int32_t distanceShapeWheels[HipSearchMaximumDistanceShapes]{}; // -1 for chassis

@@ -6945,7 +6945,7 @@ PromotePhysicsSandboxCudaSearchSession(
         if (const auto *scripted = std::get_if<
                     PhysicsSandboxCudaScriptedEvaluator>(
                             &configuration.evaluator)) {
-            const std::size_t most = useVulkan ? simulation::VulkanSearchMaximumScriptedInstructions
+            const std::size_t most = useVulkan ? simulation::CudaSearchVulkanMaximumScriptedInstructions
                                                : simulation::CudaSearchMaximumScriptedInstructions;
             std::size_t instructionCount = 0u;
             if (scripted->objectives.empty() ||
@@ -7202,7 +7202,7 @@ PromotePhysicsSandboxCudaSearchSession(
                                 "car.prev values other than the position, speed and angles are not available on Vulkan"));
         }
         if (useVulkan) {
-            std::copy_n(internal.evaluator.scriptedInstructions, simulation::VulkanSearchMaximumScriptedInstructions,
+            std::copy_n(internal.evaluator.scriptedInstructions, simulation::CudaSearchVulkanMaximumScriptedInstructions,
                         internal.evaluator.vulkanScriptedInstructions);
         }
 
