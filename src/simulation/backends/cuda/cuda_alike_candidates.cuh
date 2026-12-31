@@ -193,21 +193,25 @@ struct AlikeCandidates {
         }
     }
 
-    // The first of its kind to come here drives.
+    // Which place of the table is its kind's, where the lowest number of the kind is left: for now in 'drivers'.
     __device__ void Join(std::uint32_t slot) const {
-        std::uint32_t driver = slot;
         if (activeCandidates[slot]) {
             const std::uint64_t key = keys[slot];
             for (std::uint32_t place = static_cast<std::uint32_t>(key) & tableMask;; place = (place + 1u) & tableMask) {
                 std::uint32_t there = *static_cast<volatile std::uint32_t *>(table + place);
                 if (there == Free) there = atomicCAS(table + place, Free, slot);
-                if (there == Free) break;
-                if (keys[there] == key && Same(there, slot)) {
-                    driver = there;
+                if (there == Free || (keys[there] == key && Same(there, slot))) {
+                    if (there != Free && slot < there) atomicMin(table + place, slot);
+                    drivers[slot] = place;
                     break;
                 }
             }
         }
+    }
+    // The lowest number of a kind drives. (Not the first to come: attempts are measured against those with lower numbers, and what
+    // the lowest is spared, all of its kind are spared.)
+    __device__ void Settle(std::uint32_t slot) const {
+        const std::uint32_t driver = activeCandidates[slot] ? table[drivers[slot]] : slot;
         drivers[slot] = driver;
         driving[slot] = activeCandidates[slot] && driver == slot;
     }
@@ -221,6 +225,11 @@ __global__ void ReadCandidateControlsKernel(AlikeCandidates alike, std::uint32_t
 __global__ void JoinAlikeCandidatesKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
     const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot < alike.candidateCount) alike.Join(slot);
+}
+
+__global__ void SettleAlikeCandidatesKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
+    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot < alike.candidateCount) alike.Settle(slot);
 }
 
 
