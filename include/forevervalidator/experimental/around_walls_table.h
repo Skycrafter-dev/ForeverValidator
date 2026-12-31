@@ -307,6 +307,16 @@ FV_AROUND_WALLS_HD inline bool SegmentThroughBox(const TreeNode &node, V p, V st
     return true;
 }
 
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+// Host: per node (the way to it) the wall that stopped this thread's last
+// blocked way (Table::Blocker).
+inline constexpr std::uint32_t kHostWalls = 512u;
+inline std::uint32_t &HostLastWall(std::uint32_t way) {
+    static thread_local std::uint32_t walls[kHostWalls]{};
+    return walls[way % kHostWalls];
+}
+#endif
+
 struct Table {
     const unsigned char *bytes;
     const Header *header;
@@ -326,8 +336,10 @@ struct Table {
         return Length(Sub(p, Node(node))) + Array<double>(header->lengths)[node];
     }
 
-    // A wall that stops a sphere moving from p to q, or kNone.
-    FV_AROUND_WALLS_HD std::uint32_t Blocker(V p, V q) const {
+    // A wall that stops a sphere moving from p to q, or kNone. way: the node
+    // it is the way to, only to remember the wall by.
+    FV_AROUND_WALLS_HD std::uint32_t Blocker(V p, V q, std::uint32_t way) const {
+        (void)way;
         if (header->treeCount == 0u) return kNone;
         const double radius = header->radius;
         const V reachMin{Min(p.x, q.x) - radius, Min(p.y, q.y) - radius, Min(p.z, q.z) - radius};
@@ -338,6 +350,15 @@ struct Table {
                         fabs(step.z) < 1e-12 ? 0.0 : 1.0 / step.z};
         const TreeNode *tree = Array<TreeNode>(header->tree);
         const Plane *planes = Array<Plane>(header->planes);
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        // Host: the wall that stopped this thread's last blocked way stops most of its next ones too
+        // (which of several walls is named makes no difference to anyone).
+        std::uint32_t &lastWall = HostLastWall(way);
+        if (lastWall < header->wallCount &&
+            Stops(p, q, radius, reachMin, reachMax, Wall(lastWall), planes[lastWall])) {
+            return lastWall;
+        }
+#endif
         std::uint32_t stack[64];
         int depth = 0;
         stack[depth++] = 0u;
@@ -347,7 +368,12 @@ struct Table {
             if (!SegmentThroughBox(node, p, step, inverse, radius)) continue;
             if (node.count != 0u) {
                 for (std::uint32_t i = node.first; i < node.first + node.count; ++i) {
-                    if (Stops(p, q, radius, reachMin, reachMax, Wall(i), planes[i])) return i;
+                    if (Stops(p, q, radius, reachMin, reachMax, Wall(i), planes[i])) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+                        lastWall = i;
+#endif
+                        return i;
+                    }
                 }
                 continue;
             }
@@ -574,7 +600,7 @@ struct Table {
     // take no place in a batch: most are, and each batch costs a pass.
     FV_AROUND_WALLS_HD int SearchMany(V p, bool &direct, std::uint32_t *result, int want,
                                       int sweeps) const {
-        direct = Blocker(p, ClosestOnTrigger(p)) == kNone;
+        direct = Blocker(p, ClosestOnTrigger(p), kNone) == kNone;
         int wanted = 0;
         constexpr int kBatch = 32;
         double lastKey = -1e300;
@@ -607,7 +633,7 @@ struct Table {
                 lastKey = keys[j];
                 lastNode = found[j];
                 --sweeps;
-                if (Blocker(Node(found[j]), p) == kNone) {
+                if (Blocker(Node(found[j]), p, found[j]) == kNone) {
                     result[wanted++] = found[j];
                     if (wanted == want) return wanted;
                 }
@@ -725,7 +751,7 @@ FV_AROUND_WALLS_HD inline Path PathTo(const unsigned char *bytes, double x, doub
     Path path;
     if (direct) {
         const V closest = table.ClosestOnTrigger(center);
-        if (table.Blocker(center, closest) == kNone) {
+        if (table.Blocker(center, closest, kNone) == kNone) {
             path.length = Max(0.0, Length(Sub(center, closest)) - header.radius);
             path.via[0] = closest.x;
             path.via[1] = closest.y;
@@ -737,7 +763,7 @@ FV_AROUND_WALLS_HD inline Path PathTo(const unsigned char *bytes, double x, doub
     for (int i = 0; i < count; ++i) {
         const std::uint32_t node = nodes[i];
         if (table.Hidden(node, center)) continue;
-        if (table.Blocker(table.Node(node), center) != kNone) continue;
+        if (table.Blocker(table.Node(node), center, node) != kNone) continue;
         const V at = table.Node(node);
         path.length = Max(0.0, keys[i]);
         path.via[0] = at.x;

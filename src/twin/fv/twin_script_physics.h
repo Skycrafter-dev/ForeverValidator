@@ -61,6 +61,10 @@ public:
     ~ScriptPhysics();
 
     bool Begin(const ScriptStart &start);
+    // Everything the next ticks depend on, and back to it (the same ScriptPhysics only).
+    struct Place;
+    std::shared_ptr<const Place> Save() const;
+    void Resume(const Place &place);
     // False: a script needs more than there is, or made a car that Twin has no numbers for.
     bool Step(const ReplayControlTick &tick);
 

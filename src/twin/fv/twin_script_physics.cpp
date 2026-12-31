@@ -376,6 +376,35 @@ bool ScriptPhysics::Impl::Step(const ReplayControlTick &tick) {
     return Works();
 }
 
+struct ScriptPhysics::Place {
+    std::vector<std::uint32_t> memory, own;   // ScriptPhysics::Impl::words but the stack, which is empty between ticks
+    scripts::Run run;
+    scripts::ScriptCar car;
+    CarForceConsts k;
+    TwinState s;
+};
+std::shared_ptr<const ScriptPhysics::Place> ScriptPhysics::Save() const {
+    auto place = std::make_shared<Place>();
+    // (as much of the memory as the scripts use: RaceScriptRun::Keep)
+    constexpr std::uint32_t memory = sim::CudaRaceScriptPlaces::Memory;
+    const std::uint32_t used = memory + impl_->words[memory + forevervalidator::scripts::ScriptMemory::HeapTop];
+    place->memory.assign(impl_->words.begin(), impl_->words.begin() + std::min(used, impl_->map.places.stack));
+    place->own.assign(impl_->words.begin() + impl_->map.places.car, impl_->words.end());
+    place->run = impl_->run;
+    place->car = impl_->car;
+    place->k = impl_->k;
+    place->s = impl_->s;
+    return place;
+}
+void ScriptPhysics::Resume(const Place &place) {
+    std::copy(place.memory.begin(), place.memory.end(), impl_->words.begin());
+    std::copy(place.own.begin(), place.own.end(), impl_->words.begin() + impl_->map.places.car);
+    impl_->run = place.run;
+    impl_->car = place.car;
+    impl_->k = place.k;
+    impl_->s = place.s;
+}
+
 ScriptPhysics::ScriptPhysics(const TwinWorldPacks &packs) : impl_(new Impl(packs)) {}
 ScriptPhysics::~ScriptPhysics() = default;
 bool ScriptPhysics::Begin(const ScriptStart &start) { return impl_->Begin(start); }
