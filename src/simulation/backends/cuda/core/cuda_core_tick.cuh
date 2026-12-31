@@ -37,6 +37,9 @@ struct NearMemory {
     const CudaPackedStaticConfigurationHeader *whole = nullptr;
     const nl::Kind *kinds = nullptr;   // (null: the car has the same shapes in all of its sets of numbers)
     nl::ClipCars clips{};              // (with race clips: the sets of numbers in the constant memory)
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+    nl::Moved moved{};                 // (places null: a car near a moving block is not for the core)
+#endif
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
     const nl::MapTable &map;
 #endif
@@ -131,6 +134,7 @@ struct Lane {
     std::uint32_t raceCompleted : 1;
     std::uint32_t targetDone : 1;
     std::uint32_t measures : 1;               // the time of its finish, which is in this tick, is being measured
+    std::uint32_t moves = 0u;                 // a block that moves may touch it in this tick
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
     __device__ __forceinline__ void Empty() { left = first = held = has = goes = finishes = looks = judging = waits = stops = hasNextEvent = evaluatorReported = raceCompleted = targetDone = measures = 0u; }
 
@@ -244,17 +248,31 @@ struct Lane {
             if (lists && crowd == 0u) { held = turn ? 1u : 0u; return Later; }
             room = search.room;
         } else if (lists) makeLists();
-        const bool listed = turn && mine.count != nl::NoList;
+        bool listed = turn && mine.count != nl::NoList;
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+        // (at a clock without a row nobody knows where they are but the present kernel)
+        const std::uint32_t since = state.raceClips.blockClockMs - memory.moved.firstMs, row = memory.moved.rows != 0u ? since / memory.moved.stepMs : 0u;
+        const bool moving = listed && moves != 0u;
+        listed = listed && (moves == 0u || (row < memory.moved.rows && row * memory.moved.stepMs == since));
+        const bool nearMoved = moving && listed, someMoved = __any_sync(0xffffffffu, nearMoved);
+#endif
         if constexpr (nl::StepWarps == 1u) {
         if (Kinds && memory.kinds != nullptr) {
             const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
-            room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn, where, heights, its[0], its[1]);
+            room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn, where, heights, its[0], its[1]
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+                                , someMoved ? &memory.moved : nullptr, row, nearMoved
+#endif
+                                );
         } else {
         nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
         search.Publish(mine, pose, wheelY);
         nl::SyncWarp();
         search.Run(mine, turn, pose, wheelY, lower, upper);
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+        if (someMoved) search.template RunMoved<false>(memory.moved, row, nearMoved);
+#endif
         room = search.room;
         }
         }

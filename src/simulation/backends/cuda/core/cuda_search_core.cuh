@@ -787,6 +787,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips ? a.kinds : nullptr, (CoreRich && !CoreScripted) || CoreClips ? Constants().clipCars : nearlist::ClipCars{}
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
         , a.map
+#elif defined(FOREVERVALIDATOR_CORE_MOVES)
+        , nearlist::Moved{a.movers, a.movedSurfaces, a.movedPlaces, a.moverCount, a.movedCount, a.moverFirstMs, a.moverStepMs, a.movedPlaces != nullptr ? a.moverRows : 0u, a.moverReach}
 #endif
     };
 
@@ -1190,6 +1192,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 ++ticks;
             }
             if (ready && begins) {
+                car.moves = 0u;
                 const std::int64_t suffixTime = publicTime - a.mutableFromTimeMs;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
                 car.scriptInputs = ReplayScriptInputs{};
@@ -1214,8 +1217,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     pauses = 0u;
                     finishesHere = false;
                     leaves();
-                } else if (movers && (a.moverTicks >= a.timelineTickCount ||
-                                      NearMovers(a, state.raceClips.blockClockMs, state.body.current.position, a.moverReach + FarthestInTick(state.body.current.linearSpeed, a.tickDurationMs)))) {
+                } else if (movers && ((a.movedPlaces == nullptr && a.moverTicks >= a.timelineTickCount) ||
+                                      NearMovers(a, state.raceClips.blockClockMs, state.body.current.position, a.moverReach + FarthestInTick(state.body.current.linearSpeed, a.tickDurationMs))) &&
+                           !(a.movedPlaces != nullptr && (car.moves = 1u) != 0u)) {
                     if constexpr (CoreRich && !CoreScripted) leavesMovers();
                 } else {
                     car.judging = judges && !car.targetDone && publicTime >= a.evaluationStartTimeMs;
@@ -1285,7 +1289,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 a.finishRefinements[slot].estimate.estimatedNs = until;
             }
         }
-        if constexpr (CoreRich && !CoreScripted) if (movers && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
+        if constexpr (CoreRich && !CoreScripted) if (movers && car.moves == 0u && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
             const GmVec3 &at = state.body.current.position;
             const float x = at.x - previousPosition.x, y = at.y - previousPosition.y, z = at.z - previousPosition.z;
             if (!(sqrtf(x * x + y * y + z * z) <= FarthestInTick(previousVelocity, a.tickDurationMs))) {
