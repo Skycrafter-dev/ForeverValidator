@@ -1634,6 +1634,7 @@ bool SearchEngine::CaptureScoringReadings(
     std::memcpy(placedControls, controls, controlCount * sizeof(controls[0]));
     JudgeConfig config = given;
     config.targets = 1u;
+    config.reads = kReadsAll;
     config.scoringTick = job.firstTick + job.ticks - 1u;
     config.scoringCount = static_cast<std::uint32_t>(fields.size());
     config.scoringFields = static_cast<const std::uint32_t *>(deviceFields.ptr);

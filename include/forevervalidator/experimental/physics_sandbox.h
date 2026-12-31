@@ -890,7 +890,7 @@ enum class PhysicsSandboxCudaConditionOpcode : std::uint32_t {
     TriggerDistance,
 };
 
-inline constexpr std::uint32_t PhysicsSandboxCudaMaximumPreviousValues = 8u;
+inline constexpr std::uint32_t PhysicsSandboxCudaMaximumPreviousValues = 32u;
 
 enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     Position,

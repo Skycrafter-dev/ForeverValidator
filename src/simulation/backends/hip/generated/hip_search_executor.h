@@ -72,6 +72,10 @@ enum class HipSearchEvaluatorKind : std::uint32_t {
     CheckpointEvent,
     CustomVolumeEntry,
     Distance,
+    // experimental/gate_entry.h; its gates in customVolumeVertices (7 rows
+    // each), their number customVolumeVertexCount, optionFlags 1: soft, the
+    // weights of a degree and a km/h values 0-1. Not on Vulkan.
+    GateEntry,
 };
 
 enum class HipSearchConditionOpcode : std::uint32_t {
@@ -202,8 +206,9 @@ struct HipSearchConditionWindow {
 };
 
 inline constexpr std::uint32_t HipSearchMaximumConditionWindows = 16u;
+inline constexpr std::uint32_t HipSearchVulkanMaximumPreviousValues = 8u;
 // (PhysicsSandboxHipMaximumPreviousValues)
-inline constexpr std::uint32_t HipSearchMaximumPreviousValues = 8u;
+inline constexpr std::uint32_t HipSearchMaximumPreviousValues = 32u;
 
 struct HipSearchConditionInstruction {
     HipSearchConditionOpcode opcode = HipSearchConditionOpcode::Constant;
@@ -214,7 +219,9 @@ struct HipSearchConditionInstruction {
 };
 
 inline constexpr std::uint32_t HipSearchMaximumScriptedObjectives = 16u;
-inline constexpr std::uint32_t HipSearchMaximumScriptedInstructions = 256u;
+// (a drawn shape takes one a corner and a few)
+inline constexpr std::uint32_t HipSearchMaximumScriptedInstructions = 2048u;
+inline constexpr std::uint32_t HipSearchVulkanMaximumScriptedInstructions = 256u;
 inline constexpr std::uint32_t HipSearchMaximumCustomVolumeVertices = 256u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceTriangles = 1024u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceShapes = 16u;
@@ -272,8 +279,9 @@ struct HipSearchEvaluatorConfiguration {
     std::uint32_t scriptedObjectiveCount = 0u;
     HipSearchScriptedObjective
             scriptedObjectives[HipSearchMaximumScriptedObjectives]{};
+    // (Vulkan's shaders read the program here, the others scriptedInstructions)
     HipSearchConditionInstruction
-            scriptedInstructions[HipSearchMaximumScriptedInstructions]{};
+            vulkanScriptedInstructions[HipSearchVulkanMaximumScriptedInstructions]{};
     std::uint32_t customVolumeVertexCount = 0u;
     double customVolumeVertices[HipSearchMaximumCustomVolumeVertices][2]{};
     // Distance: triggers (map slot or -1 for a finish line, first
@@ -316,11 +324,8 @@ struct HipSearchEvaluatorConfiguration {
     std::uint32_t conditionWindowCount = 0u;
     std::uint32_t conditionWindowsMetBefore = 0u;
     std::int64_t conditionWindowsEndMs = 0;
-    // The values the programs read as the previous tick left them (the
-    // Previous instructions'): read before each tick's step
-    // (ReadPreviousValues).
-    std::uint32_t previousValueCount = 0u;
-    HipSearchConditionValue previousValues[HipSearchMaximumPreviousValues]{};
+    std::uint32_t vulkanPreviousValueCount = 0u;   // (none on Vulkan)
+    HipSearchConditionValue vulkanPreviousValues[HipSearchVulkanMaximumPreviousValues]{};
     // Append these host/device-only extensions after the Vulkan layout.
     std::uint32_t carTriggerExpressionCount = 0u;  // full bound range including the distance prefix
     std::int32_t distanceShapeWheels[HipSearchMaximumDistanceShapes]{}; // -1 for chassis
@@ -338,6 +343,14 @@ struct HipSearchEvaluatorConfiguration {
     std::uint32_t temporalReads[experimental::kMaximumTemporalPredicates]{};
     // By HipRaceClipState::car, from 1.
     HipSearchOtherCar otherCars[MaximumRaceCars - 1u]{};
+    // The values the programs read as the previous tick left them (the
+    // Previous instructions'): read before each tick's step
+    // (ReadPreviousValues).
+    std::uint32_t previousValueCount = 0u;
+    HipSearchConditionValue previousValues[HipSearchMaximumPreviousValues]{};
+    // the Custom target's lines, one after the other (scriptedObjectives)
+    HipSearchConditionInstruction
+            scriptedInstructions[HipSearchMaximumScriptedInstructions]{};
 };
 
 struct HipSearchConditionConfiguration {
