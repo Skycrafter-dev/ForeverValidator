@@ -41,6 +41,14 @@
 #define SimulateSearchCoreKernel SimulateSearchCoreJudgedKernel
 #define CudaCoreSearchKernel CudaCoreJudgedSearchKernel
 #define SetCudaCoreConstants SetCudaCoreJudgedConstants
+#elif defined(FOREVERVALIDATOR_CORE_FINISHES) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCoreFinishTableKernel
+#define CudaCoreSearchKernel CudaCoreFinishTableSearchKernel
+#define SetCudaCoreConstants SetCudaCoreFinishTableConstants
+#elif defined(FOREVERVALIDATOR_CORE_FINISHES)
+#define SimulateSearchCoreKernel SimulateSearchCoreFinishKernel
+#define CudaCoreSearchKernel CudaCoreFinishSearchKernel
+#define SetCudaCoreConstants SetCudaCoreFinishConstants
 #elif defined(FOREVERVALIDATOR_CORE_TABLE)
 #define SimulateSearchCoreKernel SimulateSearchCoreTableKernel
 #define CudaCoreSearchKernel CudaCoreTableSearchKernel
@@ -895,7 +903,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool takesFinishes = kind == CudaSearchEvaluatorKind::FinishTime && !CoreScripted && !a.stunts && a.finishCheckpointStates != nullptr && windowCount == 0u && a.conditionInstructionCount == 0u;
     bool finishesHere = false;   // ('until' is that tick)
     // (or the core measures that itself: where cars take 20 of its ticks, the refinement waits for a few cars that hardly any others are in step with)
-    const bool measures = takesFinishes && !movers && a.finishRefinements != nullptr;
+    constexpr bool TimesFinishes = decltype(car)::TimesFinishes;
+    const bool measures = TimesFinishes && takesFinishes && !movers && a.finishRefinements != nullptr;
     const auto finishOf = [&]() {
         DeviceSample sample{};
         sample.score = sample.timeMs = static_cast<double>(a.baselineTicks[tickIndex].timeMs);
@@ -1158,7 +1167,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         progressBefore.slot = ConfiguredSlotPassed(*a.evaluator, state.race.checkpointSlotsPassed);
                     }
                     car.Begin(configuration, tick);
-                    if (car.measures != 0u) {
+                    if (TimesFinishes && car.measures != 0u) {
                         const std::uint32_t whole = car.left - (flags >> CoreLeftAt);
                         const FinishTry next = MeasureFinish(passed, slot, tick.timeMs, whole, car.split, flags >> CoreLeftAt == 1u ? car.remaining : car.split, false, false);
                         car.left = 0u;
@@ -1182,8 +1191,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         bool gone = car.goes && !car.has;
         std::uint32_t leftThere = 0u;
-        if (gone) { leftThere = car.why >> 8u; car.why &= 255u; }
-        const bool measuring = car.measures != 0u && car.goes;
+        if constexpr (TimesFinishes) if (gone) { leftThere = car.why >> 8u; car.why &= 255u; }
+        const bool measuring = TimesFinishes && car.measures != 0u && car.goes;
         if (measuring && (gone ? car.why == cuda::core::EventHere : car.left == 0u)) {
             const FinishTry next = MeasureFinish(passed, slot, 0u, 0u, 0.0f, 0.0f, true, gone);
             car.has = true;
@@ -1193,7 +1202,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             takeFinish();   // (the present kernel measures it)
             gone = false;
         } else if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u;
-            finishesHere = car.measures != 0u || takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
+            finishesHere = (TimesFinishes && car.measures != 0u) || takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
             leaves();
             if (measures && finishesHere && car.measures == 0u && leftThere < 256u) {
                 // (remembered, or a turn that ends on that tick would come to it again and again)
