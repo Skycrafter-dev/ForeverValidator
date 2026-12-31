@@ -4128,7 +4128,15 @@ struct BaselineSnapshots {
     std::uint32_t lastTick = 0u;
     const std::uint32_t *startTicks = nullptr;
     const std::uint32_t *order = nullptr;
+    // What the baseline's programs remembered at each (TemporalHistory and
+    // the lines behind it; null: they remember nothing).
+    const std::uint64_t *histories = nullptr;
 
+    // Into a candidate's own place, of 'words' words.
+    __device__ void CopyHistory(std::uint32_t snapshot, std::uint32_t words, void *to) const {
+        const std::uint64_t *const from = histories + static_cast<std::size_t>(snapshot) * words;
+        for (std::uint32_t i = 0u; i < words; ++i) static_cast<std::uint64_t *>(to)[i] = from[i];
+    }
     __device__ std::uint32_t At(std::uint32_t slot) const {
         const std::uint32_t tick =
                 startTicks[slot] < lastTick ? startTicks[slot] : lastTick;
@@ -6603,7 +6611,10 @@ __global__ __launch_bounds__(
     std::uint32_t windowsMet = configuredEvaluator.conditionWindowsMetBefore;
     // (kept in its buffer from one slice to the next)
     experimental::TemporalHistory *history = temporal.At(slot);
-    if (history != nullptr && !resumed) history->Clear();
+    if (history != nullptr && !resumed) {
+        if (snapshot != 0u) snapshots.CopyHistory(snapshot, temporal.wordStride / 2u, history);
+        else history->Clear();
+    }
     bool targetDone = false;
     experimental::VelocityHold velocityHold;
     const bool holdVelocity =
@@ -8221,6 +8232,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> startKeys;
     DeviceAllocation<std::uint32_t> startCounts;
     DeviceAllocation<std::uint32_t> snapshotWords;
+    DeviceAllocation<std::uint64_t> snapshotHistories;   // (TemporalWords() for each)
     DeviceAllocation<std::uint32_t> snapshotRunning;
     std::uint32_t snapshotCount = 0u;
     // Recorded, or tried: not again for this baseline.
@@ -8688,6 +8700,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(startKeys);
         ADD_BYTES(startCounts);
         ADD_BYTES(snapshotWords);
+        ADD_BYTES(snapshotHistories);
         ADD_BYTES(snapshotRunning);
         ADD_BYTES(poolTaken);
         ADD_BYTES(aheadFacts);
@@ -10214,7 +10227,7 @@ struct CudaSearchExecutor::Impl {
     // (0: only at the branch). Up to the first tick judged, no program has
     // read anything of the attempt.
     std::uint32_t LastStartTick() const {
-        if (Scripted() || TemporalWords() != 0u || timelineTickCount < 2u) {
+        if (Scripted() || timelineTickCount < 2u) {
             return 0u;
         }
         if (!ProgramsReadSearch()) return timelineTickCount - 1u;
@@ -10237,6 +10250,7 @@ struct CudaSearchExecutor::Impl {
         snapshots.lastTick = lastStartTick;
         snapshots.startTicks = startTicks.Get();
         snapshots.order = laneOrder.Get();
+        snapshots.histories = snapshotHistories.Get();
         return snapshots;
     }
 
@@ -10379,9 +10393,11 @@ struct CudaSearchExecutor::Impl {
         if (!snapshotWords.Allocate(
                     static_cast<std::size_t>(records) *
                     SimulationRecordWords()) ||
+            !snapshotHistories.Allocate(static_cast<std::size_t>(records) * TemporalWords()) ||
             !snapshotRunning.Allocate(records)) {
             static_cast<void>(cudaGetLastError());
             snapshotWords.Reset();
+            snapshotHistories.Reset();
             snapshotRunning.Reset();
             return false;
         }
@@ -10403,7 +10419,7 @@ struct CudaSearchExecutor::Impl {
             const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PROCESSOR_SNAPSHOTS");
             return said == nullptr || std::atoi(said) != 0;
         }();
-        if (!wanted || !states || Scripted() ||
+        if (!wanted || !states || Scripted() || TemporalWords() != 0u ||
             configuration.evaluator.conditionWindowCount != 0u ||
             !ReserveSnapshots()) {
             return;
@@ -10510,6 +10526,12 @@ struct CudaSearchExecutor::Impl {
             if (error == cudaSuccess && record != records) {
                 error = LaunchSimulation(launch, record != first, limits,
                                          snapshotRunning.Get() + record);
+                if (error == cudaSuccess && TemporalWords() != 0u) {   // (the baseline has the first place)
+                    error = cudaMemcpyAsync(
+                            snapshotHistories.Get() + static_cast<std::size_t>(record) * TemporalWords(),
+                            temporalHistories.Get(), TemporalWords() * sizeof(std::uint64_t),
+                            cudaMemcpyDeviceToDevice);
+                }
             }
             launch.snapshots = BaselineSnapshots{};
         }
