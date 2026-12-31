@@ -288,7 +288,7 @@ class Cuda:
         cuda = self.repo / "src/simulation/backends/cuda"
         base = [self.repo / "include", self.repo / "src"]
         if engine == "exact":
-            return [(cuda / "cuda_search_executor.cu", False, None, base, [])]
+            return [(cuda / ("cuda_search_%s.cu" % n), False, None, base, []) for n in ("simulation", "finish", "winner", "candidates", "batch")]
         return [(cuda / "cuda_search_scripts.cu", True, 96, base, [])]
 
     def ptx(self, unit, arch):

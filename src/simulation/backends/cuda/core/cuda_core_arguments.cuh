@@ -1,4 +1,4 @@
-// What the core kernel is launched with. (Included by cuda_search_executor.cu within its unnamed namespace.)
+// What the core kernel is launched with. (Included by cuda_search_device.cuh within its unnamed namespace.)
 
 // A candidate's word 0 (ResumeRecord) if the present kernel has to make its next ticks, up to the one in the other bits: its
 // record is some ticks behind.

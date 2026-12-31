@@ -2,7 +2,7 @@
 // side by side at every phase of the physics (cuda_core_tick.cuh). It goes on with the candidates' records where either kernel
 // left them, and leaves them so. A tick with something rare in it (a trigger, more contacts than there is room for, a respawn)
 // it does not make: the candidate's record stays as it was last kept, and the present kernel makes the ticks up to that one.
-// (Included by cuda_search_executor.cu.)
+// (Included by cuda_search_core.cu.)
 
 #if !defined(FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
