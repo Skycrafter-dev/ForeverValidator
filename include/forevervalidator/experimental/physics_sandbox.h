@@ -901,6 +901,8 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     PreviousLocalVelocity,
     AngularVelocity,
     PreviousAngularVelocity,
+    // Radians. The roll is within a quarter turn; past vertical the pitch goes
+    // on to half a turn.
     Yaw,
     Pitch,
     Roll,
@@ -935,6 +937,7 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     LastImprovementTime,
     LastRestartTime,
     CurrentTime,
+    // Checkpoints and every pass of the lap line and the finish.
     CheckpointCount,
     CompletedLaps,
     // The tick's inputs as the car takes them (steering in script units,
