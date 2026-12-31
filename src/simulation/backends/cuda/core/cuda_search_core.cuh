@@ -118,7 +118,7 @@ template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQua
 template <std::uint32_t K> struct CoreOwnMask { static constexpr std::uint64_t Bits = CoreOwnBits(64u * K); };
 // In a record's flags: what is not its own is in its snapshot; its race is its own though.
 constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
-constexpr std::uint32_t CoreMeasures = 64u, CoreLeftAt = 24u;   // (the car's next tick has its finish, whose time is being measured: MeasureFinish; how many substeps were left there)
+constexpr std::uint32_t CoreMeasures = 64u, CoreComes = 128u, CoreLeftAt = 24u;   // (comes: the tick with its finish is known, Refinement::estimate.estimatedNs; measures: the car's next tick has its finish, whose time is being measured: MeasureFinish; how many substeps were left there)
 constexpr std::uint32_t CoreForked = 32u;   // (the record is another attempt's up to here: GoOnFromFork)
 
 #if defined(CORE_SAYS_SAMPLES)
@@ -916,7 +916,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         if (!measures || flags >> CoreLeftAt == 0u) return false;
         if ((flags & CoreMeasures) == 0u) {
             firstTick = tickIndex;
-            flags |= CoreMeasures;
+            flags = (flags & ~CoreComes) | CoreMeasures;
             its[FlagsAt] = flags;
             a.finishRefinements[slot] = {};
         }
@@ -1008,7 +1008,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
 #endif
         car.has = true;
-        if (measures && (flags & CoreMeasures) != 0u) { until = tickIndex; finishesHere = true; }
+        if (measures && (flags & (CoreMeasures | CoreComes)) != 0u) { until = (flags & CoreMeasures) != 0u ? tickIndex : static_cast<std::uint32_t>(a.finishRefinements[slot].estimate.estimatedNs); finishesHere = true; }
         if (!stateBool(rest + 2u, offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && car.raceCompleted)) cold(tickIndex);
     };
     // This tick is not one for the core. Its beginning is gone: the car drives up to there again from its record.
@@ -1182,7 +1182,12 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         } else if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u;
             finishesHere = (measures && (flags & CoreMeasures) != 0u) || takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
             leaves();
-            if (measures && finishesHere && (flags & CoreMeasures) == 0u) flags = (flags & (1u << CoreLeftAt) - 1u) | (leftThere < 256u ? leftThere : 0u) << CoreLeftAt;
+            if (measures && finishesHere && (flags & CoreMeasures) == 0u && leftThere < 256u) {
+                // (remembered, or a turn that ends on that tick would come to it again and again)
+                flags = (flags & (1u << CoreLeftAt) - 1u) | CoreComes | leftThere << CoreLeftAt;
+                a.finishRefinements[slot] = {};
+                a.finishRefinements[slot].estimate.estimatedNs = until;
+            }
         }
         if constexpr (CoreRich && !CoreScripted) if (movers && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
             const GmVec3 &at = state.body.current.position;
@@ -1391,7 +1396,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // (no time was left to drive up to that tick once more: or it might never come to it)
     if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) {
         if (finishesHere && tickIndex == until) { if (!isMeasured()) takeFinish(); }   // (that goes on in the next launch)
-        else if (!finishesHere || tickIndex == firstTick) cold(coldUntil(until));   // (or it waits as any other, nearer to its finish now)
+        else if (!finishesHere || (tickIndex == firstTick && !(measures && (flags & CoreComes) != 0u))) cold(coldUntil(until));   // (or it waits as any other, nearer to its finish now)
     }
     if constexpr (CoreByTable) barren = __any_sync(Everyone, drove != 0u) ? 0u : barren + 1u;
     if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
