@@ -926,19 +926,20 @@ struct Search {
         SyncWarp();
     }
 #if defined(FOREVERVALIDATOR_CORE_MOVES)
-    // After Run: the surfaces of moving blocks, for the cars that are near one (goes). Each thread walks through their meshes as the present way does (cd::ShapeMesh), all meet at the exact collision.
+    // After Run: the surfaces of moving blocks, for the cars that are near one (which: 1 those that are no triggers, 2 the triggers, 3 both, 0 none: MeetsMover). Each thread walks through their meshes as the present way does (cd::ShapeMesh), all meet at the exact collision.
     template <bool Kinds>
-    __device__ __forceinline__ void RunMoved(const Moved &all, std::uint32_t row, bool goes) {
+    __device__ __forceinline__ void RunMoved(const Moved &all, std::uint32_t row, std::uint32_t which) {
+        if (which == 0u) row = 0u;   // (a thread that is not asked is at any time at all, and reads the first place all the same)
         const MoverBox *const boxes = all.boxes + (static_cast<std::size_t>(row) + 1u) * all.boxCount;   // (the first ones are of all of their ways)
         const CudaSceneSurfacePlace *const places = all.places + static_cast<std::size_t>(row) * all.surfaceCount;
         const CudaSceneMeshCell *const cells = cd::SceneSection<CudaSceneMeshCell>(packed, packed->meshCells);
         const GmVec3 at = {b.place[lane].x, b.place[lane].y, b.place[lane].z};
         MovedSurface its = cd::ReadScene(all.surfaces);   // (a thread without work asks for a triangle of the first one)
-        Named named{its.surface, its.firstCell};
+        struct { std::uint32_t surface, cell, shape; } named{its.surface, its.firstCell, 0u};
         const CudaSceneSurfacePlace *where = places;
         GmBoxAligned box{};
-        std::uint32_t next = 0u, one = 0u, hotShape = 7u, cell = 0u, cellCount = 0u, last = NoList;
-        bool meets = false;
+        std::uint32_t next = 0u, one = 0u, shapes = 0u, cell = 0u, cellCount = 0u, last = NoList;   // (shapes: how many of the eight are still to come on this surface)
+        bool meets = false, goes = which != 0u;
         for (;;) {
             bool found = false;
             while (goes && !found) {
@@ -947,10 +948,11 @@ struct Search {
                     if (!cd::BoundsIntersect(box, entry.bounds)) { cell += entry.subtreeEntryCount; continue; }
                     found = entry.hasTriangle != 0u;
                     named.cell = its.firstCell + cell++;
-                } else if (hotShape < 7u) {   // the next shape on this surface
-                    ++hotShape;
+                } else if (shapes != 0u) {   // the next shape on this surface
+                    const std::uint32_t hotShape = 8u - shapes--;
                     const Car &own = CarOf<Kinds>(lane);
                     if (!(own.hot.y[hotShape] < 9.0e4f)) continue;   // (ShapeThere)
+                    named.shape = hotShape;
                     const std::uint32_t s = own.hot.shape[hotShape];
                     const Shape &shape = own.shape[s];
                     const GmIso4 toMesh = cd::Compose(ShapeWorld<Kinds>(lane, shape, s), cd::ReadScene(where).worldToLocal);
@@ -959,8 +961,9 @@ struct Search {
                 } else if (next < all.surfaceCount) {   // the next surface
                     one = next++;
                     its = cd::ReadScene(all.surfaces + one);
-                    if (its.box != last) {
-                        last = its.box;
+                    if (((its.box & MovedTrigger) != 0u ? which >> 1u : which & 1u) == 0u) continue;
+                    if ((its.box & ~MovedTrigger) != last) {
+                        last = its.box & ~MovedTrigger;
                         const MoverBox around = cd::ReadScene(boxes + last);
                         meets = !(fabsf(at.x - around.center[0]) > around.half[0] + all.reach || fabsf(at.y - around.center[1]) > around.half[1] + all.reach || fabsf(at.z - around.center[2]) > around.half[2] + all.reach);
                     }
@@ -970,14 +973,14 @@ struct Search {
                     const GmBoxAligned whole = cd::ReadScene(cells + its.firstCell).bounds;
                     if (fabsf(there.x - whole.center.x) > whole.halfExtents.x + all.reach || fabsf(there.y - whole.center.y) > whole.halfExtents.y + all.reach || fabsf(there.z - whole.center.z) > whole.halfExtents.z + all.reach) continue;
                     named.surface = its.surface;
-                    hotShape = NoList;   // (+ 1: the first shape)
+                    shapes = 8u;
                     cell = cellCount = 0u;
                 } else {
                     goes = false;
                 }
             }
             if (!__any_sync(0xffffffffu, found)) break;
-            Exact<Kinds, true>(0u, found ? 32u : 0u, lane, found ? hotShape : 0u, named, where);
+            Exact<Kinds, true>(0u, found ? 32u : 0u, lane, named.shape, Named{named.surface, named.cell}, where);
         }
         SyncWarp();
     }
@@ -1023,9 +1026,20 @@ struct Search {
     }
 };
 
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+// Search::RunMoved for a warp that is at its contacts: 'touches' is how many it has, and it says how many it has then. (Out of line, once for all who ask: few warps are near a moving block.)
+template <typename = void>
+__device__ __noinline__ std::uint32_t MovedContacts(const CudaPackedSceneHeader *packed, const Car &car, const AnyShapes *any, const Kind *kinds, const Scene parts, Block &b, Back *back, std::uint32_t lane, std::uint32_t touches, const Moved moved, std::uint32_t row, std::uint32_t which) {
+    Search search{packed, car, parts, b, back, lane, (1u << lane) - 1u, touches};
+    search.any = any;
+    search.kinds = kinds;
+    if (kinds != nullptr) search.template RunMoved<true>(moved, row, which); else search.template RunMoved<false>(moved, row, which);
+    return search.touches;
+}
+#endif
 // The same where the cars differ in their shapes. (Out of line: the usual way does not pay for it.)
 template <typename = void>
-__device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const Car &car, const Kind *kinds, const Scene parts, Block &b, Back *back, std::uint32_t lane, std::uint32_t kind, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper, [[maybe_unused]] const Moved *moved = nullptr, [[maybe_unused]] std::uint32_t row = 0u, [[maybe_unused]] bool near = false) {
+__device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const Car &car, const Kind *kinds, const Scene parts, Block &b, Back *back, std::uint32_t lane, std::uint32_t kind, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper, [[maybe_unused]] const Moved *moved = nullptr, [[maybe_unused]] std::uint32_t row = 0u, [[maybe_unused]] std::uint32_t which = 0u) {
     Search search{packed, car, parts, b, back, lane, (1u << lane) - 1u};
     search.kinds = kinds;
     if constexpr (StepWarps != 1u) search.Alone();
@@ -1033,7 +1047,7 @@ __device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const
     SyncWarp();
     search.template Run<true>(mine, turn, pose, wheelY, lower, upper);
 #if defined(FOREVERVALIDATOR_CORE_MOVES)
-    if (moved != nullptr) search.template RunMoved<true>(*moved, row, near);
+    if (moved != nullptr) return MovedContacts(packed, car, nullptr, kinds, parts, b, back, lane, search.touches, *moved, row, which) <= MostContacts;
 #endif
     return search.room;
 }

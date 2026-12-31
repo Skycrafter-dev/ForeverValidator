@@ -418,6 +418,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::MoverBox> coreMovers;   // (with blocks that move)
     DeviceAllocation<nearlist::MovedSurface> coreMovedSurfaces;   // (their surfaces, and where they are at each clock: where the core touches them itself)
     DeviceAllocation<CudaSceneSurfacePlace> coreMovedPlaces;
+    bool coreMovedTriggers = false;
     bool MoversLeave() const { return moverBoxes != 0u && coreMovedPlaces.Get() == nullptr; }   // (cars near them are the present kernel's)
     float moverReach = 0.0f;
     std::uint32_t moverBoxes = 0u, moverFirstMs = 0u, moverStepMs = 1u, moverRows = 0u;
@@ -647,6 +648,7 @@ struct CudaSearchExecutor::Impl {
             // (some 100 bytes for each surface at each tick; without them cars near a moving block are the present kernel's. Not on cards whose warps go in step, step.cuh)
             const std::vector<nearlist::MovedSurface> moved = nearlist::MovedSurfaces(scene.data(), built);
             const std::size_t places = moved.size() * rows.count;
+            coreMovedTriggers = std::any_of(moved.begin(), moved.end(), [](const nearlist::MovedSurface &one) { return (one.box & nearlist::MovedTrigger) != 0u; });
             const bool there = places != 0u && places * sizeof(CudaSceneSurfacePlace) <= std::size_t{64u} << 20u && coreMovedSurfaces.Allocate(moved.size()) && coreMovedPlaces.Allocate(places) &&
                     cudaMemcpy(coreMovedSurfaces.Get(), moved.data(), coreMovedSurfaces.Bytes(), cudaMemcpyHostToDevice) == cudaSuccess &&
                     PlaceMovedSurfaces(configuration.deviceScene, coreMovedSurfaces.Get(), static_cast<std::uint32_t>(moved.size()), rows.firstMs, rows.stepMs, rows.count, coreMovedPlaces.Get()) == cudaSuccess &&
@@ -2216,6 +2218,7 @@ struct CudaSearchExecutor::Impl {
         a.movedSurfaces = coreMovedSurfaces.Get();
         a.movedPlaces = coreMovedPlaces.Get();
         a.movedCount = static_cast<std::uint32_t>(coreMovedSurfaces.Count());
+        a.movedTriggers = coreMovedTriggers;
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
 #if FOREVERVALIDATOR_CORE_MAP
