@@ -10038,7 +10038,7 @@ struct CudaSearchExecutor::Impl {
     // large map). The first is small, and each goes by the time of the one before it.
     template <typename Launch>
     void ForFinishes(std::uint32_t candidateCount, const Launch &launch) {
-        std::uint32_t atOnce = Sliced() ? 1024u : candidateCount;
+        std::uint32_t atOnce = Sliced() ? 512u : candidateCount;   // (2,048 took up to 100 ms on a RX 9070 XT)
         for (std::uint32_t first = 0u; first < candidateCount;) {
             const std::uint32_t end = first + std::min(atOnce, candidateCount - first);
             launch(first, end);
