@@ -917,6 +917,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         if ((flags & CoreMeasures) == 0u) {
             firstTick = tickIndex;
             flags = (flags & ~CoreComes) | CoreMeasures;
+            car.measures = 1u;
             its[FlagsAt] = flags;
             a.finishRefinements[slot] = {};
         }
@@ -1008,6 +1009,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
 #endif
         car.has = true;
+        car.measures = measures && (flags & CoreMeasures) != 0u;
         if (measures && (flags & (CoreMeasures | CoreComes)) != 0u) { until = (flags & CoreMeasures) != 0u ? tickIndex : static_cast<std::uint32_t>(a.finishRefinements[slot].estimate.estimatedNs); finishesHere = true; }
         if (!stateBool(rest + 2u, offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && car.raceCompleted)) cold(tickIndex);
     };
@@ -1143,7 +1145,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     }
                     if constexpr (CoreScripted) progressBefore = ProgressOf(state);
                     car.Begin(configuration, tick);
-                    if (measures && (flags & CoreMeasures) != 0u) {
+                    if (car.measures != 0u) {
                         const std::uint32_t whole = car.left - (flags >> CoreLeftAt);
                         const FinishTry next = MeasureFinish(passed, slot, tick.timeMs, whole, car.split, flags >> CoreLeftAt == 1u ? car.remaining : car.split, false, false);
                         car.left = 0u;
@@ -1166,9 +1168,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const CoreLook<decltype(car)> look{observer, judged, car, looksLater ? &later : nullptr};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         bool gone = car.goes && !car.has;
-        const std::uint32_t leftThere = car.why >> 8u;
-        car.why &= 255u;
-        const bool measuring = measures && (flags & CoreMeasures) != 0u && car.goes;
+        std::uint32_t leftThere = 0u;
+        if (gone) { leftThere = car.why >> 8u; car.why &= 255u; }
+        const bool measuring = car.measures != 0u && car.goes;
         if (measuring && (gone ? car.why == cuda::core::EventHere : car.left == 0u)) {
             const FinishTry next = MeasureFinish(passed, slot, 0u, 0u, 0.0f, 0.0f, true, gone);
             car.has = true;
@@ -1178,9 +1180,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             takeFinish();   // (the present kernel measures it)
             gone = false;
         } else if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u;
-            finishesHere = (measures && (flags & CoreMeasures) != 0u) || takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
+            finishesHere = car.measures != 0u || takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
             leaves();
-            if (measures && finishesHere && (flags & CoreMeasures) == 0u && leftThere < 256u) {
+            if (measures && finishesHere && car.measures == 0u && leftThere < 256u) {
                 // (remembered, or a turn that ends on that tick would come to it again and again)
                 flags = (flags & (1u << CoreLeftAt) - 1u) | CoreComes | leftThere << CoreLeftAt;
                 a.finishRefinements[slot] = {};

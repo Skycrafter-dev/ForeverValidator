@@ -94,6 +94,7 @@ struct Lane {
     std::uint32_t evaluatorReported : 1 = 0u;
     std::uint32_t raceCompleted : 1 = 0u;
     std::uint32_t targetDone : 1 = 0u;
+    std::uint32_t measures : 1 = 0u;          // the time of its finish, which is in this tick, is being measured
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
