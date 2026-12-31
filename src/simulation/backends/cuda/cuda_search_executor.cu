@@ -282,7 +282,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<CudaCandidatePhysicsState> finishCheckpointStates;
     DeviceAllocation<std::uint32_t> finishCheckpointTicks;
     DeviceAllocation<unsigned long long> finishBests;
-    DeviceAllocation<std::uint32_t> finishesLeft;   // (whether a launch has left any)
+    DeviceAllocation<std::uint32_t> finishesLeft;   // (whether a launch has left any, and when it began)
     DeviceAllocation<std::uint32_t> randomStateWords;
     DeviceAllocation<CudaSearchInputEvent> candidateEvents;
     DeviceAllocation<std::uint32_t> compactInputIndices;
@@ -1939,10 +1939,10 @@ struct CudaSearchExecutor::Impl {
     // 50 ms on a very large map), and the next one goes on with what it has left. How many a launch can take at a time is known only by trying:
     // the first are few, and each goes by the time of the one before it.
     template <typename Launch>
-    void ForFinishes(std::uint32_t candidateCount, std::uint32_t blocks, const Launch &launch) {
+    void ForFinishes(std::uint32_t candidateCount, const Launch &launch) {
         SliceLimits limits;
         if (Sliced()) {
-            limits = Limits(blocks);
+            limits = Limits(1u);   // (all blocks go by the first one's beginning)
             if (limits.time != 0u) limits.time = std::max<std::uint64_t>(limits.time * 6u / 10u, 1u);
         }
         std::uint32_t atOnce = Sliced() ? 512u : candidateCount;   // (2,048 took up to 100 ms on a RX 9070 XT)
@@ -3241,8 +3241,7 @@ struct CudaSearchExecutor::Impl {
         if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::FinishTime) {
             const auto refine = SearchKernelAs<FinishRefinement>(Scripted() ? CudaScriptFinishKernel(eightOrderedEllipsoids) : CudaSearchFinishKernel(eightOrderedEllipsoids));
-                ForFinishes(slotCount, (scratchLanes - 1u) / SimulationBlockSize + 1u,
-                            [&](std::uint32_t first, std::uint32_t end, const SliceLimits &limits, bool resumed) {
+                ForFinishes(slotCount, [&](std::uint32_t first, std::uint32_t end, const SliceLimits &limits, bool resumed) {
                 cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
                          SimulationBlockSize>>>(
@@ -4498,7 +4497,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
             !impl->finishBests.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? cuda::finish::EarlierFinishes::Groups : 0u) ||
-            !impl->finishesLeft.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? 1u : 0u) ||
+            !impl->finishesLeft.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? 2u : 0u) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
                                     CudaSearchEvaluatorKind::FinishTime
