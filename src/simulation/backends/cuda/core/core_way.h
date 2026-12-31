@@ -39,6 +39,7 @@ public:
     // nothing; the samples of a round, and with how little of the lists' speed one round is enough to give it up. With batches of one launch or two,
     // which never fill a round, the table stays after so many.
     static constexpr double Soon = 200.0, Lost = 0.4;
+    static constexpr std::uint32_t ShortRounds = 4u;   // (on an RX 9070 XT Stadium's first rounds said 0.86 and 0.83, or 0.65 and 1.1, and the later ones 1.15 to 1.2)
     static constexpr std::uint32_t Warm = 8u, FewSamples = 4u, FewBatches = 24u;
 
     explicit CoreWay(double first = First, bool likely = false) : next_(likely ? std::min(first, Soon) : first), likely_(likely) {}
@@ -141,11 +142,10 @@ private:
         const bool rises = ratio > Rises * best;
         rounds_.push_back(ratio);
         const std::size_t count = rounds_.size();
-        if (likely_) {   // (one round, and a second where that spoke against the table)
-            if (count == 1u && ratio >= Lost && ratio < Worth) return;
-            gain_ = count == 1u || rises ? ratio : 0.5 * (ratio + rounds_[0]);
-            if (gain_ >= Keeps) { phase_ = Phase::Table; low_ = 0u; }
-            else ToLists();
+        if (likely_) {   // (one round, and more where that spoke against the table: its first launches, with blocks that are still being made, look slow)
+            const double now = count == 1u || rises ? ratio : 0.5 * (ratio + rounds_[count - 2u]);
+            if (now >= (count == 1u ? Worth : Keeps)) { gain_ = now; phase_ = Phase::Table; low_ = 0u; }
+            else if (ratio < Lost || (count >= ShortRounds && !(rises && count < 2u * ShortRounds))) { gain_ = now; ToLists(); }
             return;
         }
         if (count >= 2u && ratio < Hopeless && ratio < 1.25 * best) { gain_ = ratio; ToLists(); return; }
