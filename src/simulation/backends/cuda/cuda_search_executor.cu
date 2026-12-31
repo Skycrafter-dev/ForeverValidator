@@ -633,10 +633,6 @@ public:
     static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
     const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
 
-    // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
-    // a kernel that never gets further must not hold the search for ever.
-    std::uint32_t mostStalls = UINT32_MAX;
-
 private:
     static constexpr std::uint32_t kDepth = 2u;
     struct Slice {
