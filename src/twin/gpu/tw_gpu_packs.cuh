@@ -22,7 +22,7 @@ struct CarPacks::Dev {
 };
 
 struct CollisionPacks::Dev {
-    DevBuffer qnodes, rankBox, rank, plane, iso, verts, outRec, stats, normals;
+    DevBuffer qnodes, rankBox, rank, plane, iso, verts, outRec, stats, normals, slots;
     dev::DevWorld w{};
     std::size_t bytes = 0;
 };

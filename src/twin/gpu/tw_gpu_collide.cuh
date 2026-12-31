@@ -62,6 +62,8 @@ struct DevWorld {
     std::uint32_t root;
     unsigned long long *stats;   // TW_GPU_DETECT_STATS: per-warp counters of the tick's calls (DetectAt), null otherwise
     int repeat;                  // TW_GPU_DETECT_REPEAT (measurement): each tick's detection runs this many times (1)
+    const std::uint32_t *slots = nullptr;   // HostWorld::slots: not null, DetectDense walks the tree at triRoot
+    std::uint32_t triRoot = 0u;
 };
 
 // One world's packs on the device.
@@ -861,6 +863,84 @@ __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const f
             if (more && nc + 16 + 2 > kMaxCand) {   // no room for another leaf: the rest is lost (the output is not the CPU's)
                 ++lost;
                 break;
+            }
+        }
+    }
+    ShapesOut<kCount, kSpheres, kHang>(w, car, carIso, absorb, cand, nc, shapes, lost, out, cnt);
+}
+
+// The detection on a map whose ranks' runs lie badly in space (DevWorld::slots): DetectT with the walk over HostWorld::triRoot's
+// tree instead. A leaf's hits are places in slots, their ranks in no order, so each is tested at once against the shapes' boxes and
+// planes (DetectT's phase 2, the same tests: the same candidates) and put into its place among the candidates. A turn of the one
+// loop tests a hit, or looks at a node when none is left: lanes at different leaves work side by side. Separate, so that the other
+// maps' code stays as it is.
+template <bool kCount, bool kSpheres = false, Hang kHang = Hang::None>
+__device__ __noinline__ void DetectDense(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out,
+                                         DetectCount *cnt) {
+    const I3 carIso{L::M3<float>{{V3{R.c0.x, R.c0.y, R.c0.z}, V3{R.c1.x, R.c1.y, R.c1.z}, V3{R.c2.x, R.c2.y, R.c2.z}}}, V3{pos[0], pos[1], pos[2]}};
+    alignas(16) std::uint32_t cand[kMaxCand];   // rank << 8 | shapes, ranks increasing
+    int nc = 0;
+    unsigned shapes = 0u;
+    std::uint32_t lost = 0u;
+    {
+        Box box[8], u;
+        bool ok = true;
+        for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<true>(car, k, ShapePose<kHang>(car, carIso, absorb, k), ok);
+        if (!ok)
+            for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<false>(car, k, ShapePose<kHang>(car, carIso, absorb, k), ok);
+        u = box[0];
+        for (int k = 1; k < 8; ++k)
+            for (int a = 0; a < 3; ++a) {
+                u.lo[a] = L::Select(box[k].lo[a] < u.lo[a], box[k].lo[a], u.lo[a]);
+                u.hi[a] = L::Select(u.hi[a] < box[k].hi[a], box[k].hi[a], u.hi[a]);
+            }
+        const float mPlane = 0.02f + 2e-5f * ((fmaxf(fabsf(u.lo[0]), fabsf(u.hi[0])) + fmaxf(fabsf(u.lo[1]), fabsf(u.hi[1]))) +
+                                              fmaxf(fabsf(u.lo[2]), fabsf(u.hi[2])));
+        std::uint32_t stack[kStack];   // HostWorld::triRoot's walk never needs more (BuildTriangleTree)
+        int sp = 0;
+        std::uint32_t node = w.triRoot, at = 0u;
+        unsigned hits = 0u;
+        bool more = true;
+        while (more | (hits != 0u)) {
+            if (hits == 0u) {
+                std::uint32_t first;
+                bool leaf;
+                unsigned mk = QuantMask(w.qnodes[node], u, &first, &leaf);
+                if constexpr (kCount) { ++cnt->nodes; cnt->childTests += 16u; }
+                if (leaf) {
+                    at = first;
+                    hits = mk;
+                    if constexpr (kCount) cnt->leafHits += __popc(mk);
+                    mk = 0u;
+                }
+                if (mk != 0u) {
+                    node = first + static_cast<std::uint32_t>(__ffs(mk) - 1);
+                    for (mk &= mk - 1u; mk != 0u; mk &= ~(1u << (31 - __clz(mk)))) stack[sp++] = first + static_cast<std::uint32_t>(31 - __clz(mk));
+                } else if (sp == 0) {
+                    more = false;
+                } else {
+                    node = stack[--sp];
+                }
+            }
+            if (hits != 0u) {
+                const std::uint32_t r = __ldg(w.slots + at + static_cast<std::uint32_t>(__ffs(hits) - 1));
+                hits &= hits - 1u;
+                const float4 *bp = reinterpret_cast<const float4 *>(w.rankBox + r);
+                const float4 b0 = __ldg(bp), b1 = __ldg(bp + 1);
+                const float4 pl = __ldg(reinterpret_cast<const float4 *>(w.rankN + r));
+                unsigned sm = OverlapMask8(b0, b1, box);
+                if ((sm != 0u) & !UnionFront(pl, u, mPlane)) {
+                    if constexpr (kCount) { cnt->boxPairs += __popc(sm); ++cnt->cands; }
+                    sm &= BoxPlaneMask(pl, box, mPlane, carIso, car);
+                    if (sm != 0u) {
+                        if (nc == kMaxCand) { lost = 1u; break; }
+                        shapes |= sm;
+                        const std::uint32_t entry = r << 8 | sm;
+                        int i = nc++;
+                        for (; i > 0 && cand[i - 1] > entry; --i) cand[i] = cand[i - 1];
+                        cand[i] = entry;
+                    }
+                }
             }
         }
     }
