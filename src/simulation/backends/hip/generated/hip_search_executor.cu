@@ -2494,11 +2494,13 @@ __device__ bool SegmentEntry(
     return true;
 }
 
+// No default values: an expression's stack of them would be written whole
+// before each evaluation.
 struct DeviceConditionValue {
-    double x = 0.0;
-    double y = 0.0;
-    double z = 0.0;
-    bool vector = false;
+    double x;
+    double y;
+    double z;
+    bool vector;
 };
 
 __device__ double ConditionLength(const GmVec3 &value) {
@@ -2573,8 +2575,6 @@ __device__ DeviceConditionValue ConditionSource(
     const CHmsDyna::CHmsStateDyna &previous = state.body.temporary;
     // From the body, as the previous tick's: the vehicle's frame history
     // held 0 (car.localvel read 0 everywhere).
-    const GmVec3 currentLocal = ConditionLocalSpeed(current);
-    const GmVec3 previousLocal = ConditionLocalSpeed(previous);
     const auto vector = [](const GmVec3 &value) {
         return DeviceConditionValue{value.x, value.y, value.z, true};
     };
@@ -2583,8 +2583,8 @@ __device__ DeviceConditionValue ConditionSource(
     case HipSearchConditionValue::PreviousPosition: return vector(previous.position);
     case HipSearchConditionValue::Velocity: return vector(current.linearSpeed);
     case HipSearchConditionValue::PreviousVelocity: return vector(previous.linearSpeed);
-    case HipSearchConditionValue::LocalVelocity: return vector(currentLocal);
-    case HipSearchConditionValue::PreviousLocalVelocity: return vector(previousLocal);
+    case HipSearchConditionValue::LocalVelocity: return vector(ConditionLocalSpeed(current));
+    case HipSearchConditionValue::PreviousLocalVelocity: return vector(ConditionLocalSpeed(previous));
     case HipSearchConditionValue::AngularVelocity: return vector(current.angularSpeed);
     case HipSearchConditionValue::PreviousAngularVelocity: return vector(previous.angularSpeed);
     case HipSearchConditionValue::BodyAngularVelocity:
@@ -2601,8 +2601,8 @@ __device__ DeviceConditionValue ConditionSource(
     case HipSearchConditionValue::PreviousRoll: return {ConditionAngles(previous.rotationQuat).z};
     case HipSearchConditionValue::Speed: return {ConditionLength(current.linearSpeed)};
     case HipSearchConditionValue::PreviousSpeed: return {ConditionLength(previous.linearSpeed)};
-    case HipSearchConditionValue::LocalSpeed: return {ConditionLength(currentLocal)};
-    case HipSearchConditionValue::PreviousLocalSpeed: return {ConditionLength(previousLocal)};
+    case HipSearchConditionValue::LocalSpeed: return {ConditionLength(ConditionLocalSpeed(current))};
+    case HipSearchConditionValue::PreviousLocalSpeed: return {ConditionLength(ConditionLocalSpeed(previous))};
     case HipSearchConditionValue::FreeWheeling: return {state.vehicle.controls.forcedLowSpeedFriction ? 1.0 : 0.0};
     case HipSearchConditionValue::LateralContact: return {state.vehicle.contacts.lateralSlowDownContactActive ? 1.0 : 0.0};
     case HipSearchConditionValue::Sliding: {
@@ -11340,7 +11340,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         if (preparedConfiguration.incumbent) {
             const HipSearchIncumbent &incumbent =
                     *preparedConfiguration.incumbent;
-            DeviceSample sample;
+            DeviceSample sample{};
             sample.score = incumbent.score;
             sample.timeMs = incumbent.timeMs;
             sample.detail0 = incumbent.detail0;
