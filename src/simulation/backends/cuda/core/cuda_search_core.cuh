@@ -436,56 +436,69 @@ __device__ __noinline__ void CopyHistory(const CoreArguments a, std::uint32_t sl
     for (std::uint32_t i = 0u; i < a.temporalStride / 2u; ++i) to[i] = from[i];
 }
 
-// A history without values (ticks_at_least and first only) is a few words: it stays with the car while it drives, and the card's own memory has it as it was when
-// the car's record was written.
-constexpr std::uint32_t ShortHistoryWords = static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(0u) / sizeof(std::uint64_t));
-struct alignas(16) ShortHistory { std::uint64_t words[(ShortHistoryWords + 1u) / 2u * 2u]; };
-template <bool Saving>
-__device__ __forceinline__ void MoveShortHistory(std::uint64_t *record, ShortHistory &here) {
-    static_assert(ShortHistoryWords % 2u == 1u);
-    constexpr std::uint32_t Quads = ShortHistoryWords / 2u;
-    auto *const fours = reinterpret_cast<uint4 *>(record);
-    if constexpr (Saving) {
+// A history with few values stays with the car while it drives, and the card's own memory has it as it was when the car's record was written. (Read and written there on
+// every tick it cost an RTX 5060 as much as half a tick of the car.)
+constexpr std::uint32_t HistoryHeadWords = static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(0u) / sizeof(std::uint64_t)), HistoryValueWords = experimental::kTemporalScalarSamples,
+                        ShortHistoryValues = 3u, ShortHistoryWords = HistoryHeadWords + ShortHistoryValues * HistoryValueWords;
+static_assert(HistoryHeadWords % 2u == 1u && ShortHistoryWords * sizeof(std::uint64_t) == experimental::TemporalHistory::Bytes(ShortHistoryValues));
+struct alignas(16) ShortHistory { std::uint64_t words[ShortHistoryWords + 1u]; };
+template <bool Saving, std::uint32_t Quads>
+__device__ __forceinline__ void MoveHistoryQuads(uint4 *record, std::uint64_t *here) {
+    uint4 v[Quads];   // (all of them under way at once)
 #pragma unroll
-        for (std::uint32_t q = 0u; q < Quads; ++q) { uint4 v; memcpy(&v, here.words + 2u * q, sizeof v); fours[q] = v; }
-        record[ShortHistoryWords - 1u] = here.words[ShortHistoryWords - 1u];
-    } else {
-        uint4 v[Quads];   // (all of them under way at once)
+    for (std::uint32_t q = 0u; q < Quads; ++q) if (Saving) memcpy(&v[q], here + 2u * q, sizeof v[q]); else v[q] = record[q];
 #pragma unroll
-        for (std::uint32_t q = 0u; q < Quads; ++q) v[q] = fours[q];
-        const std::uint64_t last = record[ShortHistoryWords - 1u];
-#pragma unroll
-        for (std::uint32_t q = 0u; q < Quads; ++q) memcpy(here.words + 2u * q, &v[q], sizeof v[q]);
-        here.words[ShortHistoryWords - 1u] = last;
-    }
+    for (std::uint32_t q = 0u; q < Quads; ++q) if (Saving) record[q] = v[q]; else memcpy(here + 2u * q, &v[q], sizeof v[q]);
 }
-// Whether a program is no more than the car's speed against a number, and then its answer: what most reads of the latest ticks ask, on every tick.
-__device__ __forceinline__ bool SpeedAgainstNumber(const CudaSearchConditionInstruction *body, std::uint32_t count, const CudaCandidatePhysicsState &state, bool *holds) {
-    if (count != 3u || body[0].opcode != CudaSearchConditionOpcode::Scalar || body[0].value != CudaSearchConditionValue::Speed || body[1].opcode != CudaSearchConditionOpcode::Constant) return false;
-    const double speed = ConditionLength(state.body.current.linearSpeed), number = body[1].x;
-    if (!isfinite(speed)) return false;
+template <bool Saving>
+__device__ __noinline__ void MoveShortHistory(std::uint64_t *record, ShortHistory &here, std::uint32_t values) {
+    auto *const fours = reinterpret_cast<uint4 *>(record);
+    MoveHistoryQuads<Saving, HistoryHeadWords / 2u>(fours, here.words);
+    // (the values' last word is alone, as the head's is without any)
+    for (std::uint32_t q = HistoryHeadWords / 2u, end = q + values * (HistoryValueWords / 2u); q < end; q += 8u) MoveHistoryQuads<Saving, 8u>(fours + q, here.words + 2u * q);
+    const std::uint32_t last = HistoryHeadWords + values * HistoryValueWords - 1u;
+    if constexpr (Saving) record[last] = here.words[last]; else here.words[last] = record[last];
+}
+// What most reads of the latest ticks ask on every tick goes without the interpreter: a speed of the car's, alone or against a number.
+__device__ __forceinline__ bool SpeedAlone(const CudaSearchConditionInstruction &use, const CudaCandidatePhysicsState &state, double *speed) {
+    if (use.opcode != CudaSearchConditionOpcode::Scalar) return false;
+    if (use.value == CudaSearchConditionValue::Speed) *speed = ConditionLength(state.body.current.linearSpeed);
+    else if (use.value == CudaSearchConditionValue::LocalSpeed) *speed = ConditionLength(ConditionLocalSpeed(state.body.current));
+    else return false;
+    return isfinite(*speed);
+}
+__device__ __forceinline__ bool ShortExpression(const CudaSearchConditionInstruction *body, std::uint32_t count, const CudaCandidatePhysicsState &state, double *value) {
+    if ((count != 1u && count != 3u) || (count == 3u && body[1].opcode != CudaSearchConditionOpcode::Constant) || !SpeedAlone(body[0], state, value)) return false;
+    if (count == 1u) return true;
+    const double speed = *value, number = body[1].x;
     switch (body[2].opcode) {
-    case CudaSearchConditionOpcode::Greater: *holds = speed > number; return true;
-    case CudaSearchConditionOpcode::Less: *holds = speed < number; return true;
-    case CudaSearchConditionOpcode::GreaterOrEqual: *holds = speed >= number; return true;
-    case CudaSearchConditionOpcode::LessOrEqual: *holds = speed <= number; return true;
+    case CudaSearchConditionOpcode::Greater: *value = speed > number ? 1.0 : 0.0; return true;
+    case CudaSearchConditionOpcode::Less: *value = speed < number ? 1.0 : 0.0; return true;
+    case CudaSearchConditionOpcode::GreaterOrEqual: *value = speed >= number ? 1.0 : 0.0; return true;
+    case CudaSearchConditionOpcode::LessOrEqual: *value = speed <= number ? 1.0 : 0.0; return true;
     default: return false;
     }
 }
+// AdvanceTemporalHistory for a history that is with the car.
 __device__ __noinline__ void AdvanceShortHistory(
         const CudaSearchEvaluatorConfiguration &evaluator, const CudaSearchConditionInstruction *condition, const CudaCandidatePhysicsState &state, std::int64_t publicTime,
-        std::uint32_t tickDurationMs, const double *previous, std::int64_t stuntPoints, experimental::TemporalHistory &history) {
+        std::uint32_t tickDurationMs, bool observeTarget, const double *previous, std::int64_t stuntPoints, experimental::TemporalHistory &history) {
     history.ticks.Begin(publicTime, tickDurationMs, evaluator.temporalPredicateCount);
-    for (std::uint32_t i = 0u; i < evaluator.temporalConditionReads; ++i) {
-        const auto &instruction = condition[evaluator.temporalReads[i]];
-        const auto slot = static_cast<std::uint32_t>(instruction.value);
-        bool holds = false, valid = true;
-        if (!SpeedAgainstNumber(&instruction + 1, static_cast<std::uint32_t>(instruction.z), state, &holds)) {
-            const auto sample = EvaluateExpression(&instruction + 1, static_cast<std::uint32_t>(instruction.z), state, 0u, 0.0, 0.0, 0.0, static_cast<double>(publicTime), previous, &evaluator, stuntPoints, &history);
+    if (evaluator.temporalScalarCount != 0u) history.scalars.Begin(publicTime, tickDurationMs, evaluator.temporalScalarCount);
+    const std::uint32_t ofCondition = evaluator.temporalConditionReads, count = ofCondition + (observeTarget ? evaluator.temporalScriptedReads : 0u);
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        const auto &instruction = (i < ofCondition ? condition : evaluator.scriptedInstructions)[evaluator.temporalReads[i]];
+        const auto slot = static_cast<std::uint32_t>(instruction.value), length = static_cast<std::uint32_t>(instruction.z);
+        double value = 0.0;
+        bool valid = true;
+        if (!ShortExpression(&instruction + 1, length, state, &value)) {
+            const auto sample = EvaluateExpression(&instruction + 1, length, state, 0u, 0.0, 0.0, 0.0, static_cast<double>(publicTime), previous, &evaluator, stuntPoints, &history);
             valid = sample.valid;
-            holds = sample.valid && sample.value != 0.0;
+            value = sample.value;
         }
-        if (instruction.opcode == CudaSearchConditionOpcode::TicksAtLeast) history.ticks.Record(slot, valid, holds); else history.ticks.RecordFirst(slot, holds);
+        if (instruction.opcode == CudaSearchConditionOpcode::TicksAtLeast) history.ticks.Record(slot, valid, valid && value != 0.0);
+        else if (instruction.opcode == CudaSearchConditionOpcode::FirstTick) history.ticks.RecordFirst(slot, valid && value != 0.0);
+        else history.scalars.Record(slot, valid, value);
     }
 }
 
@@ -870,7 +883,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // (and what only they read of the car as well)
     const bool copiesLast = rulesLast && !CoreScripted && windowCount == 0u && a.evaluator->previousValueCount == 0u && a.temporalWords == nullptr && !a.stunts;
     [[maybe_unused]] ShortHistory pastHere;
-    const bool shortPast = CoreJudges && a.temporalWords != nullptr && a.temporalStride == 2u * ShortHistoryWords && a.evaluator->temporalScriptedReads == 0u;
+    const bool shortPast = CoreJudges && a.temporalWords != nullptr && a.temporalStride <= 2u * ShortHistoryWords && scripted_lines::More(a.evaluator->scriptedObjectiveCount) == 0u;
+    const std::uint32_t pastValues = shortPast ? a.evaluator->temporalScalarCount : 0u;
     const auto pastOf = [&](std::uint32_t of) { return shortPast ? reinterpret_cast<experimental::TemporalHistory *>(pastHere.words) : HistoryOf(a, of); };
     const auto stateBool = [&](const std::uint32_t *of, std::size_t offset) { return (of[offset / 4u] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
     [[maybe_unused]] constexpr std::uint32_t FlagsAt = BestAt + ResumeWords<DeviceSample>() + ResumeWords<experimental::VelocityHold>() + 1u;
@@ -916,7 +930,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
         made += tickIndex - firstTick;
         MoveCoreState<true>(its, state);
-        if constexpr (CoreJudges) if (shortPast) MoveShortHistory<true>(reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot)), pastHere);
+        if constexpr (CoreJudges) if (shortPast) MoveShortHistory<true>(reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot)), pastHere, pastValues);
         words[static_cast<std::size_t>(CursorAt) * stride] = static_cast<std::uint32_t>(made);
         words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
         its[1] = tickIndex;
@@ -1067,7 +1081,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
         }
-        if constexpr (CoreJudges) if (shortPast) MoveShortHistory<false>(reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot)), pastHere); else if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
+        if constexpr (CoreJudges) if (shortPast) MoveShortHistory<false>(reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot)), pastHere, pastValues); else if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
         car.hasNextEvent = (flags & 1u) != 0u;
         car.evaluatorReported = (flags & 2u) != 0u;
@@ -1360,7 +1374,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 experimental::TemporalHistory *const history = a.temporalWords != nullptr ? pastOf(slot) : nullptr;
                 if (shortPast) {
-                    AdvanceShortHistory(*a.evaluator, a.condition, judged, publicTime, a.tickDurationMs, previousValues, stuntPoints, *history);
+                    AdvanceShortHistory(*a.evaluator, a.condition, judged, publicTime, a.tickDurationMs, !car.targetDone && publicTime >= a.evaluationStartTimeMs && publicTime <= evaluationEndTimeMs, previousValues, stuntPoints, *history);
                 } else if (history != nullptr) {
                     AdvanceTemporalHistory(*a.evaluator, a.condition, judged, publicTime, a.tickDurationMs, !car.targetDone && publicTime >= a.evaluationStartTimeMs && publicTime <= evaluationEndTimeMs,
                                            previousValues, stuntPoints, *history);
