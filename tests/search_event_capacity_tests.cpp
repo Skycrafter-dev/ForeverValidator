@@ -32,6 +32,18 @@ int main() {
     check(forevervalidator::simulation::GpuMemoryKeptFree(8 * gib, 3 * gib) == 3 * gib / 4 &&
                   forevervalidator::simulation::GpuMemoryKeptFree(8 * gib, 7 * gib) == forevervalidator::simulation::GpuMemoryKeptFree(8 * gib, UINT64_MAX),
           "a card that others leave alone: what a search leaves free has changed");
+    // (1.5 and 1 GB free on that card: the stacks of an RTX 5060's kernels, 30 x 2,048 threads, and then a session of some hundred MB)
+    using forevervalidator::simulation::GpuStackBytes;
+    using forevervalidator::simulation::GpuStacksLeaveRoom;
+    constexpr std::uint64_t mib = 1024ull * 1024, threads = 30ull * 2048;
+    check(GpuStackBytes(19408, threads) / mib == 852 && GpuStackBytes(28176, threads) / mib == 1238, "the stacks' memory is not what was measured (843 and 1,254 MiB)");
+    check(GpuAllocationFitsBudget(100 * mib, 290 * mib, 8 * gib, 290 * mib) && GpuAllocationFitsBudget(50 * mib, 143 * mib, 8 * gib, 143 * mib) &&
+                  !GpuAllocationFitsBudget(80 * mib, 143 * mib, 8 * gib, 143 * mib),
+          "a search waits for the memory that its own kernels' stacks take");
+    check(GpuStacksLeaveRoom(28176, 0, 18496, threads, 1544 * mib) && !GpuStacksLeaveRoom(28176, 0, 18496, threads, 1344 * mib) &&
+                  GpuStacksLeaveRoom(19408, 0, 18496, threads, 1008 * mib) && GpuStacksLeaveRoom(28176, 28176, 18496, threads, 0) &&
+                  !GpuStacksLeaveRoom(28176, 19408, 18496, threads, 500 * mib),
+          "the kernel with the large stack runs where it leaves too little memory, or not where there is enough");
 #if !defined(_WIN32)   // (Linux only: Windows has no such files, and refuses their names)
     {
         // the card's own count (amdgpu's sysfs files, by PCI bus id)

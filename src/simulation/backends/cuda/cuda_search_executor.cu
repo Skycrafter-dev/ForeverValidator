@@ -8542,6 +8542,13 @@ struct CudaSearchExecutor::Impl {
         if (CoreKernel() == nullptr || !CarOrderMayRun()) return refuse("no safe size of the scratch memory on this card");
         coreSmallBlocks = properties.major < 7;
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
+#if !defined(__HIP_PLATFORM_AMD__)
+        coreStack = coreKernelMetrics.localBytesPerThread;
+        cardThreads = static_cast<std::uint64_t>(properties.multiProcessorCount) * properties.maxThreadsPerMultiProcessor;
+        std::size_t unused = 0u, all = 0u;
+        if (cudaGetDevice(&coreDevice) == cudaSuccess && cudaMemGetInfo(&unused, &all) == cudaSuccess &&
+            !GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused)) return refuse("its stack leaves too little memory");
+#endif
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
@@ -9032,13 +9039,44 @@ struct CudaSearchExecutor::Impl {
         if (said != nullptr) return std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)));
         return moverBoxes != 0u ? SimulationBlockSize : FOREVERVALIDATOR_CORE_COLD_CARS;
     }
+#if !defined(__HIP_PLATFORM_AMD__)
+    // The largest stack that a launch of this process made the card's driver take (gpu_memory_budget.h), and the threads that the card can hold.
+    static std::atomic<std::uint64_t> &StackTaken(int device) {
+        static std::array<std::atomic<std::uint64_t>, 64u> taken{};
+        return taken[static_cast<std::size_t>(device) % taken.size()];
+    }
+    std::uint64_t coreStack = 0u, cardThreads = 0u;
+    int coreDevice = 0;
+    // The core's stack is larger than that of the kernel that drives the baseline: it is taken before that, by a launch without cars, so that
+    // the first batch is sized by what is left. Where the card has no room for it the session goes on without the core. (False: nor for that.)
+    bool TakeCoreStack() {
+        if (!usesCore || coreStack <= StackTaken(coreDevice).load()) return true;
+        CoreArguments a{};
+        a.evaluator = evaluator.Get();
+        a.candidateBestSamples = candidateBestSamples.Get();
+        cudaError_t error = cudaMemset(coreCold.Get(), 0, 8u * sizeof(std::uint32_t));
+        a.goesOn = coreCold.Get(); a.cold = a.goesOn + 1u; a.turns = a.goesOn + 2u; a.running = a.goesOn + 4u;
+        std::tuple<CoreArguments> arguments(a);
+        if (error == cudaSuccess) error = LaunchRuntimeKernelImpl(CoreKernel(), 1u, coreStep * CoreBlockSize, arguments, std::index_sequence_for<CoreArguments>{}, CoreSharedBytes(coreStep));
+        if (error == cudaSuccess) error = cudaDeviceSynchronize();
+        if (error == cudaSuccess) {
+            StackTaken(coreDevice) = coreStack;
+            return true;
+        }
+        static_cast<void>(cudaGetLastError());
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: its stack (%s)\n", cudaGetErrorString(error));
+        usesCore = false;
+        coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+        return ScratchLanes(configuration.maximumBatchSize) == scratchLanes || ResizeBatchCapacity(configuration.maximumBatchSize, nullptr, true);
+    }
+#endif
     // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
     // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts). With blocks that move whole batches may be its own (MoverWay):
     // all of the GPU, or as much as a third of the memory allows.
     void ShareScratch() {
         coreScratchShare = moverBoxes != 0u ? 1u : FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
         const std::size_t most = MemoryRoom() / (moverBoxes != 0u ? 3u : 8u);
-        while (coreScratchShare < 16u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > most) coreScratchShare *= 2u;
+        while (coreScratchShare < 256u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > most) coreScratchShare *= 2u;
     }
 #endif
 
@@ -12749,6 +12787,18 @@ CudaSearchBatchExecution CudaSearchExecutor::EvaluateBaseline(
                 : "CUDA baseline was already evaluated";
         return result;
     }
+#if FOREVERVALIDATOR_SEARCH_CORE
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (!impl_->TakeCoreStack()) {
+        CudaSearchBatchExecution result;
+        result.status = CudaSearchStatus::DeviceFailure;
+        result.diagnostic = std::string(kGpuMemoryShortfall) + "the stacks of the search's kernels leave none";
+        return result;
+    }
+#endif
+    // (a session made for the first attempts alone: the larger ones share what is left now)
+    if (impl_->usesCore && impl_->configuration.maximumBatchSize <= SimulationBlockSize) impl_->ShareScratch();
+#endif
     CudaSearchBatchExecution result =
             impl_->ExecuteFilled(0u, 1u, true, cancellationRequested, 1u);
     result.hostToDeviceBytes += impl_->initialUploadBytes;
