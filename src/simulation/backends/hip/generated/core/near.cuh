@@ -45,7 +45,7 @@ constexpr std::uint32_t MostRecords = 4096u, StackItems = NEAR_STACK, NoList = 0
 #endif
 #endif
 constexpr std::uint32_t MostHits = NEAR_HITS, MostPairs = NEAR_PAIRS;  // that are in the stages at once
-constexpr std::uint32_t MostContacts = 4096u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car
+constexpr std::uint32_t MostContacts = 1024u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car (at most 259 of a warp on eight kinds of maps: 4,096 took 90 MB more on an RTX 5060)
 // A row that the same launch has written: plain loads (cd::ReadScene's are for what stays the same during a launch).
 template <typename T>
 __device__ __forceinline__ T ReadBack(const T *from) {
