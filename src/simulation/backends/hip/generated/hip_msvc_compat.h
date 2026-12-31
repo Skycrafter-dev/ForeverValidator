@@ -12,6 +12,11 @@
 #include <cstddef>
 #include <cstring>
 #include <intrin.h>
+#include <limits>
+
+// (the C library spells it as a double too large for a float: an error in a constant, a warning elsewhere)
+#undef INFINITY
+#define INFINITY (std::numeric_limits<float>::infinity())
 
 #define __attribute__(x)
 #define __builtin_expect(e, v) (e)
