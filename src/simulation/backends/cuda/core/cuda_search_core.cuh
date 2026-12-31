@@ -801,7 +801,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                                                          a.temporalWords != nullptr || a.stunts);
 
     // Plain rules with a target that keeps nothing from tick to tick but its best (or that the car went in): its score comes first, and
-    // the rules, which cost far more, only where it would count. A race that is over ends on the first tick that breaks them.
+    // the rules, which cost far more, only where it would count.
     const bool rulesLast = CoreJudges && a.conditionInstructionCount != 0u && !holdVelocity &&
             (kind == CudaSearchEvaluatorKind::Velocity || kind == CudaSearchEvaluatorKind::Point || kind == CudaSearchEvaluatorKind::Pose ||
              kind == CudaSearchEvaluatorKind::StuntPoints || kind == CudaSearchEvaluatorKind::VolumeEntry || kind == CudaSearchEvaluatorKind::CustomVolumeEntry);
@@ -999,9 +999,6 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 cuda::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
-        } else if (!CoreScripted && kind == CudaSearchEvaluatorKind::CheckpointEvent) {   // (which checkpoints it had before a tick)
-            constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u;
-            cuda::race::LoadWords(race + 2u + Race, reinterpret_cast<std::uint32_t *>(&judged) + Race, sizeof judged.race / 4u);
         }
         if constexpr (CoreJudges) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
@@ -1012,7 +1009,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
         forkAt = HasForks(a) ? NextFork(a, slot) : UINT32_MAX;
-        car.triggers.Reset(race + 2u);
+        const bool forCheckpoint = kind == CudaSearchEvaluatorKind::CheckpointEvent || kind == CudaSearchEvaluatorKind::Distance;
+        car.triggers.Reset(race + 2u, forCheckpoint ? AwaitedEvent(*a.evaluator, race[2u + offsetof(CudaCandidatePhysicsState, race.progress.requiredCheckpointCount) / 4u]) : 0u);
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
@@ -1155,7 +1153,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     }
                     if constexpr (CoreScripted) {
                         progressBefore = ProgressOf(state);
-                        progressBefore.slot = ConfiguredSlotPassed(*a.evaluator, state.race.checkpointSlotsPassed);
+                        cuda::race::AwaitEvent(state.race, AwaitedEvent(*a.evaluator, state.race.progress.requiredCheckpointCount));
                     }
                     car.Begin(configuration, tick);
                     if constexpr (CoreScripted) if (car.looks != 0u) {   // (what the tick's scripts made of the car)
@@ -1254,11 +1252,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     // (such a tick is measured at its end, as in the present kernel)
                     if (!SameSlots(judged.race.checkpointSlotsPassed, car.triggers.Race().checkpointSlotsPassed)) checks = 0u;
                 }
-                const bool slotBefore = ConfiguredSlotPassed(*a.evaluator, judged.race.checkpointSlotsPassed);
                 judged.race = car.triggers.Race();
                 const auto &before = car.triggers.Before();
                 reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
-                        CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes, slotBefore}, scene);
+                        CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes});
             }
             bool goesOn = false;   // nothing of this tick is judged any more
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
@@ -1273,7 +1270,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 if (kind == CudaSearchEvaluatorKind::Distance && car.looks != 0u && !SameSlots(slotsBefore, state.race.checkpointSlotsPassed)) checks = 0u;   // (such a tick is measured at its end, as in the present kernel)
                 if (!SameProgress(now, progressBefore)) {
                     reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
-                            CheckpointEventAccepted(*a.evaluator, state, progressBefore, scene);
+                            CheckpointEventAccepted(*a.evaluator, state, progressBefore);
                 }
                 car.raceCompleted = state.race.progress.raceCompleted;
                 if (state.race.progress.raceGivenUp) {   // (this tick and all later ones count for nothing)
@@ -1348,9 +1345,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 sample.mutation = true;
                 sample.valid = true;
                 if (kind == CudaSearchEvaluatorKind::CheckpointEvent || StrictlyBetter(sample, localBest, maximize)) localBest = sample;
-                if (stays) car.targetDone = true; else ends(localBest);
+                if (car.raceCompleted) finishes(); else if (stays) car.targetDone = true; else ends(localBest);
             } else if (publicTime >= a.evaluationStartTimeMs) {
-                bool broken = false;   // (rulesLast: this tick breaks them)
                 if (looksLater && car.judging && later.here.there) {   // (better than all before it)
                     later.kept = later.here;
                     later.kept.evaluationTick = evaluationIndex;
@@ -1379,29 +1375,22 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + evaluationIndex;
                     sample.mutation = true;
                     if constexpr (CoreJudges) if (rulesLast) {
-                        const bool counts = car.raceCompleted || (entersOnce ? sample.valid || reported != (car.evaluatorReported != 0u)
-                                                                  : StrictlyBetter(sample, localBest, maximize) && (!a.betterOnly || StrictlyBetter(sample, a.candidateBestSamples[0], maximize)));
+                        const bool counts = entersOnce ? sample.valid || reported != (car.evaluatorReported != 0u)
+                                                                  : StrictlyBetter(sample, localBest, maximize) && (!a.betterOnly || StrictlyBetter(sample, a.candidateBestSamples[0], maximize));
                         if (counts) {
                             if (copiesLast) CopyJudged(state, judged);
-                            broken = !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, a.firstCandidateId + slot + 1u, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
-                                                        static_cast<double>(publicTime), previousValues, a.evaluator, stuntPoints, a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr);
-                            if (!broken) car.evaluatorReported = reported;
-                        }
-                        if (!counts || broken) sample.valid = false;
+                            const bool broken = !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, a.firstCandidateId + slot + 1u, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
+                                                                      static_cast<double>(publicTime), previousValues, a.evaluator, stuntPoints, a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr);
+                            if (broken) sample.valid = false; else car.evaluatorReported = reported;
+                        } else sample.valid = false;
                     }
                     if (StrictlyBetter(sample, localBest, maximize)) localBest = sample;
-                } else if constexpr (CoreJudges) {
-                    if (rulesLast && car.raceCompleted) {
-                        if (copiesLast) CopyJudged(state, judged);
-                        broken = !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, a.firstCandidateId + slot + 1u, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
-                                                    static_cast<double>(publicTime), previousValues, a.evaluator, stuntPoints, a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr);
-                    }
                 }
                 ++evaluationIndex;
-                if (broken && car.raceCompleted) finishes();
+                if (car.raceCompleted) finishes();   // (its finish ends an attempt for every target)
                 else if (entersOnce && car.evaluatorReported) {
                     if (stays) car.targetDone = true; else ends(localBest);
-                } else if (kind == CudaSearchEvaluatorKind::CheckpointEvent && car.raceCompleted) finishes();
+                }
             }
             ++tickIndex;
         }

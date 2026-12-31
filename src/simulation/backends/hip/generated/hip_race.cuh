@@ -50,6 +50,10 @@ __device__ inline bool AcceptCheckpointSlot(
         race.checkpointSlotsPassed.Get(checkpointSlot)) {
         return false;
     }
+    if (race.awaits == HipRacePhysicsState::Awaits::Event && --race.awaited == 0u) {
+        race.awaits = HipRacePhysicsState::Awaits::Read;
+        race.awaited = static_cast<std::uint16_t>(checkpointSlot);
+    }
     race.checkpointSlotsPassed.Set(checkpointSlot);
     if (checkpointIndex !=
         race.progress.requiredCheckpointCount) {
@@ -202,6 +206,17 @@ __device__ inline void OnTriggerContact(
     }
 }
 
+// The checkpoint or finish of the race with the number 'event' (from 1 on; 0: none), if this tick takes it.
+__device__ __forceinline__ void AwaitEvent(HipRacePhysicsState &race, std::uint32_t event) {
+    const std::uint32_t taken = race.progress.totalCheckpointEventCount;
+    const bool near = event > taken && event - taken <= UINT16_MAX;
+    race.awaits = near ? HipRacePhysicsState::Awaits::Event : HipRacePhysicsState::Awaits::Nothing;
+    race.awaited = near ? static_cast<std::uint16_t>(event - taken) : std::uint16_t{0u};
+}
+__device__ __forceinline__ bool AwaitedSlotWas(const HipRacePhysicsState &race, std::uint32_t slot) {
+    return race.awaits == HipRacePhysicsState::Awaits::Read && race.awaited == slot;
+}
+
 // How far a car was before a tick.
 struct ProgressBefore {
     std::uint32_t lapCheckpoints = 0u;
@@ -236,8 +251,8 @@ __device__ __forceinline__ void LoadWords(const std::uint32_t *from, std::uint32
 class CoreTriggers {
 public:
     __device__ __forceinline__ CoreTriggers() {}
-    __device__ __forceinline__ void Reset(const std::uint32_t *stateWords) {   // (where the car's race is read when it is wanted)
-        words_ = stateWords; here_ = false; touched_ = false;
+    __device__ __forceinline__ void Reset(const std::uint32_t *stateWords, std::uint32_t awaited) {   // (where the car's race is read when it is wanted; AwaitEvent)
+        words_ = stateWords; awaited_ = awaited; here_ = false; touched_ = false;
     }
     __device__ __forceinline__ void BeginTick() { touched_ = false; }
     __device__ __forceinline__ bool Touched() const { return touched_; }     // in this tick
@@ -256,6 +271,7 @@ public:
             const ReplayRaceProgress &at = car.race.progress;
             before_ = {at.currentLapCheckpointCount, at.totalCheckpointEventCount, at.completedLapCount, at.finishCount};
             touched_ = true;
+            AwaitEvent(car.race, awaited_);
         }
         car.world.tickTimeMs = tickTimeMs;
         car.vehicle.controls.forcedLowSpeedFriction = true;
@@ -283,6 +299,7 @@ private:
         for (std::uint32_t w = 0u; w < Words; ++w) to[At + w] = race[w];
     }
     const std::uint32_t *words_;
+    std::uint32_t awaited_;
     bool here_, touched_;
     ProgressBefore before_;
     Its its_;

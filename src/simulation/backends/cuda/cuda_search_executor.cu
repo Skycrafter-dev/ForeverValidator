@@ -4177,128 +4177,65 @@ struct BaselineSnapshots {
     }
 };
 
-// Race counters captured before a tick, enough to name every checkpoint and
-// finish the tick accepts.
+// Race counters captured before a tick.
 struct CheckpointProgressBefore {
     std::uint32_t lapCheckpoints = 0u;
     std::uint32_t events = 0u;
     std::uint32_t laps = 0u;
     std::uint32_t finishes = 0u;
-    bool slot = false;   // (whether the configured one's slot was passed in this lap)
 };
 
-__device__ __forceinline__ bool ConfiguredSlotPassed(const CudaSearchEvaluatorConfiguration &evaluator, const CudaCheckpointSlots &passed) {
-    return (evaluator.kind == CudaSearchEvaluatorKind::CheckpointEvent || evaluator.kind == CudaSearchEvaluatorKind::Distance) && evaluator.values[3] >= 0.0 &&
-           distance_target::SlotPassed(passed, static_cast<std::uint32_t>(evaluator.values[3]));
-}
-
-__device__ std::uint32_t CheckpointSlotOfBlock(
-        const CudaPackedSceneHeader *scene,
-        std::uint32_t raceBlockId) {
-    const CudaSceneActor *actors =
-            cuda::collision::detail::SceneSection<CudaSceneActor>(
-                    scene, scene->actors);
-    for (std::uint32_t index = 0u; index < scene->actors.count; ++index) {
-        if (actors[index].raceBlockId == raceBlockId &&
-            actors[index].checkpointSlot != UINT32_MAX) {
-            return actors[index].checkpointSlot;
-        }
+// The configured checkpoint or finish as a number among all that the race takes, from 1 on: each lap takes all its checkpoints and
+// then the finish. 0: there is none such.
+__device__ __forceinline__ std::uint64_t ConfiguredEvent(const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t required) {
+    const double ordinal = evaluator.values[0] != 0.0 ? static_cast<double>(required) : evaluator.values[1];
+    if (!(evaluator.values[2] >= 1.0) || !(ordinal >= 0.0) || ordinal > static_cast<double>(required) ||
+        (evaluator.values[0] == 0.0 && ordinal == static_cast<double>(required))) {
+        return 0u;
     }
-    return UINT32_MAX;
+    return (static_cast<std::uint64_t>(evaluator.values[2]) - 1u) * (static_cast<std::uint64_t>(required) + 1u) + static_cast<std::uint64_t>(ordinal) + 1u;
+}
+// ... if its map slot is asked for too (race::AwaitEvent); 0: not.
+__device__ __forceinline__ std::uint32_t AwaitedEvent(const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t required) {
+    if ((evaluator.kind != CudaSearchEvaluatorKind::CheckpointEvent && evaluator.kind != CudaSearchEvaluatorKind::Distance) ||
+        evaluator.values[0] != 0.0 || evaluator.values[3] < 0.0) {
+        return 0u;
+    }
+    const std::uint64_t event = ConfiguredEvent(evaluator, required);
+    return event <= UINT32_MAX ? static_cast<std::uint32_t>(event) : 0u;
 }
 
-// Whether this tick accepted the configured checkpoint or finish. Events in a
-// tick are accepted in order: the rest of the current lap's checkpoints, at
-// most one finish, then the next lap's checkpoints. Ordinals, laps and global
-// event indices follow from the counters. The map slot of the tick's last
-// checkpoint is that of the last accepted block, and of two that a lap took
-// in the tick the first is the other one of the slots passed since.
+// Whether this tick accepted the configured checkpoint or finish: its number
+// is among those taken in the tick, however many they were, and the slot of
+// a checkpoint is what the race read when it took that one.
 __device__ bool CheckpointEventAccepted(
         const CudaSearchEvaluatorConfiguration &evaluator,
         const CudaCandidatePhysicsState &state,
-        const CheckpointProgressBefore &before,
-        const CudaPackedSceneHeader *scene) {
+        const CheckpointProgressBefore &before) {
     const ReplayRaceProgress &after = state.race.progress;
     if (after.totalCheckpointEventCount == before.events &&
         after.finishCount == before.finishes) {
         return false;
     }
     const bool finishTarget = evaluator.values[0] != 0.0;
-    const std::uint32_t ordinal =
-            static_cast<std::uint32_t>(evaluator.values[1]);
-    const std::uint32_t lap = static_cast<std::uint32_t>(evaluator.values[2]);
     const bool anySlot = evaluator.values[3] < 0.0;
     const std::uint32_t slot =
             anySlot ? 0u : static_cast<std::uint32_t>(evaluator.values[3]);
     const std::uint64_t eventIndex =
             static_cast<std::uint64_t>(evaluator.values[4]) |
             (static_cast<std::uint64_t>(evaluator.values[5]) << 32u);
-    const std::uint32_t required = after.requiredCheckpointCount;
-    const std::uint32_t finishes = after.finishCount - before.finishes;
-    if (finishes > 1u) {
-        return false;
-    }
+    const std::uint64_t event = ConfiguredEvent(evaluator, after.requiredCheckpointCount);
+    if (event == 0u || (eventIndex != 0u && eventIndex != event)) return false;
+    if (finishTarget && !anySlot && slot != after.requiredCheckpointCount) return false;
+    // (the finish of a shortcut race is none of the counted ones)
     const bool shortcut =
             state.race.replayPlayMode ==
             static_cast<std::uint32_t>(EChallengePlayMode::Shortcut);
-    const std::uint32_t lapA = before.laps + 1u;
-    const std::uint32_t endA =
-            finishes != 0u ? required : after.currentLapCheckpointCount;
-    if (endA < before.lapCheckpoints) {
-        return false;
+    if (finishTarget && shortcut) {
+        return after.finishCount != before.finishes && evaluator.values[2] == static_cast<double>(before.laps) + 1.0;
     }
-    const std::uint32_t countA = endA - before.lapCheckpoints;
-    const std::uint32_t countB =
-            finishes != 0u && !after.raceCompleted
-            ? after.currentLapCheckpointCount : 0u;
-    const std::uint32_t finishEvents = finishes != 0u && !shortcut ? 1u : 0u;
-    if (after.totalCheckpointEventCount - before.events !=
-        countA + finishEvents + countB) {
-        return false;
-    }
-    std::uint64_t index = 0u;
-    bool lastCheckpoint = false;   // of the tick
-    std::uint32_t place = 0u, count = 0u;   // in what its lap took in the tick
-    bool passed = false;   // the slot, by its lap in the tick
-    if (finishTarget) {
-        if (finishes == 0u || lap != lapA ||
-            (!anySlot && slot != required)) {
-            return false;
-        }
-        index = static_cast<std::uint64_t>(before.events) + countA + 1u;
-        return eventIndex == 0u || eventIndex == index;
-    }
-    if (lap == lapA && ordinal >= before.lapCheckpoints && ordinal < endA) {
-        index = static_cast<std::uint64_t>(before.events) + 1u +
-                (ordinal - before.lapCheckpoints);
-        lastCheckpoint = countB == 0u && ordinal + 1u == endA;
-        place = ordinal - before.lapCheckpoints;
-        count = countA;
-        // (a lap that ended has passed them all)
-        passed = !before.slot && slot < required &&
-                (finishes != 0u || distance_target::SlotPassed(state.race.checkpointSlotsPassed, slot));
-    } else if (countB != 0u && lap == lapA + 1u && ordinal < countB) {
-        index = static_cast<std::uint64_t>(before.events) + countA + 2u +
-                ordinal;
-        lastCheckpoint = ordinal + 1u == countB;
-        place = ordinal;
-        count = countB;
-        passed = slot < required && distance_target::SlotPassed(state.race.checkpointSlotsPassed, slot);
-    } else {
-        return false;
-    }
-    if (eventIndex != 0u && eventIndex != index) {
-        return false;
-    }
-    if (anySlot) {
-        return true;
-    }
-    if (!passed) return false;
-    if (count == 1u) return true;
-    const bool isLast = CheckpointSlotOfBlock(scene, after.lastAcceptedBlockId) == slot;
-    if (lastCheckpoint) return isLast;
-    // (three or more in one tick, or two before a finish and more after it: the order of the others is not known)
-    return count == 2u && place == 0u && (countB == 0u || lap != lapA) && !isLast;
+    if (event <= before.events || event > after.totalCheckpointEventCount) return false;
+    return finishTarget || anySlot || cuda::race::AwaitedSlotWas(state.race, slot);
 }
 
 // Whether this tick reached the Distance target: its selectors are the
@@ -4306,9 +4243,8 @@ __device__ bool CheckpointEventAccepted(
 __device__ bool DistanceTargetReached(
         const CudaSearchEvaluatorConfiguration &evaluator,
         const CudaCandidatePhysicsState &state,
-        const CheckpointProgressBefore &before,
-        const CudaPackedSceneHeader *scene) {
-    return CheckpointEventAccepted(evaluator, state, before, scene);
+        const CheckpointProgressBefore &before) {
+    return CheckpointEventAccepted(evaluator, state, before);
 }
 
 // The race time (ms) after whose tick no candidate can improve on the
@@ -6807,8 +6743,10 @@ __global__ __launch_bounds__(
                 state.race.progress.currentLapCheckpointCount,
                 state.race.progress.totalCheckpointEventCount,
                 state.race.progress.completedLapCount,
-                state.race.progress.finishCount,
-                ConfiguredSlotPassed(configuredEvaluator, state.race.checkpointSlotsPassed)};
+                state.race.progress.finishCount};
+        if (const std::uint32_t awaited = AwaitedEvent(configuredEvaluator, state.race.progress.requiredCheckpointCount); awaited != 0u) {
+            cuda::race::AwaitEvent(state.race, awaited);
+        }
         ApplyControlPrefix(state, tick);
         if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
@@ -7013,8 +6951,7 @@ __global__ __launch_bounds__(
         if (configuredEvaluator.kind ==
                     CudaSearchEvaluatorKind::Distance &&
             DistanceTargetReached(
-                    configuredEvaluator, state, checkpointBefore,
-                    static_cast<const CudaPackedSceneHeader *>(sceneData))) {
+                    configuredEvaluator, state, checkpointBefore)) {
             DeviceSample sample{};
             sample.score = static_cast<double>(publicTime);
             sample.timeMs = static_cast<double>(publicTime);
@@ -7035,6 +6972,7 @@ __global__ __launch_bounds__(
             if (configuredEvaluator.conditionWindowCount != 0u &&
                 publicTime < configuredEvaluator.conditionWindowsEndMs) {
                 targetDone = true;
+                if (state.race.progress.raceCompleted) break;
                 continue;
             }
             candidateBestSamples[slot + 1u] = localBest;
@@ -7043,9 +6981,7 @@ __global__ __launch_bounds__(
         if (configuredEvaluator.kind ==
             CudaSearchEvaluatorKind::CheckpointEvent) {
             if (CheckpointEventAccepted(
-                        configuredEvaluator, state, checkpointBefore,
-                        static_cast<const CudaPackedSceneHeader *>(
-                                sceneData))) {
+                        configuredEvaluator, state, checkpointBefore)) {
                 DeviceSample sample{};
                 sample.score = static_cast<double>(publicTime);
                 sample.timeMs = static_cast<double>(publicTime);
@@ -7064,6 +7000,7 @@ __global__ __launch_bounds__(
                     publicTime < configuredEvaluator.conditionWindowsEndMs) {
                     localBest = sample;
                     targetDone = true;
+                    if (state.race.progress.raceCompleted) break;
                     continue;
                 }
                 candidateBestSamples[slot + 1u] = sample;
@@ -7125,6 +7062,7 @@ __global__ __launch_bounds__(
             if (configuredEvaluator.conditionWindowCount != 0u &&
                 publicTime < configuredEvaluator.conditionWindowsEndMs) {
                 targetDone = true;
+                if (state.race.progress.raceCompleted) break;
                 continue;
             }
             candidateBestSamples[slot + 1u] = localBest;
@@ -7136,12 +7074,14 @@ __global__ __launch_bounds__(
                 if (configuredEvaluator.conditionWindowCount != 0u &&
                     publicTime < configuredEvaluator.conditionWindowsEndMs) {
                     targetDone = true;
+                    if (state.race.progress.raceCompleted) break;
                     continue;
                 }
                 candidateBestSamples[slot + 1u] = localBest;
                 return false;
             }
         }
+        if (state.race.progress.raceCompleted) break;   // (its finish ends an attempt for every target)
     }
     if (paused) {
         ResumeRecord<true> record(
