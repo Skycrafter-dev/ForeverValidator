@@ -5514,17 +5514,16 @@ union SearchStateStorage {
     State value;
 };
 
+// (into its place: a copy on the way is 4 KB more of every thread's stack, and the driver keeps a stack for all that the card can hold)
 template <typename State, bool SimulateStunts>
-__device__ State LoadSearchState(
+__device__ void LoadSearchState(
+        State &state,
         const HipCandidateState *branchState) {
+    static_cast<HipCandidatePhysicsState &>(state) =
+            static_cast<const HipCandidatePhysicsState &>(*branchState);
     if constexpr (SimulateStunts) {
-        return State{static_cast<const HipCandidatePhysicsState &>(
-                             *branchState),
-                     branchState->stunts,
-                     {branchState->stuntEvents.count}};
-    } else {
-        return static_cast<const HipCandidatePhysicsState &>(
-                *branchState);
+        state.stunts = branchState->stunts;
+        state.stuntEvents = {branchState->stuntEvents.count};
     }
 }
 
@@ -5839,8 +5838,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     const std::uint32_t snapshot =
             resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
     if (!resumed && snapshot == 0u) {
-        new (&state) State(
-                LoadSearchState<State, SimulateStunts>(branchState));
+        LoadSearchState<State, SimulateStunts>(state, branchState);
         state.candidateId = static_cast<std::uint32_t>(candidateId);
     }
     const auto emptyScratch = [&]() {
@@ -6534,8 +6532,9 @@ __global__ void RefineSearchFinishTimesKernel(
     HipSearchInputEvent nextEvent{};
     bool hasNextEvent =
             eventCount != 0u && inputCursor.Next(&nextEvent);
-    State state =
-            LoadSearchState<State, SimulateStunts>(branchState);
+    SearchStateStorage<State> stateStorage;
+    State &state = stateStorage.value;
+    LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
     hip::collision::HipCollisionSearchScratch candidateScratch{
