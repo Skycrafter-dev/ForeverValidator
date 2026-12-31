@@ -596,6 +596,11 @@ forevervalidator_configure_target(forevervalidator-twin-distance-tests)
 if(NOT MSVC)
     target_compile_options(forevervalidator-twin-distance-tests PRIVATE -fno-strict-aliasing -w)
 endif()
+# GCC 11.4 at -O3 gets one of the two sides wrong on the processor (right at -O2 and without vectorising; GCC 11.5, 13 and
+# the cards' compilers are right): a matter of this test alone, which compiles the cards' code for the processor
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+    target_compile_options(forevervalidator-twin-distance-tests PRIVATE -fno-tree-vectorize)
+endif()
 add_test(NAME forevervalidator-twin-distance COMMAND forevervalidator-twin-distance-tests)
 set_tests_properties(forevervalidator-twin-distance PROPERTIES TIMEOUT 60)
 
