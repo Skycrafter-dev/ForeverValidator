@@ -407,7 +407,6 @@ Program ToPoint(const Vector3 &p) {
     return {I(Op::Vector, Val::Position), I(Op::ConstantVector, Val::Speed, p.x, p.y, p.z), I(Op::Distance)};
 }
 
-const char *const kNoGates = "the search sessions have no Gates evaluator (ForeverTAS refuses the target on every GPU and Twin engine)";
 
 // The world's axes turned by 20, 35 and 15 degrees about x, y and z.
 std::array<PhysicsSandboxCudaVector3, 3> TurnedAxes() {
@@ -477,8 +476,34 @@ std::vector<Kind> Kinds() {
     asks("stunt-points", "mid", [](const Context &x, Configuration &c) -> std::string {
         c.evaluator = PhysicsSandboxCudaStuntPointsEvaluator{};
         return x.map.first.stuntsScore ? "" : "not a stunts map"; }, Drive::OneByOne, true);
-    // (ForeverTAS's Gates target: this API has no such evaluator, ForeverTAS runs it on its exact CPU search only)
-    asks("gates", "mid", [](const Context &, Configuration &) -> std::string { return kNoGates; }, Drive::OneByOne);
+    // Gates: one on the drive's way with room, one with limits on speed, heading and height behind a waypoint, one that nothing
+    // reaches (its closest approach), one that asks for wheels on the ground.
+    const auto gateAt = [](const Context &x, double part) {
+        const Tick &t = x.At(part);
+        gate_entry::Gate g;
+        const double along = std::hypot(t.speed.x, t.speed.z);
+        g.x = t.position.x; g.y = t.position.y; g.z = t.position.z;
+        g.directionX = along > 0.0 ? t.speed.x / along : 0.0; g.directionZ = along > 0.0 ? t.speed.z / along : 1.0;
+        return g; };
+    const auto gates = [&](std::string name, std::function<std::vector<gate_entry::Gate>(const Context &)> make, bool soft, bool everyMap = false) {
+        asks(std::move(name), "mid", [make, soft](const Context &x, Configuration &c) -> std::string {
+            PhysicsSandboxCudaGateEntryEvaluator e;
+            e.gates = make(x); e.soft = soft; c.evaluator = e;
+            return ""; }, Drive::OneByOne, everyMap); };
+    gates("gates", [gateAt](const Context &x) { return std::vector<gate_entry::Gate>{gateAt(x, 0.85)}; }, true, true);
+    gates("gates-hard", [gateAt](const Context &x) { return std::vector<gate_entry::Gate>{gateAt(x, 0.78), gateAt(x, 0.85)}; }, false);
+    gates("gates-limits", [gateAt](const Context &x) {
+        auto a = gateAt(x, 0.78), b = gateAt(x, 0.85);
+        b.speedMinKmh = Length(x.At(0.85).speed) * 3.6;
+        b.yawMinDeg = std::atan2(b.directionX, b.directionZ) * 180.0 / 3.14159265358979323846 - 1.0; b.yawWidthDeg = 1.5;
+        b.lateralMin = -0.05; b.lateralMax = 0.4; b.heightMin = -0.01;
+        return std::vector<gate_entry::Gate>{a, b}; }, true);
+    gates("gates-missed", [gateAt](const Context &x) {
+        auto g = gateAt(x, 0.85); g.x += 40.0; g.z += 40.0; g.lateralMin = -1.0; g.lateralMax = 1.0;
+        return std::vector<gate_entry::Gate>{g}; }, true);
+    gates("gates-wheels", [gateAt](const Context &x) {
+        auto g = gateAt(x, 0.85); g.minimumWheels = 4;
+        return std::vector<gate_entry::Gate>{gateAt(x, 0.78), g}; }, true);
     add("condition-time", "mid", [](const Context &x, Configuration &c) {
         c.evaluator = PhysicsSandboxCudaConditionTimeEvaluator{};
         c.condition = Condition({Scalar(Val::Speed), Number(Length(x.At(0.85).speed)), I(Op::Greater)}); });
@@ -1033,7 +1058,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
     const Context context{map, *window};
     Configuration c = Plain(*window);
     const std::string reason = kind.build(context, c);
-    if (!reason.empty()) return stop(reason == kNoGates ? "not supported" : "does not apply", reason);
+    if (!reason.empty()) return stop("does not apply", reason);
     c.launchMilliseconds = o.launchMs;
     const std::uint32_t timeline = std::uint32_t((window->to - window->branch) / 10);
     head.Number("branch_ms", double(window->branch)).Number("window_ticks", timeline);
