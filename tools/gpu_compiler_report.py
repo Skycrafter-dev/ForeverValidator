@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """What the compilers make of the GPU search, for cards that nobody here has.
 
-Compiles the search kernels of both engines for one or more GPU generations and
-prints, per kernel: registers, spills, stack, constant and shared memory, code
+Compiles the search kernels for one or more GPU generations and prints, per kernel: registers, spills, stack, constant and shared memory, code
 size, what the instructions are, and how many warps (waves) a multiprocessor
 (SIMD) holds at once. No GPU is needed. Nothing here is a speed measurement.
 
     tools/gpu_compiler_report.py --cuda /opt/cuda128 --work DIR sm_50 sm_61 sm_75
     tools/gpu_compiler_report.py --rocm /opt/rocm-7.2.4 --work DIR gfx1030 gfx1100
-    ... --engines exact,scripts,twin   --all (every kernel, not only the hot ones)
+    ... --engines exact,scripts        --all (every kernel, not only the hot ones)
     ... --cap 64,80,96,128             the hot kernels again with these register caps
     ... --ptxas="-dlcm=ca"             more options for ptxas
 
@@ -37,8 +36,6 @@ CUDA_FLAGS = ["-std=c++17", "-O3", "-DNDEBUG", "--expt-relaxed-constexpr", "--fm
 HOT = {
     "exact": [r"SimulateSearchCandidatesKernel.*CudaCandidatePhysicsState.*E3ELb1ELb0E", r"GenerateSearchCandidatesKernel"],
     "scripts": [r"SimulateSearchCandidatesKernel.*CudaCandidatePhysicsState.*ELb1ELb1E"],
-    "twin": [r"SearchLanesKernel.*Li0E", r"."],
-    "twin-inputs": [r"."],
 }
 
 
@@ -292,14 +289,7 @@ class Cuda:
         base = [self.repo / "include", self.repo / "src"]
         if engine == "exact":
             return [(cuda / "cuda_search_executor.cu", False, None, base, [])]
-        if engine == "scripts":
-            return [(cuda / "cuda_search_scripts.cu", True, 96, base, [])]
-        twin, folders = twin_folders(self.repo, self.o.work)
-        if engine == "twin-inputs":
-            return [(twin / "fv/twin_search_device.cu", False, None, folders + base, ["TW_CAR_NO_SSE3V=1"])]
-        return [(twin / "gpu" / f, True, 128, folders + base, ["TW_CAR_NO_SSE3V=1"])
-                for f in ("tw_gpu_session.cu", "tw_gpu_k_forces.cu", "tw_gpu_k_detect.cu", "tw_gpu_k_moving.cu",
-                          "tw_gpu_k_respond.cu", "tw_gpu_k_scripts.cu")]
+        return [(cuda / "cuda_search_scripts.cu", True, 96, base, [])]
 
     def ptx(self, unit, arch):
         source, separable, cap, folders, definitions = unit
@@ -405,17 +395,6 @@ class Cuda:
         return rows
 
 
-def twin_folders(repo, work):
-    """The Twin's include folders, with the evaluator code its build cuts out of the exact search."""
-    twin = repo / "src/twin"
-    made = work / "twin-extracts"
-    made.mkdir(parents=True, exist_ok=True)
-    source = repo / "src/simulation/backends/cuda/cuda_search_executor.cu"
-    for option, name in (("--judge", "twin_cuda_judge_extract.inc"), ("--device", "twin_cuda_search_extract_device.inc")):
-        subprocess.run([sys.executable, str(twin / "fv/extract_cuda_search.py"), option, str(source), str(made / name)], check=True)
-    return twin, [made] + [twin / d for d in ("gpu", "model", "math", "race", "world", "collide", "collide_c", "step", "atlas", "common", "fv", "api")] + [repo]
-
-
 # ---- AMD -------------------------------------------------------------------------------------------------------------
 
 class Hip:
@@ -438,20 +417,12 @@ class Hip:
 
     def kernels(self, engine, arch, pool, cap=None):
         tree = self.tree(arch)
-        generated, twin = tree / "src/simulation/backends/hip/generated", tree / "src/twin"
+        generated = tree / "src/simulation/backends/hip/generated"
         folders = [tree / "include", tree / "src"]
         flags = ["-std=c++17", "-x", "hip", "--offload-arch=" + arch, "--offload-device-only", "-O3", "-DNDEBUG", "-w", "-ffp-contract=off",
                  "-fno-fast-math", "--rocm-path=" + str(self.o.rocm), "-isystem", pathlib.Path(self.o.rocm) / "include",
                  "-DFOREVERVALIDATOR_HAS_HIP=1", "-D__HIP_PLATFORM_AMD__=1", "-fno-gpu-rdc"]
-        if engine == "exact":
-            source = generated / "hip_search_executor.cu"
-        elif engine == "scripts":
-            source = generated / "hip_search_scripts.cu"
-        else:
-            _, more = twin_folders(tree, self.o.work)
-            folders = [twin / "gpu/hip/include", twin / "gpu/hip"] + more + folders
-            flags += ["-fhip-fp32-correctly-rounded-divide-sqrt", "-mno-wavefrontsize64", "-include", twin / "gpu/hip/tw_hip_compat.h", "-DTW_CAR_NO_SSE3V=1"]
-            source = twin / ("gpu/hip/tw_gpu_session_hip.hip" if engine == "twin" else "fv/twin_search_device.cu")
+        source = generated / ("hip_search_executor.cu" if engine == "exact" else "hip_search_scripts.cu")
         flags += ["-D" + d for d in self.o.define] + ["-I%s" % f for f in folders]
         out = self.o.work / ("%s-%s-%s.s" % (source.stem, arch, self.o.key(list(map(str, flags)))))
         if not out.exists():
@@ -539,7 +510,7 @@ def main():
     p.add_argument("--cuda", default=os.environ.get("CUDA_PATH", "/opt/cuda"))
     p.add_argument("--rocm", default=os.environ.get("ROCM_PATH", "/opt/rocm"))
     p.add_argument("--hipify", default="hipify-perl")
-    p.add_argument("--engines", default="exact,twin")
+    p.add_argument("--engines", default="exact,scripts")
     p.add_argument("--all", action="store_true")
     p.add_argument("--kernel", help="only kernels whose mangled name this finds")
     p.add_argument("--cap", default="")
@@ -547,7 +518,7 @@ def main():
     p.add_argument("--define", "-D", action="append", default=[])
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--parts", type=int, default=0, help="also the N longest functions of each kernel")
-    p.add_argument("--block", type=int, default=0, help="threads a block (default: 32 exact, 64 twin)")
+    p.add_argument("--block", type=int, default=0, help="threads a block (default: 32)")
     p.add_argument("--json", type=pathlib.Path)
     o = p.parse_args()
     o.work.mkdir(parents=True, exist_ok=True)
@@ -578,7 +549,7 @@ def main():
                         warnings.update(target + ": " + w for w in r["warnings"])
                         dump.append({"target": target, "engine": engine, "cap": cap, **r})
                         if nvidia:
-                            tables["cuda"].append(row_cuda(target[3:], engine, cap, r, names, o.block or (64 if engine == "twin" else 32)))
+                            tables["cuda"].append(row_cuda(target[3:], engine, cap, r, names, o.block or 32))
                         else:
                             tables["hip"].append(row_hip(target, engine, r, names))
                         longest = sorted(r["parts"].items(), key=lambda x: -x[1].get("all", 0))[:o.parts]

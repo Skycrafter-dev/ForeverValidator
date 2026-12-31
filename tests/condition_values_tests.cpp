@@ -1,9 +1,8 @@
 // Every value and every operation that a search's programs have, once each, as
 // the judge on the graphics card reads it, bit for bit: in a custom target, in
-// a condition, and in the readings of a new best. Approximate physics against
-// the same judge on the processor, attempts one by one and a batch; exact
-// physics against the values in the processor's car after the same drive.
-// <replays folder> [cuda|hip|twin-gpu ...] [part=1/3]
+// a condition, and in the readings of a new best: against the values in the
+// processor's car after the same drive.
+// <replays folder> [cuda|hip ...] [part=1/3]
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -54,12 +53,10 @@ constexpr Case Cases[] = {
 struct Engine {
     const char *name;
     SimulationBackend backend;
-    bool twin;
 };
 constexpr Engine Engines[] = {
-        {"cuda", SimulationBackend::Cuda, false},
-        {"hip", SimulationBackend::Hip, false},
-        {"twin-gpu", SimulationBackend::OptimizedCpu, true},
+        {"cuda", SimulationBackend::Cuda},
+        {"hip", SimulationBackend::Hip},
 };
 
 struct Line {
@@ -348,17 +345,10 @@ public:
 
     bool All() {
         const std::vector<Line> values = ValueLines(), operations = OperationLines(late_, one_.stunts);
-        if (engine_.twin) {
+        for (const std::uint64_t id : {1u, 2u, 7u}) {
             for (const std::size_t together : kTogether) {
-                Lines(values, together);
-                Lines(operations, together);
-            }
-        } else {
-            for (const std::uint64_t id : {1u, 2u, 7u}) {
-                for (const std::size_t together : kTogether) {
-                    OnOneTick(values, id, together);
-                    OnOneTick(operations, id, together);
-                }
+                OnOneTick(values, id, together);
+                OnOneTick(operations, id, together);
             }
         }
         Rules(values);
@@ -377,7 +367,7 @@ private:
         return box;
     }
 
-    Configuration Plain(bool card) const {
+    Configuration Plain() const {
         Configuration c;
         c.launchMilliseconds = 25.0;
         c.earliestMutationTimeMs = one_.fromMs + 10;
@@ -391,17 +381,11 @@ private:
         insertion.brake = {true, 0u, 1u, 300};
         c.modifiers.push_back(insertion);
         c.evaluator = PhysicsSandboxCudaVelocityEvaluator{};
-        if (engine_.twin) {
-            PhysicsSandboxTwinSearchOptions twin;
-            twin.threads = 2u;
-            twin.gpu = card;
-            c.twin = twin;
-        }
         return c;
     }
 
     // Attempt id against the worst there is; id 0: a batch against the base.
-    Batch Attempt(bool card, Configuration c, std::uint64_t id) {
+    Batch Attempt(Configuration c, std::uint64_t id) {
         const std::uint32_t size = id == 0u ? 64u : 1u;
         c.maximumBatchSize = size;
         if (id != 0u) {
@@ -413,7 +397,7 @@ private:
             }
             c.incumbent = worst;
         }
-        auto session = Require(CreatePhysicsSandboxCudaSearchSession(card ? card_ : processor_, c));
+        auto session = Require(CreatePhysicsSandboxCudaSearchSession(card_, c));
         if (id == 0u) static_cast<void>(Require(session.EvaluateBaseline()));
         auto ran = session.RunBatch(id == 0u ? 1u : id, size);
         // (what is said of an attempt that did not beat a best without a car)
@@ -427,38 +411,9 @@ private:
 
     // So many lines to a target: as many as an attempt's sample holds, and more.
     static constexpr std::size_t kTogether[] = {16u, 29u};
-    void Lines(const std::vector<Line> &lines, std::size_t together) {
-        for (std::size_t first = 0u; first < lines.size(); first += together) {
-            PhysicsSandboxCudaScriptedEvaluator target;
-            for (std::size_t i = first; i < std::min(first + together, lines.size()); ++i)
-                target.objectives.push_back({static_cast<Objective>(i % 3u), 1.5, lines[i].program});
-            for (std::uint64_t id = 0u; id <= 3u; ++id) {
-                auto card = Plain(true), processor = Plain(false);
-                card.evaluator = processor.evaluator = target;
-                const Batch got = Attempt(true, card, id), want = Attempt(false, processor, id);
-                const std::string where = "attempt " + std::to_string(id) + ", lines from " + lines[first].name;
-                if (!want.bestValid || got.bestValid != want.bestValid ||
-                    got.bestObjectiveScores.size() != want.bestObjectiveScores.size() ||
-                    want.bestObjectiveScores.size() != target.objectives.size()) {
-                    Bad(where + (want.bestValid ? ": a result on one of them only" : ": the processor has no result"));
-                    continue;
-                }
-                if (got.bestCandidateId != want.bestCandidateId || got.mutationImprovementCount != want.mutationImprovementCount ||
-                    !Same(got.bestTimeMs, want.bestTimeMs)) Bad(where + ": another best attempt");
-                for (std::size_t i = 0u; i < target.objectives.size(); ++i) {
-                    ++compared_;
-                    if (!Same(got.bestMetricValues[i], want.bestMetricValues[i]) ||
-                        !Same(got.bestObjectiveScores[i], want.bestObjectiveScores[i]))
-                        Bad("attempt " + std::to_string(id) + ", " + lines[first + i].name + ": " +
-                            std::to_string(got.bestMetricValues[i]) + ", the processor " +
-                            std::to_string(want.bestMetricValues[i]));
-                }
-            }
-        }
-    }
 
-    // Exact physics: each line's value on one tick, and the processor's car
-    // there after the attempt's own inputs. (A target's reads of the latest
+    // Each line's value on one tick, and the processor's car there after the
+    // attempt's own inputs. (A target's reads of the latest
     // ticks begin with its window: they have no value on its first tick.
     // ForeverTAS's coverage test compares those.)
     void OnOneTick(const std::vector<Line> &all, std::uint64_t id, std::size_t together) {
@@ -470,13 +425,13 @@ private:
         const std::uint32_t at = one_.untilMs - 100u;
         std::optional<std::array<View, 2>> car;
         for (std::size_t first = 0u; first < lines.size(); first += together) {
-            auto card = Plain(true);
+            auto card = Plain();
             card.evaluationStartTimeMs = card.evaluationEndTimeMs = at;
             PhysicsSandboxCudaScriptedEvaluator target;
             for (std::size_t i = first; i < std::min(first + together, lines.size()); ++i)
                 target.objectives.push_back({static_cast<Objective>(i % 3u), 1.5, lines[i].program});
             card.evaluator = target;
-            const Batch got = Attempt(true, card, id);
+            const Batch got = Attempt(card, id);
             const std::string attempt = "attempt " + std::to_string(id) + ", ";
             if (!got.bestValid || got.bestMetricValues.size() != target.objectives.size()) {
                 Bad(attempt + "lines from " + lines[first].name + ": no result");
@@ -518,11 +473,10 @@ private:
                                              static_cast<std::int64_t>(one_.untilMs) - 20, program});
             }
             for (std::uint64_t id = 0u; id <= 1u; ++id) {
-                auto card = Plain(true), processor = Plain(false);
-                card.condition = processor.condition = condition;
-                // (exact physics: the search without the conditions)
-                if (!engine_.twin) processor = Plain(true);
-                const Batch got = Attempt(true, card, id), want = Attempt(!engine_.twin, processor, id);
+                auto card = Plain();
+                card.condition = condition;
+                // (the search without the conditions)
+                const Batch got = Attempt(card, id), want = Attempt(Plain(), id);
                 ++compared_;
                 if (!want.bestValid || got.bestValid != want.bestValid || !Same(got.bestScore, want.bestScore) ||
                     !Same(got.bestTimeMs, want.bestTimeMs) || got.bestCandidateId != want.bestCandidateId ||
@@ -537,14 +491,13 @@ private:
     // What a new best's readings say, against a target of the same values
     // judged on that one tick.
     void Readings() {
-        auto card = Plain(true);
+        auto card = Plain(), single = Plain();
         card.evaluationStartTimeMs = card.evaluationEndTimeMs = one_.untilMs - 100;
-        auto processor = Plain(!engine_.twin);
-        processor.evaluationStartTimeMs = processor.evaluationEndTimeMs = card.evaluationStartTimeMs;
+        single.evaluationStartTimeMs = single.evaluationEndTimeMs = card.evaluationStartTimeMs;
         card.scoringReadFields.assign(std::begin(Fields), std::end(Fields));
         card.condition.emplace().instructions = {Number(1.0)};
         card.orderedAdmission = true;
-        const Batch got = Attempt(true, card, 1u);
+        const Batch got = Attempt(card, 1u);
         if (!got.bestValid || got.bestScoringReadings.size() != std::size(Fields)) return Bad("no readings of the new best");
         std::vector<Line> lines;
         for (std::size_t i = 0u; i < std::size(Fields); ++i) {
@@ -559,12 +512,12 @@ private:
             for (int part = 0; part < (vector ? 3 : 1); ++part) {
                 PhysicsSandboxCudaScriptedEvaluator target;
                 target.objectives.push_back({Objective::Max, 0.0, {Scalar(Fields[i], vector ? part + 1.0 : 0.0)}});
-                processor.evaluator = target;
-                // (exact physics: against the target's lines, which are compared above)
-                const Batch want = Attempt(!engine_.twin, processor, 1u);
+                single.evaluator = target;
+                // (against the target's lines, which are compared above)
+                const Batch want = Attempt(single, 1u);
                 ++compared_;
                 if (!want.bestValid || !Same(want.bestMetricValues.at(0), read[part]))
-                    Bad("reading " + std::to_string(i) + ": " + std::to_string(read[part]) + ", the processor " +
+                    Bad("reading " + std::to_string(i) + ": " + std::to_string(read[part]) + ", the target " +
                         (want.bestValid ? std::to_string(want.bestMetricValues.at(0)) : std::string("no result")));
             }
         }

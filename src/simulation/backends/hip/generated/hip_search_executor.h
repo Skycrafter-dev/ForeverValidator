@@ -3,11 +3,13 @@
 #ifndef FOREVERVALIDATOR_HIP_SEARCH_EXECUTOR_H
 #define FOREVERVALIDATOR_HIP_SEARCH_EXECUTOR_H
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -428,6 +430,22 @@ struct HipSearchConditionConfiguration {
     double lastImprovementTimeSeconds = 0.0;
     double lastRestartTimeSeconds = 0.0;
 };
+
+// Whether the search asks for an attempt's stunt points. (Nothing else of an
+// attempt depends on them: without it the ticks go by without counting any.)
+inline bool ReadsStuntPoints(
+        const HipSearchEvaluatorConfiguration &evaluator,
+        const std::optional<HipSearchConditionConfiguration> &condition) {
+    const auto reads = [](const HipSearchConditionInstruction &instruction) {
+        return instruction.opcode == HipSearchConditionOpcode::StuntPoints;
+    };
+    return evaluator.kind == HipSearchEvaluatorKind::StuntPoints ||
+            (condition && std::any_of(condition->instructions.begin(),
+                                      condition->instructions.end(), reads)) ||
+            (evaluator.kind == HipSearchEvaluatorKind::Scripted &&
+             std::any_of(std::begin(evaluator.scriptedInstructions),
+                         std::end(evaluator.scriptedInstructions), reads));
+}
 
 struct alignas(16) HipSearchInputEvent {
     std::int32_t timeMs = 0;

@@ -27,8 +27,8 @@ struct PhysicsSandboxStaticSceneTestAccess;
 namespace cuda_test {
 struct PhysicsSandboxCudaTestAccess;
 }
-namespace twin_test {
-struct PhysicsSandboxTwinTestAccess;
+namespace runtime_test {
+struct PhysicsSandboxRuntimeTestAccess;
 }
 
 class PhysicsSandboxCudaSearchSession;
@@ -778,7 +778,7 @@ struct PhysicsSandboxCudaScriptedEvaluator {
 
 // The Gates target (gate_entry.h). Lower is better: a crossing of the last
 // gate within its limits scores its time, a miss (soft) above
-// gate_entry::kMissScoreBase. Approximate physics on the processor for now.
+// gate_entry::kMissScoreBase.
 struct PhysicsSandboxCudaGateEntryEvaluator {
     std::vector<gate_entry::Gate> gates;   // 1 to 32
     bool soft = true;
@@ -1015,34 +1015,6 @@ struct PhysicsSandboxCudaMutationSegment {
     std::int64_t maximumTimeMs = 0;
 };
 
-// Runs the search on CPU threads with the twin engine instead of a GPU
-// (docs/twin/m13-search.md). Needs a loaded optimized-CPU sandbox and a
-// build with FOREVERVALIDATOR_HAS_TWIN. Same configuration, same candidates
-// for the same seeds, same batch results as the GPU backends.
-struct PhysicsSandboxTwinSearchOptions {
-    // Worker threads; 0 = hardware concurrency. The FV delegate below runs
-    // on one thread (FV's game random sequence is process-global).
-    std::uint32_t threads = 0u;
-    TwinPolicy policy = TwinPolicy::FvSubsteps;          // others fail the acceptance test
-    TwinCollision collision = TwinCollision::Noise;      // Exact: the reference stage
-    // DEBUG ONLY, until the twin tick exists: candidates are simulated on
-    // FV optimized_cpu instead of the twin, through the same loop.
-    bool debugDelegateToOptimizedCpu = false;
-    // No longer read: the search runs the twin path whatever
-    // twin::QueryTwinEngine().stepImplemented says (it describes another step).
-    bool debugAllowUnfinishedEngine = false;
-    // Re-simulate every new best on FV reference (metrics.winnerVerified*).
-    bool verifyWinners = true;
-    // The candidates' physics on the GPU (the twin's GPU engine; needs a build
-    // with FOREVERVALIDATOR_BUILD_TWIN_GPU) instead of CPU threads. The same
-    // results bit for bit. FOREVERVALIDATOR_TWIN_SEARCH_ENGINE=gpu sets it too.
-    bool gpu = false;
-    // Twin path: a candidate starts from the baseline's state before its first
-    // changed control, the shared prefix judged from the baseline's per-tick
-    // states (same results bit for bit; false: every candidate from the branch).
-    bool branchAtFirstChange = true;
-};
-
 struct PhysicsSandboxCudaSearchConfiguration {
     std::uint32_t maximumBatchSize = 1u;
     std::int64_t earliestMutationTimeMs = 0;
@@ -1062,9 +1034,6 @@ struct PhysicsSandboxCudaSearchConfiguration {
     // Inclusive, ordered, non-overlapping tick ranges. Empty keeps flat search.
     std::vector<PhysicsSandboxCudaMutationSegment> mutationSegments;
     std::uint32_t changedSegmentCount = 1u;
-    // Set to search on the CPU with the twin engine (the sandbox must be
-    // optimized-CPU); unset keeps the sandbox's GPU backend.
-    std::optional<PhysicsSandboxTwinSearchOptions> twin;
     // CUDA/HIP: about how long one GPU launch may run (ms; 0: one launch
     // runs every candidate's whole timeline). Each launch then runs the
     // candidates on until that long has passed and the next resumes them,
@@ -1077,7 +1046,7 @@ struct PhysicsSandboxCudaSearchConfiguration {
     // are speculative and must be submitted again after updating the judge.
     bool orderedAdmission = false;
     // 0, or the caller may promote a baseline only before a candidate whose
-    // ID is a multiple of this. Approximate physics then computes no batch
+    // ID is a multiple of this. A search on CUDA or HIP then prepares no batch
     // past such an ID before it is asked for, and none from an old baseline.
     std::uint64_t candidatesPerBaseline = 0u;
     // Current car fields only (no clocks, previous-tick values or geometry).
@@ -1103,7 +1072,7 @@ private:
     std::shared_ptr<const Impl> impl_;
     friend class PhysicsSandbox;
     friend class PhysicsSandboxCudaSearchSession;
-    friend struct twin_test::PhysicsSandboxTwinTestAccess;
+    friend struct runtime_test::PhysicsSandboxRuntimeTestAccess;
 };
 
 struct PhysicsSandboxCudaSearchMetrics {
@@ -1155,19 +1124,6 @@ struct PhysicsSandboxCudaSearchMetrics {
     std::array<std::uint64_t, 24> sessionBytes{};
     std::uint32_t lanes = 0u;
     std::uint32_t mostLanes = 0u;
-    // Twin CPU search only (zero on GPU backends): thread-summed host time
-    // per stage, simulated ticks, and the FV re-check of a new best.
-    double hostGenerationMilliseconds = 0.0;
-    double hostPhysicsMilliseconds = 0.0;
-    double hostEvaluationMilliseconds = 0.0;
-    double hostSelectionMilliseconds = 0.0;
-    double hostVerificationMilliseconds = 0.0;
-    std::uint32_t hostThreads = 0u;
-    std::uint64_t hostSimulatedTicks = 0u;
-    std::uint64_t hostSharedPrefixTicks = 0u;  // judged from the baseline's states, not simulated
-    bool winnerVerified = false;
-    bool winnerVerificationMatched = false;
-    double winnerVerifiedScore = 0.0;
 };
 
 struct PhysicsSandboxCudaSearchBatch {
@@ -1326,7 +1282,7 @@ private:
                     std::uint32_t count) noexcept;
     friend struct static_scene_test::PhysicsSandboxStaticSceneTestAccess;
     friend struct cuda_test::PhysicsSandboxCudaTestAccess;
-    friend struct twin_test::PhysicsSandboxTwinTestAccess;
+    friend struct runtime_test::PhysicsSandboxRuntimeTestAccess;
     friend class PhysicsSandboxCudaSearchSession;
     friend PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>
             CreatePhysicsSandboxCudaSearchSession(
@@ -1377,9 +1333,6 @@ public:
             double lastRestartTimeSeconds) noexcept;
     PhysicsSandboxResult<bool> UpdateChangedSegmentCount(
             std::uint32_t changedSegmentCount) noexcept;
-    // How long creating the session took, by stage ("world 812 ms, gpu
-    // engine 40 ms, ..."); empty when not measured (twin sessions only).
-    std::string SetupTimes() const;
 
 private:
     struct Impl;
@@ -1420,10 +1373,8 @@ CreatePhysicsSandboxCudaSearchSession(
 
 // A search whose best became its baseline: the session
 // CreatePhysicsSandboxCudaSearchSession makes for the sandbox (its inputs now
-// the promoted best's), made from `previous`. An approximate (twin) session
-// keeps its compiled world, threads and device buffers; an exact one on CUDA
-// or HIP leaves its device memory to the new one; any other is closed,
-// then made anew.
+// the promoted best's), made from `previous`. One on CUDA or HIP leaves its
+// device memory to the new one; any other is closed, then made anew.
 PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>
 PromotePhysicsSandboxCudaSearchSession(
         PhysicsSandbox &sandbox,

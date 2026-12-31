@@ -45,7 +45,7 @@ constexpr std::uint32_t MostRecords = 4096u, StackItems = NEAR_STACK, NoList = 0
 #endif
 #endif
 constexpr std::uint32_t MostHits = NEAR_HITS, MostPairs = NEAR_PAIRS;  // that are in the stages at once
-constexpr std::uint32_t MostContacts = 1024u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car (at most 259 of a warp on eight kinds of maps: 4,096 took 90 MB more on an RTX 5060)
+constexpr std::uint32_t MostContacts = 4096u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp (all of its cars with as many as a car may have), of a car
 // A row that the same launch has written: plain loads (cd::ReadScene's are for what stays the same during a launch).
 template <typename T>
 __device__ __forceinline__ T ReadBack(const T *from) {
@@ -663,6 +663,8 @@ struct Search {
 #pragma unroll
                 for (std::uint32_t k = 0u; k < 4u; ++k) to[k] = w[k];
                 BackOf(whose)->tag[slot][StepWarps != 1u ? whose & 31u : whose] = {touch.point.x, at << 4u | s << 1u | (touch.what >> 8u & 1u)};
+            } else if (at >= MostContacts) {   // (its tag is not written: the car counts as one with too many contacts, or OrderAll would follow what lay there before)
+                atomicOr(&PlaceOf(whose).touches, 0x8000u);
             }
         }
         if constexpr (StepWarps == 1u) touches += __popc(who);

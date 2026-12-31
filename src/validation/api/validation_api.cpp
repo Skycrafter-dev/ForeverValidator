@@ -50,7 +50,6 @@
 #include <forevervalidator/experimental/temporal_history.h>
 #include <forevervalidator/experimental/trigger_zone.h>
 #include "simulation/backends/simulation_backend.h"
-#include "simulation/backends/twin/twin_backend.h"
 #if FOREVERVALIDATOR_HAS_HIP
 #include "simulation/backends/hip/hip_state_bridge.h"
 #endif
@@ -61,7 +60,7 @@
 #include "validation/evaluation/replay_validation_session.h"
 #include "validation/api/physics_sandbox_static_scene_test_access.h"
 #include "validation/api/physics_sandbox_cuda_test_access.h"
-#include "validation/api/physics_sandbox_twin_test_access.h"
+#include "validation/api/physics_sandbox_runtime_test_access.h"
 #include "validation/planning/replay_asset_route.h"
 #include "validation/planning/replay_challenge_map_preload.h"
 #include "validation/planning/search_event_capacity.h"
@@ -239,61 +238,6 @@ ValidationError CudaScopeError(
             std::string(ReplayMapEnvironmentName(route.mapEnvironment)) +
             "/" + ReplayVehicleModelName(route.vehicleModel);
     return error;
-}
-
-// The twin models Stadium maps with the StadiumCar, outside Stunts mode
-// (docs/twin/design.md; Stunts is out of scope by the user's decision).
-bool IsTwinSupportedRoute(const ReplayAssetRoute &route) noexcept {
-    return route.mapEnvironment == route.decorationEnvironment &&
-           route.mapEnvironment == ReplayMapEnvironment::Stadium &&
-           route.vehicleModel == ReplayVehicleModel::StadiumCar &&
-           route.validationMode != ReplayValidationMode::Stunts;
-}
-
-ValidationError TwinScopeError(
-        const ReplayAssetRoute &route,
-        const ReplayIdentity &identity) {
-    const bool stunts = route.validationMode == ReplayValidationMode::Stunts;
-    ValidationError error = MakeError(
-            ValidationErrorCategory::Simulation,
-            ValidationErrorCode::TwinUnavailable,
-            ValidationStage::SimulationStartup,
-            ValidationFailureReason::TwinUnsupportedSimulationScope,
-            identity,
-            stunts ? "twin: Stunts mode is not supported"
-                   : "twin: only Stadium maps with the StadiumCar are supported");
-    error.relatedAsset =
-            std::string(ReplayMapEnvironmentName(route.mapEnvironment)) +
-            "/" + ReplayVehicleModelName(route.vehicleModel) +
-            (stunts ? "/Stunts" : "");
-    return error;
-}
-
-// Refuses the twin before any asset is loaded when it cannot run; the
-// debug delegate (TwinValidationOptions) needs only FV and always runs.
-std::optional<ValidationError> TwinAvailabilityError(
-        const ValidationOptions &options,
-        const ReplayIdentity &identity) {
-    if (options.twin.debugDelegateToOptimizedCpu) {
-        return std::nullopt;
-    }
-    const TwinBackendDiagnostics twin = QueryTwinBackendDiagnostics();
-    // Only a build without the twin refuses up front. A twin whose step is
-    // still incomplete runs FV's load and prestart, the hand-off and the
-    // world compile, and fails at the first tick it cannot run, with the
-    // timeline's diagnostic (src/twin/fv/twin_timeline.cpp).
-    if (twin.IsReady() || twin.status != TwinBackendStatus::NotCompiled) {
-        return std::nullopt;
-    }
-    return MakeError(
-            ValidationErrorCategory::Simulation,
-            ValidationErrorCode::TwinUnavailable,
-            ValidationStage::SimulationStartup,
-            twin.status == TwinBackendStatus::NotCompiled
-                    ? ValidationFailureReason::TwinNotCompiled
-                    : ValidationFailureReason::TwinNotImplemented,
-            identity,
-            twin.diagnostic.c_str());
 }
 
 ValidationStatus ToPublicStatus(ReplayValidationStatus status) {
@@ -486,8 +430,7 @@ constexpr bool FollowsMapChanges(SimulationBackend backend) {
     return backend == SimulationBackend::Reference ||
            backend == SimulationBackend::OptimizedCpu ||
            backend == SimulationBackend::Cuda ||
-           backend == SimulationBackend::Hip ||
-           backend == SimulationBackend::Twin;
+           backend == SimulationBackend::Hip;
 }
 
 // Whether an engine runs RaceClipPlan::scripts.
@@ -973,12 +916,6 @@ ValidationFailureReason ExecutionReason(
         return backend == SimulationBackend::Hip
                 ? ValidationFailureReason::HipExecutionFailed
                 : ValidationFailureReason::CudaExecutionFailed;
-    case ReplayValidationExecutionResult::TwinUnavailable:
-        return ValidationFailureReason::TwinNotCompiled;
-    case ReplayValidationExecutionResult::TwinNotImplemented:
-        return ValidationFailureReason::TwinNotImplemented;
-    case ReplayValidationExecutionResult::TwinExecutionFailed:
-        return ValidationFailureReason::TwinExecutionFailed;
     }
     return ValidationFailureReason::UnexpectedFailure;
 }
@@ -1034,21 +971,6 @@ ValidationError ExecutionError(
         diagnostic = hip ? "HIP backend execution failed"
                          : "CUDA backend execution failed";
         break;
-    case ReplayValidationExecutionResult::TwinUnavailable:
-        code = ValidationErrorCode::TwinUnavailable;
-        stage = ValidationStage::SimulationStartup;
-        diagnostic = "twin backend unavailable";
-        break;
-    case ReplayValidationExecutionResult::TwinNotImplemented:
-        code = ValidationErrorCode::TwinUnavailable;
-        stage = ValidationStage::SimulationStartup;
-        diagnostic = "twin backend is not implemented yet";
-        break;
-    case ReplayValidationExecutionResult::TwinExecutionFailed:
-        code = ValidationErrorCode::TwinExecutionFailed;
-        stage = ValidationStage::SimulationStep;
-        diagnostic = "twin backend execution failed";
-        break;
     case ReplayValidationExecutionResult::Success:
     case ReplayValidationExecutionResult::MissingInput:
     case ReplayValidationExecutionResult::InvalidPlan:
@@ -1064,14 +986,6 @@ ValidationError ExecutionError(
     ValidationError error = MakeError(
             category, code, stage, ExecutionReason(result, backend),
             identity, diagnostic);
-    if (result == ReplayValidationExecutionResult::TwinUnavailable ||
-        result == ReplayValidationExecutionResult::TwinNotImplemented) {
-        const std::string twinDiagnostic =
-                QueryTwinBackendDiagnostics().diagnostic;
-        if (!twinDiagnostic.empty()) {
-            error.diagnostic = twinDiagnostic;
-        }
-    }
     if (result == ReplayValidationExecutionResult::CudaUnavailable ||
         result == ReplayValidationExecutionResult::CudaInitializationFailed ||
         result == ReplayValidationExecutionResult::CudaExecutionFailed) {
@@ -1848,8 +1762,6 @@ Result<RaceValidation> ValidateInWorld(
         const ReplayValidationConfiguration &requestedConfiguration,
         MapWorldDifference *difference,
         const RaceAssumptions *given = nullptr) {
-    // The twin backend's session runs FV optimized_cpu for loading and the
-    // prestart and hands the timeline to the twin (ExecuteTwinTimeline).
     ReplaySimulationSession simulationSession(options.backend);
     CGameCtnReplayChallengeMapPreload preload;
     const ReplayChallengePreloadResult preloadResult = preload.Preload(
@@ -1904,19 +1816,6 @@ Result<RaceValidation> ValidateInWorld(
                 replayFile, route.validationMode, simulationSession,
                 definition.Value(), requestedConfiguration);
     }
-    const auto recordedCountdownMs = [&] {
-        return RecordedCountdownMs(
-                replayFile, route.validationMode, simulationSession,
-                definition.Value(), configuration);
-    };
-    if (options.backend == SimulationBackend::Twin) {
-        // The twin's own run cannot tell: it is never exact.
-        if (given == nullptr) {
-            configuration.validationPrestartMs = recordedCountdownMs();
-        }
-        simulationSession.ConfigureTwinTimeline(
-                options.twin, configuration.validationPrestartMs);
-    }
     const auto validate = [&] {
         return ValidateReplayFile(
                 replayFile,
@@ -1935,9 +1834,10 @@ Result<RaceValidation> ValidateInWorld(
             configuration.validationPrestartMs == StockCountdownMs &&
             configuration.ghostClockMs == 0u;
     if (validation && given == nullptr &&
-        options.backend != SimulationBackend::Twin &&
         LeavesRecordingAtStart(validation.Value().validation)) {
-        configuration.validationPrestartMs = recordedCountdownMs();
+        configuration.validationPrestartMs = RecordedCountdownMs(
+                replayFile, route.validationMode, simulationSession,
+                definition.Value(), configuration);
         if (configuration.validationPrestartMs !=
             requestedConfiguration.validationPrestartMs) {
             tmnf::simulation::RestoreGameRandomState(randomState);
@@ -1962,10 +1862,6 @@ Result<RaceValidation> ValidateInWorld(
         ValidationError error =
                 ExecutionError(validation.Error(), identity,
                                options.backend);
-        if (options.backend == SimulationBackend::Twin &&
-            !simulationSession.TwinDiagnostic().empty()) {
-            error.diagnostic = simulationSession.TwinDiagnostic();
-        }
         if ((options.backend == SimulationBackend::Cuda ||
              options.backend == SimulationBackend::Hip ||
              options.backend == SimulationBackend::Vulkan) &&
@@ -1979,7 +1875,7 @@ Result<RaceValidation> ValidateInWorld(
     assumed.countdownMs = configuration.validationPrestartMs;
     assumed.ghostClockMs = configuration.ghostClockMs;
     std::optional<ReplayInvalidCause> cause;
-    if (given == nullptr && options.backend != SimulationBackend::Twin &&
+    if (given == nullptr &&
         validation.Value().validation.wrongSimulation) {
         cause = FindInvalidCause(replayFile, route.validationMode,
                                  simulationSession, definition.Value(),
@@ -2132,31 +2028,12 @@ Result<RaceValidation> ValidateInRecordedWorld(
             *world == EMapWorld::Game && difference.any &&
             ExpectedWorld(replayFile, prepared, difference.blockOutsideMap) !=
                     EMapWorld::Game;
-    const bool approximate = options.backend == SimulationBackend::Twin;
-    const auto fits = [approximate](const ReplayValidationResult &result) {
-        return approximate ? result.status == ReplayValidationStatus::Valid
-                           : ReproducesRecording(result);
-    };
-    if (!gameIsUnlikely && fits(best.Value().validation)) return best;
-
-    std::vector<EMapWorld> others =
-            OtherWorlds(replayFile, *world, difference);
-    if (approximate && !others.empty()) {
-        // The twin only follows a recording approximately: the exact engine
-        // tells the worlds apart.
-        ValidationOptions exactOptions = options;
-        exactOptions.backend = SimulationBackend::OptimizedCpu;
-        EMapWorld recorded = *world;
-        tmnf::simulation::ResetGameRandomSequence();
-        if (!ValidateInRecordedWorld(replayFile, route, prepared, identity,
-                                     exactOptions, configuration,
-                                     &recorded) ||
-            recorded == *world) {
-            return best;
-        }
-        others = {recorded};
+    if (!gameIsUnlikely && ReproducesRecording(best.Value().validation)) {
+        return best;
     }
-    for (const EMapWorld other : others) {
+
+    for (const EMapWorld other :
+         OtherWorlds(replayFile, *world, difference)) {
         map = replayFile.MapInput();
         SetWorld(other, prepared, map);
         tmnf::simulation::ResetGameRandomSequence();
@@ -2168,7 +2045,7 @@ Result<RaceValidation> ValidateInRecordedWorld(
             continue;
         }
         const ReplayValidationResult &result = next.Value().validation;
-        if (approximate || ReproducesRecording(result)) {
+        if (ReproducesRecording(result)) {
             *world = other;
             return next;
         }
@@ -2249,13 +2126,7 @@ Result<RaceValidation> ValidateOnRecordedMap(
     Result<RaceValidation> validation = ValidateInRecordedWorld(
             replay, route, prepared, identity, options, configuration,
             &recorded->world);
-    // The twin's own run is never exact.
-    const bool approximate = options.backend == SimulationBackend::Twin;
-    const auto repeats = [&](const ReplayValidationResult &result) {
-        return approximate ? result.status == ReplayValidationStatus::Valid
-                           : ReproducesRecording(result);
-    };
-    if (validation && repeats(validation.Value().validation)) {
+    if (validation && ReproducesRecording(validation.Value().validation)) {
         recorded->repeats = true;
         return validation;
     }
@@ -2272,11 +2143,8 @@ Result<RaceValidation> ValidateOnRecordedMap(
     const bool better =
             second &&
             (!validation ||
-             (approximate
-                      ? repeats(second.Value().validation)
-                      : second.Value().validation.reproducedSamples >
-                                validation.Value()
-                                        .validation.reproducedSamples));
+             second.Value().validation.reproducedSamples >
+                     validation.Value().validation.reproducedSamples);
     if (!better) {
         replay.SetMapInput(std::move(stored));
         return validation;
@@ -2470,18 +2338,6 @@ Result<ValidationReport> RunReplayValidation(
         !IsCudaSupportedRoute(route)) {
         return Result<ValidationReport>::Failure(
                 CudaScopeError(route, identity, options.backend));
-    }
-    if (options.backend == SimulationBackend::Twin) {
-        if (!IsTwinSupportedRoute(route)) {
-            return Result<ValidationReport>::Failure(
-                    TwinScopeError(route, identity));
-        }
-        std::optional<ValidationError> unavailable =
-                TwinAvailabilityError(options, identity);
-        if (unavailable.has_value()) {
-            return Result<ValidationReport>::Failure(
-                    std::move(*unavailable));
-        }
     }
 
     const ReplayValidationConfiguration configuration =
@@ -3724,8 +3580,6 @@ struct PhysicsSandbox::Impl {
 struct PhysicsSandboxCudaSearchSession::Impl {
     std::unique_ptr<simulation::CudaSearchExecutor> executor;
     std::unique_ptr<simulation::VulkanSearchExecutor> vulkanExecutor;
-    // Twin CPU search (configuration.twin, docs/twin/m13-search.md).
-    std::unique_ptr<simulation::TwinSearchExecutor> twinExecutor;
 #if FOREVERVALIDATOR_HAS_HIP
     std::unique_ptr<simulation::HipSearchExecutor> hipExecutor;
 #endif
@@ -3746,8 +3600,7 @@ struct PhysicsSandboxCudaSearchSession::Impl {
     SimulationBackend backend = SimulationBackend::Cuda;
 
     bool HasExecutor() const noexcept {
-        return executor != nullptr || vulkanExecutor != nullptr ||
-                twinExecutor != nullptr
+        return executor != nullptr || vulkanExecutor != nullptr
 #if FOREVERVALIDATOR_HAS_HIP
                 || hipExecutor != nullptr
 #endif
@@ -3756,9 +3609,6 @@ struct PhysicsSandboxCudaSearchSession::Impl {
 
     simulation::CudaSearchBatchExecution EvaluateBaseline(
             const std::function<bool()> &cancellationRequested) {
-        if (twinExecutor) {
-            return twinExecutor->EvaluateBaseline(cancellationRequested);
-        }
 #if FOREVERVALIDATOR_HAS_HIP
         if (hipExecutor) {
             return simulation::hip_bridge::ToCudaResult(
@@ -3774,10 +3624,6 @@ struct PhysicsSandboxCudaSearchSession::Impl {
             std::uint64_t firstCandidateId,
             std::uint32_t candidateCount,
             const std::function<bool()> &cancellationRequested) {
-        if (twinExecutor) {
-            return twinExecutor->RunBatch(
-                    firstCandidateId, candidateCount, cancellationRequested);
-        }
 #if FOREVERVALIDATOR_HAS_HIP
         if (hipExecutor) {
             return simulation::hip_bridge::ToCudaResult(
@@ -3798,10 +3644,6 @@ struct PhysicsSandboxCudaSearchSession::Impl {
     bool ReserveBatchCapacity(
             std::uint32_t candidateCount,
             std::string *diagnostic) {
-        if (twinExecutor) {
-            return twinExecutor->ReserveBatchCapacity(
-                    candidateCount, diagnostic);
-        }
 #if FOREVERVALIDATOR_HAS_HIP
         if (hipExecutor) {
             return hipExecutor->ReserveBatchCapacity(
@@ -3816,9 +3658,6 @@ struct PhysicsSandboxCudaSearchSession::Impl {
     }
 
     std::uint32_t BatchCapacity() const noexcept {
-        if (twinExecutor) {
-            return twinExecutor->BatchCapacity();
-        }
 #if FOREVERVALIDATOR_HAS_HIP
         if (hipExecutor) {
             return hipExecutor->BatchCapacity();
@@ -3830,7 +3669,6 @@ struct PhysicsSandboxCudaSearchSession::Impl {
     }
 
     bool UpdateChangedSegmentCount(std::uint32_t count) noexcept {
-        if (twinExecutor) return twinExecutor->UpdateChangedSegmentCount(count);
 #if FOREVERVALIDATOR_HAS_HIP
         if (hipExecutor) return hipExecutor->UpdateChangedSegmentCount(count);
 #endif
@@ -3839,7 +3677,6 @@ struct PhysicsSandboxCudaSearchSession::Impl {
 
     bool UpdateConditionConstants(
             const std::vector<simulation::SearchConditionConstantUpdate> &updates) noexcept {
-        if (twinExecutor) return twinExecutor->UpdateConditionConstants(updates);
 #if FOREVERVALIDATOR_HAS_HIP
         if (hipExecutor) return hipExecutor->UpdateConditionConstants(updates);
 #endif
@@ -3849,10 +3686,6 @@ struct PhysicsSandboxCudaSearchSession::Impl {
     bool UpdateConditionTimes(
             double lastImprovementTimeSeconds,
             double lastRestartTimeSeconds) noexcept {
-        if (twinExecutor) {
-            return twinExecutor->UpdateConditionTimes(
-                    lastImprovementTimeSeconds, lastRestartTimeSeconds);
-        }
 #if FOREVERVALIDATOR_HAS_HIP
         if (hipExecutor) {
             return hipExecutor->UpdateConditionTimes(
@@ -4099,29 +3932,13 @@ std::array<GmVec3, 4> WheelShapeRadii(
     return radii;
 }
 
-// The rest poses of the wheels' collision shapes, for the twin.
-void FillWheelShapeRestPoses(const VehicleSimulationDefinition &vehicle, float (&poses)[4][12]) {
-    const auto &wheels = vehicle.wheels.wheels;
-    for (std::size_t wheel = 0u; wheel < std::size(poses) && wheel < wheels.size(); ++wheel) {
-        const GmIso4 &rest = wheels[wheel].restSurfacePose;
-        const GmVec3 *const parts[4] = {&rest.rotation.basisX, &rest.rotation.basisY, &rest.rotation.basisZ,
-                                        &rest.translation};
-        for (int part = 0; part < 4; ++part) {
-            poses[wheel][3 * part] = parts[part]->x;
-            poses[wheel][3 * part + 1] = parts[part]->y;
-            poses[wheel][3 * part + 2] = parts[part]->z;
-        }
-    }
-}
-
 // The wheels' collision shapes for WheelShapeDistance: each wheel's radii (a
-// sphere's radius on all three) into the programs' instructions, and the
-// wheels' rest poses for the twin. Whether a program measures to one.
+// sphere's radius on all three) into the programs' instructions. Whether a
+// program measures to one.
 bool FillWheelShapes(const ReplaySimulationDefinition &definition,
                      simulation::CudaSearchEvaluatorConfiguration *evaluator,
                      std::vector<simulation::CudaSearchConditionInstruction> *condition) {
     const std::array<GmVec3, 4> radii = WheelShapeRadii(definition.vehicle, evaluator->wheelRound);
-    FillWheelShapeRestPoses(definition.vehicle, evaluator->wheelShapeRestPoses);
     bool used = false;
     const auto put = [&](simulation::CudaSearchConditionInstruction &instruction) {
         if (instruction.opcode != simulation::CudaSearchConditionOpcode::WheelShapeDistance) return;
@@ -4420,7 +4237,6 @@ bool FillOtherCars(const ReplaySimulationDefinition &definition,
             car.wheelRadii[wheel][1] = radii[wheel].y;
             car.wheelRadii[wheel][2] = radii[wheel].z;
         }
-        FillWheelShapeRestPoses(vehicle, car.wheelShapeRestPoses);
     }
     return true;
 }
@@ -6087,16 +5903,6 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
                                  "invalid sandbox creation request"));
         }
-        if (options.backend == SimulationBackend::Twin) {
-            // design.md §8.2: the twin sandbox (AdvanceTicks etc. on a
-            // TwinState) is not built yet. Load on optimized_cpu and use
-            // <forevervalidator/experimental/twin.h>.
-            return PhysicsSandboxResult<PhysicsSandbox>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
-                                 "the twin backend has no physics sandbox "
-                                 "yet; load the sandbox on optimized_cpu "
-                                 "and use experimental/twin.h"));
-        }
         return PhysicsSandboxResult<PhysicsSandbox>::Success(PhysicsSandbox(
                 std::make_unique<PhysicsSandbox::Impl>(
                         std::move(providers), options)));
@@ -6131,10 +5937,9 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
                     SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
                                  "source sandbox is not loaded"));
         }
-        // (Vulkan and Twin simulate other parts of a map's race)
+        // (Vulkan simulates other parts of a map's race)
         if (source.impl_->options.backend == SimulationBackend::Vulkan ||
             backend == SimulationBackend::Vulkan ||
-            backend == SimulationBackend::Twin ||
             !simulation::IsSimulationBackendSupported(backend)) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
@@ -6338,26 +6143,6 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
             execution.simulationActiveBlocksPerMultiprocessor;
     result.metrics.simulationTheoreticalOccupancy =
             execution.simulationTheoreticalOccupancy;
-    if (twinExecutor) {
-        const simulation::TwinSearchHostMetrics &host =
-                twinExecutor->LastMetrics();
-        result.metrics.hostGenerationMilliseconds =
-                host.generationMilliseconds;
-        result.metrics.hostPhysicsMilliseconds = host.physicsMilliseconds;
-        result.metrics.hostEvaluationMilliseconds =
-                host.evaluationMilliseconds;
-        result.metrics.hostSelectionMilliseconds =
-                host.selectionMilliseconds;
-        result.metrics.hostVerificationMilliseconds =
-                host.verificationMilliseconds;
-        result.metrics.hostThreads = host.threads;
-        result.metrics.hostSimulatedTicks = host.simulatedTicks;
-        result.metrics.hostSharedPrefixTicks = host.sharedPrefixTicks;
-        result.metrics.winnerVerified = host.winnerVerified;
-        result.metrics.winnerVerificationMatched =
-                host.winnerVerificationMatched;
-        result.metrics.winnerVerifiedScore = host.winnerVerifiedScore;
-    }
     if (!execution.best.valid) {
         return PhysicsSandboxResult<
                 PhysicsSandboxCudaSearchBatch>::Success(
@@ -6626,11 +6411,6 @@ PhysicsSandboxCudaSearchSession::UpdateChangedSegmentCount(
     return PhysicsSandboxResult<bool>::Success(true);
 }
 
-std::string PhysicsSandboxCudaSearchSession::SetupTimes() const {
-    return impl_ && impl_->twinExecutor ? impl_->twinExecutor->SetupTimes()
-                                        : std::string();
-}
-
 PhysicsSandboxResult<bool>
 PhysicsSandboxCudaSearchSession::UpdateConditionConstants(
         const std::vector<PhysicsSandboxCudaConditionConstantUpdate> &updates) noexcept {
@@ -6687,22 +6467,17 @@ PromotePhysicsSandboxCudaSearchSession(
         PhysicsSandboxCudaSearchSession &&previous,
         const PhysicsSandboxCudaSearchConfiguration &configuration) noexcept {
     try {
-        const bool useTwin = configuration.twin.has_value();
         PhysicsSandboxCudaSearchSession previousSession(std::move(previous));
-        // a twin session carries over; of an exact one on CUDA or HIP its device memory does
-        // (closed as the new one is made); any other is closed before one is made
-        const bool keepPrevious = useTwin && previousSession.impl_ && previousSession.impl_->twinExecutor;
-        const bool sameBackend = !useTwin && previousSession.impl_ && sandbox.impl_ &&
+        // of a session on CUDA or HIP its device memory carries over (closed as
+        // the new one is made); any other is closed before one is made
+        const bool sameBackend = previousSession.impl_ && sandbox.impl_ &&
                 previousSession.impl_->backend == sandbox.impl_->options.backend;
-        if (!keepPrevious && !sameBackend) previousSession.impl_.reset();
+        if (!sameBackend) previousSession.impl_.reset();
         if (!sandbox.impl_ || !sandbox.impl_->loaded ||
             !sandbox.impl_->session ||
-            (!useTwin &&
-             sandbox.impl_->options.backend != SimulationBackend::Cuda &&
+            (sandbox.impl_->options.backend != SimulationBackend::Cuda &&
              sandbox.impl_->options.backend != SimulationBackend::Hip &&
              sandbox.impl_->options.backend != SimulationBackend::Vulkan) ||
-            (useTwin &&
-             sandbox.impl_->options.backend != SimulationBackend::OptimizedCpu) ||
             configuration.maximumBatchSize == 0u ||
             !(configuration.launchMilliseconds >= 0.0) ||
             !std::isfinite(configuration.launchMilliseconds) ||
@@ -6714,9 +6489,9 @@ PromotePhysicsSandboxCudaSearchSession(
                             "invalid CUDA search session request"));
         }
         const PhysicsSandbox::Impl &source = *sandbox.impl_;
-        const bool useVulkan = !useTwin &&
+        const bool useVulkan =
                 source.options.backend == SimulationBackend::Vulkan;
-        const bool useHip = !useTwin &&
+        const bool useHip =
                 source.options.backend == SimulationBackend::Hip;
         if (useVulkan) {
             const auto wantsPoints = [](const auto &instructions) {
@@ -6765,7 +6540,7 @@ PromotePhysicsSandboxCudaSearchSession(
                     return field >= Field::WheelGroundContact0 && field <= Field::WheelSurface3;
                 }
             };
-            if (useVulkan || (useTwin && configuration.twin->debugDelegateToOptimizedCpu) ||
+            if (useVulkan ||
                 configuration.scoringReadFields.size() > 64u ||
                 !std::all_of(configuration.scoringReadFields.begin(),
                              configuration.scoringReadFields.end(), supported)) {
@@ -7045,7 +6820,7 @@ PromotePhysicsSandboxCudaSearchSession(
             internal.modifiers.push_back(converted);
         }
         // Accepted checkpoint events are reconstructed by the CUDA kernel
-        // (and its generated HIP twin); the Vulkan kernels do not track them.
+        // (and the HIP one generated from it); the Vulkan kernels do not track them.
         if (useVulkan &&
             std::holds_alternative<PhysicsSandboxCudaCheckpointEvaluator>(
                     configuration.evaluator)) {
@@ -7344,73 +7119,17 @@ PromotePhysicsSandboxCudaSearchSession(
         std::string diagnostic;
         std::unique_ptr<simulation::CudaSearchExecutor> executor;
         std::unique_ptr<simulation::VulkanSearchExecutor> vulkanExecutor;
-        std::unique_ptr<simulation::TwinSearchExecutor> twinExecutor;
 #if FOREVERVALIDATOR_HAS_HIP
         std::unique_ptr<simulation::HipSearchExecutor> hipExecutor;
 #endif
         std::vector<ReplayControlTick> baselineTicks;   // from the branch on
-        if (!useTwin && !useVulkan) {
+        if (!useVulkan) {
             baselineTicks.reserve(endCursor - source.cursor);
             for (std::size_t index = source.cursor; index < endCursor; ++index) {
                 baselineTicks.push_back(source.controlPlan->Tick(index));
             }
         }
-        if (useTwin) {
-            simulation::TwinSearchExecutorSource twinSource;
-            twinSource.session = source.session.get();
-            const ReplaySimulationDefinition definition = source.definition;
-            const auto challenge = source.challengeMetadata;
-            const ReplayControlTick firstTick = source.controlPlan->Tick(0u);
-            const std::uint32_t seed = source.inputMetadata.validationSeed;
-            twinSource.startSession =
-                    [definition, challenge, firstTick, seed](
-                            ReplaySimulationSession &session) {
-                        session.ConfigureReplayRace(
-                                challenge.playMode.value_or(
-                                        EChallengePlayMode::Race),
-                                challenge.isLapRace,
-                                challenge.isLapRace ? challenge.lapCount
-                                                    : 1u);
-                        return session.StartIncremental(
-                                       definition, firstTick, seed) ==
-                               ReplaySimulationRunResult::Success;
-                    };
-            twinSource.timeline.reserve(endCursor);
-            for (std::size_t index = 0u; index < endCursor; ++index) {
-                twinSource.timeline.push_back(
-                        source.controlPlan->Tick(index));
-            }
-            twinSource.branchCursor = source.cursor;
-            twinSource.validationSeed = source.inputMetadata.validationSeed;
-            twinSource.options.threads = configuration.twin->threads;
-            twinSource.options.policy = configuration.twin->policy;
-            twinSource.options.collision = configuration.twin->collision;
-            twinSource.options.debugDelegateToOptimizedCpu =
-                    configuration.twin->debugDelegateToOptimizedCpu;
-            twinSource.options.debugAllowUnfinishedEngine =
-                    configuration.twin->debugAllowUnfinishedEngine;
-            twinSource.definition =
-                    std::make_shared<const ReplaySimulationDefinition>(
-                            source.definition);
-            twinSource.options.verifyWinners =
-                    configuration.twin->verifyWinners;
-            twinSource.options.gpu = configuration.twin->gpu;
-            twinSource.options.branchAtFirstChange =
-                    configuration.twin->branchAtFirstChange;
-            twinSource.replayName = source.identity.name;
-            if (keepPrevious &&
-                previousSession.impl_->twinExecutor->Rebaseline(internal, twinSource, &diagnostic)) {
-                twinExecutor = std::move(previousSession.impl_->twinExecutor);
-            } else if (keepPrevious && diagnostic.find(simulation::kGpuReset) != std::string::npos) {
-                // (the card is lost: a new session on it would go on as if nothing had been)
-                previousSession.impl_.reset();
-            } else {
-                previousSession.impl_.reset();
-                diagnostic.clear();
-                twinExecutor = simulation::CreateTwinSearchExecutor(
-                        std::move(internal), std::move(twinSource), &diagnostic);
-            }
-        } else if (useVulkan) {
+        if (useVulkan) {
             previousSession.impl_.reset();
             vulkanExecutor = source.session->CreateVulkanSearchExecutor(
                     std::move(internal), source.cursor, &diagnostic);
@@ -7429,7 +7148,7 @@ PromotePhysicsSandboxCudaSearchSession(
                     previousSession.impl_ ? std::move(previousSession.impl_->executor) : nullptr,
                     std::move(baselineTicks));
         }
-        if (!executor && !vulkanExecutor && !twinExecutor
+        if (!executor && !vulkanExecutor
 #if FOREVERVALIDATOR_HAS_HIP
             && !hipExecutor
 #endif
@@ -7442,16 +7161,13 @@ PromotePhysicsSandboxCudaSearchSession(
                             memory ? PhysicsSandboxErrorCode::AllocationFailed
                                    : PhysicsSandboxErrorCode::SimulationFailed,
                             diagnostic.empty()
-                                    ? (useTwin
-                                       ? "twin search session creation failed"
-                                       : "CUDA search session creation failed")
+                                    ? "CUDA search session creation failed"
                                     : diagnostic));
         }
         auto impl =
                 std::make_unique<PhysicsSandboxCudaSearchSession::Impl>();
         impl->executor = std::move(executor);
         impl->vulkanExecutor = std::move(vulkanExecutor);
-        impl->twinExecutor = std::move(twinExecutor);
 #if FOREVERVALIDATOR_HAS_HIP
         impl->hipExecutor = std::move(hipExecutor);
 #endif
@@ -7662,109 +7378,22 @@ std::size_t cuda_test::PhysicsSandboxCudaTestAccess::Cursor(
 }
 
 std::shared_ptr<const ReplaySimulationInstanceClone>
-twin_test::PhysicsSandboxTwinTestAccess::RuntimeClone(
+runtime_test::PhysicsSandboxRuntimeTestAccess::RuntimeClone(
         const PhysicsSandboxState &state) noexcept {
     return state.impl_ ? state.impl_->runtimeClone : nullptr;
 }
 
-const ReplaySimulationSession *twin_test::PhysicsSandboxTwinTestAccess::Session(
+const ReplaySimulationSession *runtime_test::PhysicsSandboxRuntimeTestAccess::Session(
         const PhysicsSandbox &sandbox) noexcept {
     return sandbox.impl_ && sandbox.impl_->loaded ? sandbox.impl_->session.get() : nullptr;
 }
 
-const ReplaySimulationDefinition *twin_test::PhysicsSandboxTwinTestAccess::Definition(
+const ReplaySimulationDefinition *runtime_test::PhysicsSandboxRuntimeTestAccess::Definition(
         const PhysicsSandbox &sandbox) noexcept {
     return sandbox.impl_ && sandbox.impl_->loaded ? &sandbox.impl_->definition : nullptr;
 }
 
-std::uint32_t twin_test::PhysicsSandboxTwinTestAccess::PrestartMs(
-        const PhysicsSandbox &sandbox) noexcept {
-    return sandbox.impl_ ? sandbox.impl_->options.prestartDurationMs
-                         : StockCountdownMs;
-}
-
-namespace {
-// The control plan's tick at `cursor` (AdvanceControlPlan's choice between the replacement and the base).
-const ReplayControlTick *PlanTickAt(const SandboxControlPlanStorage &plan, std::size_t cursor) noexcept {
-    if (!plan.base || cursor >= plan.Size()) return nullptr;
-    if (!plan.replacement.empty() && cursor >= plan.replacementBegin &&
-        cursor - plan.replacementBegin < plan.replacement.size()) {
-        return &plan.replacement[cursor - plan.replacementBegin];
-    }
-    return &plan.base->ticks[cursor];
-}
-}  // namespace
-
-bool twin_test::PhysicsSandboxTwinTestAccess::NextTickControls(
-        const PhysicsSandbox &sandbox, TickControls *controls) noexcept {
-    if (controls == nullptr || !sandbox.impl_ || !sandbox.impl_->loaded ||
-        !sandbox.impl_->controlPlan) {
-        return false;
-    }
-    const ReplayControlTick *tick =
-            PlanTickAt(*sandbox.impl_->controlPlan, sandbox.impl_->cursor);
-    if (tick == nullptr) return false;
-    *controls = TickControls{tick->controls.lowSpeedGateA,
-                             tick->controls.lowSpeedGateB,
-                             tick->controls.steering};
-    return true;
-}
-
-bool twin_test::PhysicsSandboxTwinTestAccess::NextTick(
-        const PhysicsSandbox &sandbox, ReplayControlTick *tick) noexcept {
-    if (tick == nullptr || !sandbox.impl_ || !sandbox.impl_->loaded ||
-        !sandbox.impl_->controlPlan) {
-        return false;
-    }
-    const ReplayControlTick *planned =
-            PlanTickAt(*sandbox.impl_->controlPlan, sandbox.impl_->cursor);
-    if (planned == nullptr) return false;
-    *tick = *planned;
-    return true;
-}
-
-PhysicsSandboxResult<PhysicsSandboxStateView>
-twin_test::PhysicsSandboxTwinTestAccess::AdvanceTickWithControls(
-        PhysicsSandbox &sandbox, const TickControls &controls) noexcept {
-    try {
-        auto &impl = sandbox.impl_;
-        const ReplayControlTick *planned =
-                impl && impl->loaded && impl->controlPlan && impl->session
-                ? PlanTickAt(*impl->controlPlan, impl->cursor)
-                : nullptr;
-        if (planned == nullptr) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
-                                 "invalid sandbox tick advance"));
-        }
-        ReplayControlTick tick = *planned;
-        tick.controls.lowSpeedGateA = controls.gateA;
-        tick.controls.lowSpeedGateB = controls.gateB;
-        tick.controls.steering = controls.steering;
-        tmnf::simulation::DeterministicExecutionScope deterministicScope;
-        if (!deterministicScope.Established()) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
-                                 "deterministic execution mode is unavailable"));
-        }
-        const ReplaySimulationRunResult result =
-                impl->session->AdvanceTicks(&tick, 1u, 0u);
-        if (result != ReplaySimulationRunResult::Success ||
-            !deterministicScope.Restore()) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
-                                 "sandbox tick advance failed"));
-        }
-        ++impl->cursor;
-        return impl->ReadView();
-    } catch (...) {
-        return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                SandboxError(PhysicsSandboxErrorCode::UnexpectedFailure,
-                             "unexpected sandbox advance failure"));
-    }
-}
-
-bool twin_test::PhysicsSandboxTwinTestAccess::ReplaceRuntimeClone(
+bool runtime_test::PhysicsSandboxRuntimeTestAccess::ReplaceRuntimeClone(
         PhysicsSandboxState &state,
         const ReplaySimulationInstanceClone &clone) noexcept {
     try {

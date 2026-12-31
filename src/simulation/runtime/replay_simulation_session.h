@@ -150,36 +150,13 @@ public:
 
     std::unique_ptr<ReplaySimulationSession> ClonePrepared() const;
     // The same prepared scene on another backend: on a graphics card it is
-    // uploaded, not loaded again. Null for Twin, which has no session.
+    // uploaded, not loaded again.
     std::unique_ptr<ReplaySimulationSession> ClonePrepared(
             forevervalidator::SimulationBackend backend) const;
 
-    // SimulationBackend::Twin (docs/twin/integration.md): the session runs as
-    // optimized_cpu; SimulateTimeline runs the ticks up to and including
-    // `handoffMs` (the prestart, = PhysicsSandbox race time 0) on FV
-    // and hands the rest to the twin (or, with the debug delegate, keeps
-    // stepping FV optimized_cpu).
-    void ConfigureTwinTimeline(
-            const forevervalidator::TwinValidationOptions &options,
-            std::uint32_t handoffMs);
-    const std::string &TwinDiagnostic() const noexcept;
-    // Twin world compile inputs (src/twin/fv/twin_world_build.h): the
-    // installed static models and the race start spawn (the first start
-    // line's spawn, the location SimulateTimeline starts the runtime at).
-    const StaticSceneModelCollection &StaticModels() const noexcept;
-    bool StartSpawnLocation(std::uint32_t startLine, GmIso4 &location) const;
     std::vector<GmIso4> StartLineSpawnLocations() const;
     // Tells the map's scripts what the game knows about its blocks.
     void DescribeBlocks(TMUnlimiterMapScripts &scripts) const;
-    // The twin's compiled world for this scene, under the key of what it is
-    // compiled from: made by build unless this session or a copy of it has
-    // one (a search starts a twin session again for every promoted best, and
-    // rebuilds the bests on a copy). One that is being made is waited for.
-    // Dropped with the scene (Reset, PreloadChallenge, InstallStaticScene).
-    std::shared_ptr<const void> TwinWorldFor(
-            std::uint64_t key,
-            const std::function<std::shared_ptr<const void>()> &build) const;
-
     void Reset();
     bool PreloadChallenge(CGameCtnChallengeConstruction &construction);
     bool InstallStaticScene(StaticSceneModelCollection models);

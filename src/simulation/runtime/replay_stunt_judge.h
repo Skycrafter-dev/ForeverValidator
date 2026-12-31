@@ -22,8 +22,6 @@ namespace forevervalidator::simulation::stunts {
 enum class Status : std::uint32_t {
     Success = 0u,
     EventCapacityExceeded = 1u,
-    DiscontinuousTick = 2u,
-    NotReady = 3u,
 };
 
 namespace detail {

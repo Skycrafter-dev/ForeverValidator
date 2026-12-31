@@ -1,8 +1,8 @@
-// The exact and the Twin GPU engine with nvcc and cl.exe as the host compiler (Windows): the GCC builtins and attributes
-// their sources spell, for both of nvcc's passes. Force-included there (CMakeLists.txt, src/twin/CMakeLists.txt); nothing
+// The GPU engine with nvcc and cl.exe as the host compiler (Windows): the GCC builtins and attributes
+// their sources spell, for both of nvcc's passes. Force-included there (CMakeLists.txt); nothing
 // elsewhere. (__builtin_assume_aligned is nvcc's own with every host compiler.)
-#ifndef TW_CUDA_MSVC_COMPAT_H
-#define TW_CUDA_MSVC_COMPAT_H
+#ifndef FOREVERVALIDATOR_CUDA_MSVC_COMPAT_H
+#define FOREVERVALIDATOR_CUDA_MSVC_COMPAT_H
 
 #if defined(_MSC_VER) && !defined(__clang__)
 
@@ -19,7 +19,7 @@
 #define __builtin_memcpy memcpy
 #define __builtin_prefetch(...) ((void)0)
 
-__host__ __device__ inline int TwBuiltinCtz(unsigned x) {
+__host__ __device__ inline int FvBuiltinCtz(unsigned x) {
 #if defined(__CUDA_ARCH__)
     return __ffs(static_cast<int>(x)) - 1;
 #else
@@ -28,15 +28,15 @@ __host__ __device__ inline int TwBuiltinCtz(unsigned x) {
     return static_cast<int>(index);
 #endif
 }
-__host__ __device__ inline int TwBuiltinPopcount(unsigned x) {
+__host__ __device__ inline int FvBuiltinPopcount(unsigned x) {
 #if defined(__CUDA_ARCH__)
     return __popc(x);
 #else
     return static_cast<int>(__popcnt(x));
 #endif
 }
-#define __builtin_ctz(x) TwBuiltinCtz(static_cast<unsigned>(x))
-#define __builtin_popcount(x) TwBuiltinPopcount(static_cast<unsigned>(x))
+#define __builtin_ctz(x) FvBuiltinCtz(static_cast<unsigned>(x))
+#define __builtin_popcount(x) FvBuiltinPopcount(static_cast<unsigned>(x))
 
 #endif
 

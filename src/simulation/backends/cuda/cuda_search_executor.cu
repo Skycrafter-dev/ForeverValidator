@@ -4384,7 +4384,7 @@ __device__ __noinline__ double DistanceAtCheck(
 // The point of the track that q stands for is on the triangle, at |q o r| <=
 // |q| R from c, so both are at least dist(c, triangle) - R; and that distance
 // is at least the one to the triangle's plane, to its box and to the
-// trigger's box. (As the Twin's: twin/gpu/tw_gpu_distance.cuh.)
+// trigger's box.
 struct DistanceTriggerBounds {
     float lower[3];
     float upper[3];
@@ -8634,6 +8634,7 @@ struct CudaSearchExecutor::Impl {
     double timerTicksPerMillisecond = 1.0e6;
     double simulationTimeScale = 1.0;
     double baselineTimeScale = 1.0;   // (the baseline alone: its launches say nothing of a full batch's)
+    double presentTimeScale = 1.0;   // (MoverWay::Present's)
     double captureTimeScale = 1.0;
     MappedCancellation cancellation;
     DeviceAllocation<DeviceSample> globalBestSample;
@@ -8986,11 +8987,12 @@ struct CudaSearchExecutor::Impl {
 
 #if FOREVERVALIDATOR_SEARCH_CORE
     // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
-    // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts).
+    // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts). With blocks that move whole batches may be its own (MoverWay):
+    // all of the GPU, or as much as a third of the memory allows.
     void ShareScratch() {
-        coreScratchShare = FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
-        const std::size_t room = MemoryRoom();
-        while (coreScratchShare < 16u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > room / 8u) coreScratchShare *= 2u;
+        coreScratchShare = moverBoxes != 0u ? 1u : FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
+        const std::size_t most = MemoryRoom() / (moverBoxes != 0u ? 3u : 8u);
+        while (coreScratchShare < 16u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > most) coreScratchShare *= 2u;
     }
 #endif
 
@@ -9057,7 +9059,7 @@ struct CudaSearchExecutor::Impl {
             return 0u;
         }
 #if FOREVERVALIDATOR_SEARCH_CORE
-        if (usesCore) lanes = 1u;   // (the baseline's; the others' are coreRecords)
+        if (usesCore && moverBoxes == 0u) lanes = 1u;   // (the baseline's; the others' are coreRecords, but those of MoverWay::Present)
 #endif
         return 2u * lanes * SimulationRecordWords();
     }
@@ -10924,7 +10926,14 @@ struct CudaSearchExecutor::Impl {
                 simulationResume.Get(), CandidatePool{}, snapshots};
         simulation.pool.resumeStride = scratchLanes;
 #if FOREVERVALIDATOR_SEARCH_CORE
-        if (usesCore) simulation.pool.resumeStride = 1u;
+        const bool nearMovers = usesCore && pooled && moverBoxes != 0u;
+        if (nearMovers) moverWay.Begin(slotCount);
+        // (a batch of the present kernel's own, as if there were no core: it has every block of the GPU, and its cars in groups)
+        const bool presentAlone = nearMovers && moverWay.way == MoverWay::Present && MoverWay::Said() == 0u;
+        const bool byCore = usesCore && !presentAlone;
+        if (byCore) simulation.pool.resumeStride = 1u;
+#else
+        constexpr bool byCore = false, presentAlone = false;
 #endif
         error = cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
         if (pooled) {
@@ -10948,7 +10957,7 @@ struct CudaSearchExecutor::Impl {
                                           std::uint32_t *running) {
             if (pooled) {
 #if FOREVERVALIDATOR_SEARCH_CORE
-                if (usesCore) return LaunchCore(simulation, resumed, limits, running, simulationSlices.LastRunning());
+                if (byCore) return LaunchCore(simulation, resumed, limits, running, simulationSlices.LastRunning());
 #endif
                 GroupLanes(simulation, slices++);
             }
@@ -10958,10 +10967,10 @@ struct CudaSearchExecutor::Impl {
         double simulationMostScale = 4.0;
 #if FOREVERVALIDATOR_SEARCH_CORE
         // (all of the core's blocks run at once; one that ends early had nothing left to do)
-        if (usesCore && pooled) simulationMostScale = 1.0;
+        if (byCore && pooled) simulationMostScale = 1.0;
 #endif
 #if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
-        if (usesCore && pooled) {
+        if (byCore && pooled) {
             MakeCoreMap(cancelRequested);
             if (coreWay != nullptr) {
                 if (coreMap.Get() != nullptr && !coreWay->WantsTable()) { cudaDeviceSynchronize(); coreMap.Give(); }   // (another session may have it, or its memory)
@@ -10969,15 +10978,11 @@ struct CudaSearchExecutor::Impl {
             }
         }
 #endif
-#if FOREVERVALIDATOR_SEARCH_CORE
-        const bool nearMovers = usesCore && pooled && moverBoxes != 0u;
-        if (nearMovers) moverWay.Begin(slotCount);
-#endif
         const cudaError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
-                          SimulationLimits(simulation.blocks, pooled),
+                          byCore ? SimulationLimits(simulation.blocks, pooled) : Limits(simulation.blocks),
                           configuration.launchMilliseconds,
-                          baseline ? baselineTimeScale : simulationTimeScale, sliceRunning.Get(),
+                          baseline ? baselineTimeScale : presentAlone ? presentTimeScale : simulationTimeScale, sliceRunning.Get(),
                           sliceRunningHost.Get(), launchSimulation,
                           cancelRequested, simulationMostScale)
                 : launchSimulation(false, SliceLimits{}, nullptr);
@@ -10993,14 +10998,14 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_SEARCH_CORE
         if (nearMovers) {
             std::uint32_t whys[CoreWhys]{};
-            const bool counted = cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess;
+            const bool counted = presentAlone ? cudaDeviceSynchronize() == cudaSuccess : cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess;
             if (counted && Sliced() && !cancelRequested()) moverWay.End(whys[CoreNearMovers], whys[CoreDrove]);
             if (counted && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
                 std::fprintf(stderr, "moving blocks: %u boxes at %u clocks, %u ticks near them left, %u driven, way %u; ms: stays %.1f, present %.1f, comes back %.1f\n", moverBoxes, moverRows,
-                             whys[CoreNearMovers], whys[CoreDrove], static_cast<unsigned>(moverWay.way), moverWay.milliseconds[0], moverWay.milliseconds[1], moverWay.milliseconds[2]);
+                             presentAlone ? slotCount * timelineTickCount : whys[CoreNearMovers], whys[CoreDrove], static_cast<unsigned>(moverWay.way), moverWay.milliseconds[0], moverWay.milliseconds[1], moverWay.milliseconds[2]);
             }
         }
-        if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
+        if (byCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
             if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess) {
                 std::fprintf(stderr, "search core: %u attempts, %u ticks driven, left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",

@@ -39,6 +39,8 @@ struct TableSearch : Search {
 #pragma unroll
                 for (std::uint32_t k = 0u; k < 4u; ++k) to[k] = w[k];
                 back->tag[slot][whose] = {touch.point.x, at << 4u | (touch.what >> 9u & 7u) << 1u | (touch.what >> 8u & 1u)};
+            } else if (at >= MostContacts) {   // (as Search::Exact does)
+                atomicOr(&b.place[whose].touches, 0x8000u);
             }
     }
     // The exact test of the map table's triangles: as near_exact.cuh does it, whose general way goes a surface that does not stand straight and a car whose matrix has a zero.

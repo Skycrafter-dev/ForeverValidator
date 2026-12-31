@@ -42,11 +42,11 @@ struct Scenario {
     std::uint32_t largest;   // attempts in the largest batch
 };
 const Scenario kScenarios[] = {
-    {"short-speed", "twin/5149520.Replay.Gbx", 500, 100, 60, Target::Speed, "r", 61440u},
+    {"short-speed", "+5149520.Replay.Gbx", 500, 100, 60, Target::Speed, "r", 61440u},
     {"wide-speed", "+10084269_10088356_speeding-owling-teching.Replay.Gbx", 1000, 800, 500, Target::Speed, "I", 61440u},
     {"mid-checkpoint", "+1006511_11258110_Venom.Replay.Gbx", 1650, 600, 300, Target::Checkpoint, "es", 61440u},
     {"wide-distance", "+1097360_1111120_A-Place-For-My-Tech.Replay.Gbx", 1500, 800, 500, Target::Distance, "I", 61440u},
-    {"long-finish", "twin/5148728.Replay.Gbx", -1, 0, 900, Target::Finish, "esi", 61440u},
+    {"long-finish", "+5148728.Replay.Gbx", -1, 0, 900, Target::Finish, "esi", 61440u},
     {"short-distance", "+tmnf-10655046.Replay.Gbx", 1200, 100, 80, Target::Distance, "ei", 61440u},
     {"clips-speed", "replays/tmunlimiter-20-trigger-mass.Replay.Gbx", 400, 300, 200, Target::Speed, "ei", 61440u},
     {"island-speed", "+u6-tmuf-5633238-6477092.Replay.Gbx", 300, 400, 250, Target::Speed, "rs", 61440u},
