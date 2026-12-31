@@ -37,11 +37,21 @@ inline constexpr char kGpuMemoryShortfall[] = "not enough GPU memory: ";
 // reset it, and nothing on it is what it was (ForeverTAS looks for it too).
 inline constexpr char kGpuReset[] = "its driver probably reset it";
 
-// What a search leaves free: 15% of the card, at least 512 MiB. Where others hold most of the card (ours: what is free now and what the
-// searches hold) a quarter of what they leave, at least those 512 MiB: 15% of an 8 GB card would be all that the kernels' stacks leave of 2 GB.
+// What a search leaves free: 15% of the card. Where others hold most of the card (ours: what is free now and what the searches hold) a quarter
+// of what they leave, at least 64 MiB. (It was 512 MiB at the least: with 1.5 GB free the kernels' stacks take 0.9 to 1.3 of them, and a search
+// waited for ever for memory that nobody else had.)
 inline std::uint64_t GpuMemoryKeptFree(std::uint64_t total, std::uint64_t ours) {
-    return std::max<std::uint64_t>(512ull * 1024 * 1024,
+    return std::max<std::uint64_t>(64ull * 1024 * 1024,
             std::min<std::uint64_t>(total / 100 * 15 + (total % 100 * 15 + 99) / 100, ours / 4));
+}
+// NVIDIA's driver takes a stack for every thread that the card can hold when a kernel is launched, be it for one attempt, as large as the largest
+// kernel so far wants it, and keeps it. (frame: a kernel's bytes a thread. On an RTX 5060, 30 x 2,048 threads, 0.70 to 0.73 of the product was gone.)
+inline std::uint64_t GpuStackBytes(std::uint64_t frame, std::uint64_t threads) { return frame * threads / 4u * 3u; }
+// Whether a kernel with such a frame leaves enough of the free memory to search with. taken: the largest frame launched so far; always: the
+// frame of a kernel that runs in any case.
+inline bool GpuStacksLeaveRoom(std::uint64_t frame, std::uint64_t taken, std::uint64_t always, std::uint64_t threads, std::uint64_t available) {
+    if (frame <= std::max(taken, always)) return true;
+    return available >= GpuStackBytes(frame - taken, threads) + (std::uint64_t{128} << 20);
 }
 // What this process's searches hold of the cards' memory.
 inline std::atomic<std::uint64_t> &GpuSearchMemoryHeld() {

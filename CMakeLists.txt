@@ -1190,6 +1190,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-core-way
              COMMAND forevervalidator-core-way-tests)
 
+    add_executable(forevervalidator-launch-start-tests
+        tests/launch_start_tests.cpp)
+    target_include_directories(
+        forevervalidator-launch-start-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    forevervalidator_configure_target(
+        forevervalidator-launch-start-tests)
+    add_test(NAME forevervalidator-launch-start
+             COMMAND forevervalidator-launch-start-tests)
+
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
     target_include_directories(forevervalidator-ordered-search-admission-tests PRIVATE
