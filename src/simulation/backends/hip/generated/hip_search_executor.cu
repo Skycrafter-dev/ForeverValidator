@@ -10205,6 +10205,7 @@ struct HipSearchExecutor::Impl {
                                  : SetHipCoreConstants(coreConstants.get(), sizeof(CoreConstants));
                 if (error != hipSuccess) return error;
                 owners[here] = coreId;
+                slices.KernelBegins();   // (the first time this loads the card's code: the processor's time, not a launch's)
             }
             error = LaunchRuntimeKernelImpl(byTable ? CoreTableKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
                                             std::index_sequence_for<CoreArguments>{}, byTable ? 0u : CoreSharedBytes(blockWarps));
