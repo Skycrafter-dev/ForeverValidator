@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -129,6 +130,9 @@ private:
     std::vector<CMwNodRef<CGameCtnBlockInfo>> ownedBlockInfos_;
     std::vector<std::unique_ptr<CGameCtnBlock>> blocks_;
     std::vector<std::unique_ptr<CGameCtnBlock>> retiredBlocks_;
+    // All that can suppress a block: a copy of one keeps what suppressed it.
+    std::unordered_set<const CGameCtnBlock *> suppressors_;
+    std::size_t lastRemovedAt_ = 0u;   // in blocks_, where RemoveBlock looks first
 
     struct BlockSuppressionCandidate {
         CGameCtnBlock *target = nullptr;

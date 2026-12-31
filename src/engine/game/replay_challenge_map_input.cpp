@@ -309,6 +309,16 @@ CGameCtnReplayMapInput::BlockAt(u32 index) const {
 
 const CGameCtnReplayMapInputBlock *
 CGameCtnReplayMapInput::FindBlock(CGameCtnReplayBlockPlacementId id) const {
+    // Mostly they are in the order of their numbers, which no two share.
+    const auto inOrder = std::lower_bound(
+            blocks.begin(), blocks.end(), id,
+            [](const CGameCtnReplayMapInputBlock &block,
+               CGameCtnReplayBlockPlacementId sought) {
+                return block.Id().Ordinal() < sought.Ordinal();
+            });
+    if (inOrder != blocks.end() && inOrder->Id() == id) {
+        return &*inOrder;
+    }
     for (const CGameCtnReplayMapInputBlock &block : blocks) {
         if (block.Id() == id) {
             return &block;

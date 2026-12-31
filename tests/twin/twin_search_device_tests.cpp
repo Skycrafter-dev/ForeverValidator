@@ -198,10 +198,11 @@ static void Candidates() {
 }
 
 // Whole slots (GenerateSlots): their controls against CandidateGenerator's events played by hand, and on a map with scripts what the
-// scripts hear in each tick, as the control plan lists it (ReplayScriptInputs::Add).
+// scripts hear in each tick, as the control plan lists it (ReplayScriptInputs::Add), and on a Stunts map the keys' last changes at
+// each tick (StuntsFromState).
 static void Slots() {
     Random r{std::mt19937(7u)};
-    unsigned heard = 0u, slots = 0u;
+    unsigned heard = 0u, slots = 0u, changes = 0u;
     for (int n = 0; n < 600; ++n) {
         const ts::MutationProgram p = Program(r);
         ts::CandidateGenerator host(p);
@@ -241,6 +242,9 @@ static void Slots() {
         P.counters = counters.data();
         P.heardAt = at.data();
         P.heard = inputs.data();
+        std::vector<tw::gpu::StuntChange> stunts(cap * kSlots);
+        P.stuntChanges = stunts.data();
+        P.stuntPrestartMs = n % 2 == 0 ? 2600u : 0u;
         ts::GenerateSlots(P, 0u, events.data(), temporary.data(), pass.data(), eligible.data());
         for (std::uint32_t s = 0u; s < kSlots; ++s) {
             ts::GeneratedCandidate want;
@@ -254,7 +258,12 @@ static void Slots() {
             ++slots;
             fv::cuda_search_detail::DeviceControlState state = p.mutableBoundaryControls;
             std::size_t next = 0u;
+            const auto started = fv::cuda_search_detail::StuntsFromState(state, P.stuntPrestartMs);
+            std::uint32_t lastMs[6];
+            for (int i = 0; i < 6; ++i) lastMs[i] = started.lastChangeTimeMs[i];
+            const tw::gpu::StuntChange *change = stunts.data() + s * cap;
             for (std::uint32_t t = 0u; same && t < kTicks; ++t) {
+                for (; (change->at >> 3) <= t; ++change, ++changes) lastMs[change->at & 7u] = change->timeMs;   // (StuntInputsOf)
                 ReplayScriptInputs list;
                 while (next < want.events.size() && want.events[next].timeMs <= static_cast<std::int64_t>(t + 1u) * 10 - p.mutableFromTimeMs) {
                     const Event &e = want.events[next++];
@@ -274,18 +283,20 @@ static void Slots() {
                 same = static_cast<std::uint32_t>(static_cast<std::int32_t>(c.steering * 65536.0f)) % (1u << 18) == word % (1u << 18) &&
                        (c.lowSpeedGateA > 0.0f) == ((word >> 18 & 1u) != 0u) && (c.lowSpeedGateB > 0.0f) == ((word >> 19 & 1u) != 0u) &&
                        (word & bits[t]) != 0u && (where & 15u) == list.count;
+                const auto keys = fv::cuda_search_detail::StuntsFromState(state, P.stuntPrestartMs);
+                for (int i = 0; same && i < 6; ++i) same = keys.lastChangeTimeMs[i] == lastMs[i];
                 heard += list.count;
                 for (std::uint32_t i = 0u; same && i < list.count; ++i) {
                     const tw::gpu::ScriptInput &x = inputs[(where >> 4) + i];
                     same = x.kind == static_cast<std::uint32_t>(list.inputs[i].kind) && x.value == list.inputs[i].value;
                 }
             }
-            Expect(same, "a slot's controls or its scripts' inputs");
+            Expect(same, "a slot's controls, its scripts' inputs or its keys' times");
             if (failures > 10) return;
         }
     }
-    std::printf("slots: %u, %u inputs heard by scripts\n", slots, heard);
-    Expect(slots > 2000u && heard > 10000u, "the slots cover what they should");
+    std::printf("slots: %u, %u inputs heard by scripts, %u changes of a key\n", slots, heard, changes);
+    Expect(slots > 2000u && heard > 10000u && changes > 10000u, "the slots cover what they should");
 }
 
 int main() {

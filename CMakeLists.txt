@@ -644,6 +644,21 @@ if(FOREVERVALIDATOR_BUILD_SEARCH_BENCH)
     endif()
 endif()
 
+option(FOREVERVALIDATOR_BUILD_CPU_MATRIX
+       "Build forevervalidator-cpu-matrix: the optimized CPU against stored Reference results, and its speed, per map" OFF)
+if(FOREVERVALIDATOR_BUILD_CPU_MATRIX)
+    add_executable(forevervalidator-cpu-matrix
+        tools/search_bench/cpu_matrix.cpp)
+    target_link_libraries(forevervalidator-cpu-matrix PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-cpu-matrix)
+    if(FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
+        set_property(TARGET forevervalidator-cpu-matrix PROPERTY
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    endif()
+endif()
+
 # Experimental twin engine (docs/twin/integration.md): twin libraries, the
 # "twin" backend in forevervalidator_core, experimental/twin.h, CTest tests.
 option(FOREVERVALIDATOR_BUILD_TWIN
@@ -798,6 +813,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-cuda-exact-math-pair
              COMMAND forevervalidator-cuda-exact-math-pair-tests)
 
+    add_executable(forevervalidator-search-angle-tests
+        tests/search_angle_tests.cpp)
+    forevervalidator_configure_target(forevervalidator-search-angle-tests)
+    target_include_directories(forevervalidator-search-angle-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME forevervalidator-search-angle
+             COMMAND forevervalidator-search-angle-tests)
+
     add_executable(forevervalidator-thin-triangle-contact-tests
         tests/thin_triangle_contact_tests.cpp)
     target_link_libraries(forevervalidator-thin-triangle-contact-tests PRIVATE
@@ -919,17 +941,17 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
     foreach(engine cuda hip)
         # one of the test's Pieces each, so that none takes a card a minute
-        foreach(part RANGE 1 42)
+        foreach(part RANGE 1 43)
             add_test(NAME forevervalidator-search-race-clips-${engine}-${part}
                      COMMAND forevervalidator-search-race-clips-tests
-                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/42)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/43)
             set_tests_properties(forevervalidator-search-race-clips-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
     endforeach()
-    foreach(part RANGE 1 32)
+    foreach(part RANGE 1 33)
         add_test(NAME forevervalidator-search-race-clips-twin-${part}
                  COMMAND forevervalidator-search-race-clips-tests
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/32)
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/33)
         set_tests_properties(forevervalidator-search-race-clips-twin-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
@@ -1244,10 +1266,12 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                 collision
                 race
                 finish_time_origin
+                search_angle
                 search_slices)
             set(hip_test_source
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/hip_${hip_test}_tests.cpp")
             if(hip_test STREQUAL "search_branch_state" OR
+               hip_test STREQUAL "search_angle" OR
                hip_test STREQUAL "search_winner_reduction" OR
                hip_test STREQUAL "finish_time_origin")
                 set(hip_test_source
@@ -1260,6 +1284,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             target_include_directories(
                 forevervalidator-hip-${hip_test}-tests PRIVATE
                 "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests"
                 "${FOREVERVALIDATOR_HIP_INCLUDE_DIR}")
             if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
                 target_compile_definitions(
@@ -1462,6 +1487,22 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             forevervalidator-cuda-map-fill-tests)
         add_test(NAME forevervalidator-cuda-map-fill
                  COMMAND forevervalidator-cuda-map-fill-tests)
+
+        add_executable(forevervalidator-cuda-search-angle-tests
+            tests/cuda_search_angle_tests.cu)
+        target_include_directories(
+            forevervalidator-cuda-search-angle-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        target_link_libraries(
+            forevervalidator-cuda-search-angle-tests PRIVATE
+            CUDA::cudart
+            Threads::Threads)
+        forevervalidator_configure_target(
+            forevervalidator-cuda-search-angle-tests)
+        add_test(NAME forevervalidator-cuda-search-angle
+                 COMMAND forevervalidator-cuda-search-angle-tests)
+        set_tests_properties(forevervalidator-cuda-search-angle PROPERTIES SKIP_RETURN_CODE 77)
 
         add_executable(forevervalidator-cuda-search-winner-reduction-tests
             tests/cuda_search_winner_reduction_tests.cu)

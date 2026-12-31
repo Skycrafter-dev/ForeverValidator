@@ -63,25 +63,39 @@ public:
     // The map has scripts, which hear every input: the generation makes their lists too (Heard), and no two slots share a job.
     // Before the first Reserve.
     void SetScripts();
+    // A Stunts map: ticks[t] what every slot's tick t shares, startMs the keys' last changes at the branch (as
+    // cuda_search_detail::StuntsFromState with prestartMs). The generation lists each slot's changes (Stunts). After Init and after
+    // every Rebase; SetAllRun with it (the same controls may come from other keys).
+    bool SetStunts(const tw::stunts::TickInputs *ticks, const std::uint32_t *startMs, std::uint32_t prestartMs, std::string *error);
+    // Every slot runs, also those with the same controls (their programs read the iteration). Before the first batch.
+    void SetAllRun();
+    // Scripted targets with so many objectives: the slots' outcomes have theirs (Objectives). Before the first Reserve.
+    void SetObjectives(std::uint32_t count);
     // Every set's buffers for chunks of up to `slots` (allocation synchronizes the device: before a batch's first launch).
     bool Reserve(std::size_t slots, std::string *error);
 
     // Chunk of `n` slots (ids firstId..) on job set `set`'s stream: generation, controls, prefix, order, dedupe, jobs.
     // prefix: the batch's baseline judge after every tick (prefixCount), prefixStop: the tick of its first verdict
-    // other than Continue (UINT32_MAX: none), stopStatus: that verdict as a SlotStatus value.
+    // other than Continue (UINT32_MAX: none), stopStatus: that verdict as a SlotStatus value; prefixObjectives: with SetObjectives,
+    // kScriptedDoubles after each of those ticks.
     bool Generate(int set, void *stream, std::uint64_t firstId, std::uint32_t n, bool baseline, std::uint32_t changedSegmentCount,
                   const tw::gpu::JudgeState *prefix, std::uint32_t prefixCount, std::uint32_t prefixStop, std::uint8_t stopStatus,
+                  const double *prefixObjectives,
                   std::string *error);
     // The chunk's jobs for SearchEngine::SubmitJobs (device pointers; the count is on the device).
     const tw::gpu::SearchJob *Jobs(int set) const;
     const std::uint32_t *Controls(int set) const;
     const std::uint32_t *JobCount(int set) const;
     tw::gpu::ScriptRun Heard(int set) const;   // inputsAt and inputs (SetScripts)
+    tw::gpu::StuntRun Stunts(int set) const;   // (SetStunts)
     // After the lane kernel (same stream): every slot's outcome to the host (and, for Pose, the jobs' results).
     // Nothing while *open (device memory, SearchEngine::LanesOpen): the lanes left jobs, and Finish comes again after them.
-    bool Finish(int set, void *stream, const tw::gpu::SearchResult *results, const unsigned long long *open, bool pose, std::string *error);
+    // scripted: the jobs' objectives (SearchEngine::DeviceScripted), null without.
+    bool Finish(int set, void *stream, const tw::gpu::SearchResult *results, const unsigned long long *open, bool pose, const double *scripted,
+                std::string *error);
     // Valid once the set's stream is done (SearchEngine::Wait).
     const DeviceSlot *Slots(int set) const;
+    const double *Objectives(int set) const;   // SetObjectives: each slot's scores, then its metric values (count each)
     const tw::gpu::SearchResult *Results(int set) const;   // Pose only
     std::uint32_t PhysicsSlots(int set) const;   // slots that needed the lane runner (with their duplicates)
     std::uint32_t JobsRun(int set) const;        // jobs the lane runner ran

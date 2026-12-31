@@ -14,6 +14,7 @@
 #include <variant>
 #include <vector>
 
+#include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/input_state.h>
 #include <forevervalidator/validation.h>
@@ -775,6 +776,16 @@ struct PhysicsSandboxCudaScriptedEvaluator {
     std::vector<PhysicsSandboxCudaScriptedObjective> objectives;
 };
 
+// The Gates target (gate_entry.h). Lower is better: a crossing of the last
+// gate within its limits scores its time, a miss (soft) above
+// gate_entry::kMissScoreBase. Approximate physics on the processor for now.
+struct PhysicsSandboxCudaGateEntryEvaluator {
+    std::vector<gate_entry::Gate> gates;   // 1 to 32
+    bool soft = true;
+    double yawWeight = 0.5;
+    double speedWeight = 0.5;
+};
+
 using PhysicsSandboxCudaEvaluator = std::variant<
         PhysicsSandboxCudaVelocityEvaluator,
         PhysicsSandboxCudaPointEvaluator,
@@ -786,7 +797,8 @@ using PhysicsSandboxCudaEvaluator = std::variant<
         PhysicsSandboxCudaConditionTimeEvaluator,
         PhysicsSandboxCudaCheckpointEvaluator,
         PhysicsSandboxCudaCustomVolumeEntryEvaluator,
-        PhysicsSandboxCudaDistanceEvaluator>;
+        PhysicsSandboxCudaDistanceEvaluator,
+        PhysicsSandboxCudaGateEntryEvaluator>;
 
 struct PhysicsSandboxCudaSearchIncumbent {
     bool mutation = false;
@@ -1208,6 +1220,8 @@ public:
     // turboBoostFactor, burnoutPhase, wheelContact, wheelSliding and
     // wheelSurface, and stuntsScore.
     void KeepCarCondition(bool keeps);
+    // The same for wheelShapes and blockClockMs.
+    void KeepWheelShapes(bool keeps);
     // Puts into a state what the tick has of it: tick, timeMs, the car's
     // position, rotation, linearSpeed, angularSpeed, force, torque and
     // localSpeed, body, accelerate, brake, steering, checkpointsCollected,

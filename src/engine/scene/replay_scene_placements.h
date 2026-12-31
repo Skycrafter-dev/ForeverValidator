@@ -164,6 +164,14 @@ struct ReplaySceneLogicalStartPlacement {
     GmIso4 spawnLocation{};
 };
 
+// The blocks that placements refer to.
+struct ReplaySceneBlockReferences {
+    // By one that has been installed, or by one that collides.
+    std::unordered_set<const CGameCtnBlock *> installed;
+    // By a logical one, as RemoveRetiredLogicalBlock removes.
+    std::unordered_set<const CGameCtnBlock *> logicalOnly;
+};
+
 class ReplaySceneBlockPlacements {
 public:
     void Clear();
@@ -182,7 +190,7 @@ public:
     const std::vector<ReplayScenePylonPlacement> &PylonPlacements() const;
     const std::vector<ReplaySceneInstallation> &InstallationStream() const;
     bool ContainsMobil(const CSceneMobil *mobil) const;
-    bool ReferencesBlock(const CGameCtnBlock *block) const;
+    ReplaySceneBlockReferences BlockReferences() const;
     bool Empty() const;
     ReplaySceneModelCounts ModelCounts() const;
     std::optional<GmIso4> FirstSurvivingStartLineSpawn() const;

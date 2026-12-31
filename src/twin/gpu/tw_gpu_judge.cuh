@@ -16,6 +16,7 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
+#include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/trigger_zone.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
@@ -68,7 +69,7 @@ struct ReplayRaceProgress {
 };
 struct CudaCheckpointSlots {
     static constexpr std::size_t WordBits = 32u;
-    static constexpr std::size_t WordCount = 2u;   // the twin's slots (race::kMaxSlots = 64)
+    static constexpr std::size_t WordCount = 2u + race::kMoreSlotWords;   // the twin's slots (race::kMaxSlotsWithMore)
     std::uint32_t words[WordCount];
 };
 struct WheelRealTime {
@@ -226,6 +227,8 @@ __device__ inline void ReadScripts(const model::TwinState &s, const dev::Scripte
 __device__ __forceinline__ void ReadRace(const model::TwinState &s, std::uint32_t cpLastSlot, const JudgeConfig &c, CudaCandidatePhysicsState &state) {
     state.race.checkpointSlotsPassed.words[0] = s.cpSlots[0];
     state.race.checkpointSlotsPassed.words[1] = s.cpSlots[1];
+    for (std::uint32_t w = 0u; w < race::kMoreSlotWords; ++w)
+        state.race.checkpointSlotsPassed.words[2u + w] = c.requiredCheckpoints >= race::kMaxSlots ? race::detail::MoreSlotWord(s, w) : 0u;
     state.race.replayPlayMode = c.playMode;
     ReplayRaceProgress &r = state.race.progress;
     r.checkpointCount = s.cpCount;
@@ -352,6 +355,9 @@ __device__ __forceinline__ bool TooLate(const JudgeConfig &c, CudaSearchEvaluato
     case CudaSearchEvaluatorKind::Distance:
     case CudaSearchEvaluatorKind::CheckpointEvent:
     case CudaSearchEvaluatorKind::ConditionTimeEarliest: return time > c.incumbentScore;
+    case CudaSearchEvaluatorKind::GateEntry:   // (a crossing's time is within the tick)
+        return c.incumbentScore < ::forevervalidator::experimental::gate_entry::kMissScoreBase &&
+               time - static_cast<double>(c.tickDurationMs) > c.incumbentScore;
     case CudaSearchEvaluatorKind::VolumeEntry:
     case CudaSearchEvaluatorKind::CustomVolumeEntry:   // (a time within the tick; the entry speed option has no time)
         return (c.optionFlags & CudaSearchEntrySpeed) == 0u && time - static_cast<double>(c.tickDurationMs) > c.incumbentScore;
@@ -420,6 +426,37 @@ __device__ inline std::uint8_t OnTickLean(const JudgeConfig &c, const CudaSearch
             c.clips != nullptr && c.clips->blocks != nullptr ? model::BlockClockOf(*c.clips->blocks, s.raceClips.blockTicks) : 0u;
     MeasureDistance(c, e, state, publicTime, j);
     return kJudgeContinue;
+}
+
+// The Gates target (the kernel's EvaluateGates): what an attempt keeps of it from tick to tick lies where the held
+// velocity's window does.
+__device__ __noinline__ std::uint8_t OnTickGates(const JudgeConfig &c, const CudaSearchEvaluatorConfiguration &e,
+                                                 const CudaCandidatePhysicsState &state, const PreviousTick &previous,
+                                                 std::int64_t publicTime, JudgeState &j) {
+    namespace gates = ::forevervalidator::experimental::gate_entry;
+    const gates::Settings settings{reinterpret_cast<const gates::Gate *>(e.customVolumeVertices), e.customVolumeVertexCount,
+                                   (e.optionFlags & 1u) != 0u, e.values[0], e.values[1]};
+    const gates::Car before{static_cast<double>(publicTime - c.tickDurationMs),
+                            previous.position[0], previous.position[1], previous.position[2],
+                            {previous.velocity[0], previous.velocity[1], previous.velocity[2]},
+                            {previous.quat[0], previous.quat[1], previous.quat[2], previous.quat[3]}};
+    const auto &body = state.body.current;
+    gates::Car here{static_cast<double>(publicTime), body.position.x, body.position.y, body.position.z,
+                    {body.linearSpeed.x, body.linearSpeed.y, body.linearSpeed.z},
+                    {body.rotationQuat.x, body.rotationQuat.y, body.rotationQuat.z, body.rotationQuat.w}};
+    for (std::uint32_t wheel = 0u; wheel < 4u; ++wheel) {
+        const auto contact = static_cast<CudaSearchConditionValue>(
+                static_cast<std::uint32_t>(CudaSearchConditionValue::WheelGroundContact0) + wheel);
+        here.wheels += ConditionSource(contact, state, 0u, 0.0, 0.0, 0.0, 0.0).x != 0.0 ? 1u : 0u;
+    }
+    gates::State progress;
+    memcpy(&progress, j.velocityHold.scores, sizeof progress);
+    DeviceSample sample;
+    sample.valid = gates::Observe(settings, before, here, state.race.progress.raceCompleted, progress, sample.score, sample.timeMs);
+    memcpy(j.velocityHold.scores, &progress, sizeof progress);
+    if (sample.valid && (!j.valid || sample.score < j.score)) SetBest(j, sample, j.evaluationIndex);
+    ++j.evaluationIndex;
+    return progress.complete != 0u ? TargetDone(e, j, publicTime) : kJudgeContinue;
 }
 
 // TickJudge::OnTick for the targets above (the kernel's order); scripted: the job's objective scores then metric
@@ -516,6 +553,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
         ++j.evaluationIndex;
         return completed ? Settle(e, j) : kJudgeContinue;
     }
+    if (kind == CudaSearchEvaluatorKind::GateEntry) return OnTickGates(c, e, state, previous, publicTime, j);
     if (kind == CudaSearchEvaluatorKind::Distance && DistanceTargetReached(e, state, before, nullptr)) {
         if (!j.valid || static_cast<double>(publicTime) < j.score) {
             DeviceSample sample;

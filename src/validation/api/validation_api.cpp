@@ -3177,6 +3177,12 @@ void WriteCondition(PhysicsSandboxStateView &view, const CSceneVehicleCar::SCond
     view.car.wheelSurface = condition.wheelSurface;
 }
 
+PhysicsSandboxWheelShape ToPublicWheelShape(const GmIso4 &pose, const GmVec3 &radii) {
+    return {{ToPublicVector(pose.rotation.basisX), ToPublicVector(pose.rotation.basisY),
+             ToPublicVector(pose.rotation.basisZ), ToPublicVector(pose.translation)},
+            ToPublicVector(radii)};
+}
+
 PhysicsSandboxAcceptedCheckpointEvent ToPublicEvent(
         const ReplayAcceptedCheckpointEvent &event, std::uint64_t tick, std::uint64_t timeMs) {
     return {event.checkpointSlot, event.checkpointIndex, event.lap, event.eventIndex, tick, timeMs, event.finish};
@@ -3616,11 +3622,7 @@ struct PhysicsSandbox::Impl {
             const GmIso4 *pose = nullptr;
             GmVec3 radii{};
             if (session->ReadCurrentWheelShape(wheel, pose, radii)) {
-                view.wheelShapes[wheel] = {{ToPublicVector(pose->rotation.basisX),
-                                            ToPublicVector(pose->rotation.basisY),
-                                            ToPublicVector(pose->rotation.basisZ),
-                                            ToPublicVector(pose->translation)},
-                                           ToPublicVector(radii)};
+                view.wheelShapes[wheel] = ToPublicWheelShape(*pose, radii);
             } else {
                 view.wheelShapes[wheel] = {{{}, {}, {}, {}}, {}};
             }
@@ -4535,6 +4537,19 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                             evaluator.eventIndex & 0xffffffffull);
                     result.values[5] = static_cast<double>(
                             evaluator.eventIndex >> 32u);
+                } else if constexpr (std::is_same_v<
+                                             T,
+                                             PhysicsSandboxCudaGateEntryEvaluator>) {
+                    static_assert(sizeof(result.customVolumeVertices) >=
+                                          gate_entry::kMaximumGates * sizeof(gate_entry::Gate),
+                                  "the gates fit where a custom volume's corners are");
+                    result.kind = simulation::CudaSearchEvaluatorKind::GateEntry;
+                    result.optionFlags = evaluator.soft ? 1u : 0u;
+                    result.values[0] = evaluator.yawWeight;
+                    result.values[1] = evaluator.speedWeight;
+                    result.customVolumeVertexCount = static_cast<std::uint32_t>(evaluator.gates.size());
+                    std::memcpy(result.customVolumeVertices, evaluator.gates.data(),
+                                evaluator.gates.size() * sizeof(gate_entry::Gate));
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaStuntPointsEvaluator>) {
@@ -5483,6 +5498,7 @@ PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
 struct PhysicsSandboxTicks::Impl {
     ReplayTickRecorder recorder;
     bool keepsConditions = false;
+    bool keepsShapes = false;
     // Before the first of the ticks.
     std::uint64_t tick = 0u;
     std::uint32_t tickDurationMs = 0u;
@@ -5521,6 +5537,16 @@ void PhysicsSandboxTicks::Read(std::size_t index, PhysicsSandboxStateView &state
         WriteCondition(state, condition.car);
         state.stuntsScore = condition.stuntsScore;
     }
+    if (recorder.keepsShapes) {
+        const ReplayTickRecorder::Shapes &shapes = recorder.shapes[index];
+        for (std::size_t wheel = 0u; wheel < shapes.wheels.size(); ++wheel) {
+            const auto &shape = shapes.wheels[wheel];
+            state.wheelShapes[wheel] = shape.hasShape
+                    ? ToPublicWheelShape(shape.pose, shape.radii)
+                    : PhysicsSandboxWheelShape{{{}, {}, {}, {}}, {}};
+        }
+        state.blockClockMs = shapes.blockClockMs;
+    }
     state.acceptedCheckpointEvents.clear();
     for (const ReplayTickRecorder::Event &event : recorder.events) {
         if (event.tick == index) {
@@ -5534,6 +5560,13 @@ void PhysicsSandboxTicks::KeepCarCondition(bool keeps) {
         impl_ = std::make_unique<Impl>();
     }
     impl_->keepsConditions = keeps;
+}
+
+void PhysicsSandboxTicks::KeepWheelShapes(bool keeps) {
+    if (!impl_) {
+        impl_ = std::make_unique<Impl>();
+    }
+    impl_->keepsShapes = keeps;
 }
 
 std::size_t PhysicsSandboxTicks::QuietTicks(std::size_t first, std::size_t last) const noexcept {
@@ -5579,6 +5612,7 @@ PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
         }
         PhysicsSandboxTicks::Impl &kept = *ticks.impl_;
         kept.recorder.keepsConditions = kept.keepsConditions;
+        kept.recorder.keepsShapes = kept.keepsShapes;
         kept.recorder.Begin(count);
         kept.tick = impl_->cursor - impl_->prestartTicks;
         kept.tickDurationMs = impl_->options.tickDurationMs;
@@ -6944,6 +6978,25 @@ PromotePhysicsSandboxCudaSearchSession(
                         PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                     "scripted GPU incumbent objective count differs"));
+            }
+        }
+        if (const auto *gates = std::get_if<PhysicsSandboxCudaGateEntryEvaluator>(
+                    &configuration.evaluator)) {
+            if (useVulkan) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "the Gates target (gate-entry) does not run on Vulkan"));
+            }
+            bool finite = std::isfinite(gates->yawWeight) && std::isfinite(gates->speedWeight);
+            for (const gate_entry::Gate &gate : gates->gates) {
+                double numbers[gate_entry::kGateDoubles];
+                std::memcpy(numbers, &gate, sizeof numbers);
+                for (const double number : numbers) finite &= std::isfinite(number);
+            }
+            if (gates->gates.empty() || gates->gates.size() > gate_entry::kMaximumGates || !finite) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "a Gates target needs 1 to 32 gates of finite numbers"));
             }
         }
         if (const auto *velocity = std::get_if<PhysicsSandboxCudaVelocityEvaluator>(

@@ -51,6 +51,7 @@
 // Compiled into forevervalidator_core when -DFOREVERVALIDATOR_BUILD_TWIN=ON.
 #include "simulation/backends/twin/twin_backend.h"
 #include <forevervalidator/experimental/pose_secondary.h>
+#include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 
 #include <algorithm>
@@ -319,6 +320,7 @@ struct EvaluationView {
     const float (*wheelRestPoses)[12] = nullptr;
     const CudaSearchOtherCar *otherCars = nullptr;   // CudaSearchEvaluatorConfiguration::otherCars
     const tw::model::TwinRaceClips *clips = nullptr;   // of a map with clips or blocks that move
+    bool moreSlots = false;                            // race::TwRaceMap::moreSlots
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
     std::optional<std::uint32_t> stuntsScore;
 };
@@ -499,6 +501,8 @@ public:
         race.lastAcceptedBlockId = cpLastSlot;   // a slot (twin_search::SearchCheckpointEventAccepted)
         state.race.checkpointSlotsPassed.words[0] = s.cpSlots[0];
         state.race.checkpointSlotsPassed.words[1] = s.cpSlots[1];
+        for (std::uint32_t w = 0u; view->moreSlots && w < tw::race::kMoreSlotWords; ++w)
+            state.race.checkpointSlotsPassed.words[2u + w] = tw::race::detail::MoreSlotWord(s, w);
     }
     static GmVec3 LocalSpeed(const CHmsDyna::CHmsStateDyna &frame) {
         const auto dot = [](const GmVec3 &a, const GmVec3 &b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
@@ -576,8 +580,8 @@ struct CpuStuntMath {
 class TwinStuntPhysics final : public CandidatePhysics {
 public:
     TwinStuntPhysics(std::shared_ptr<const experimental::twin::TwinWorld> world,
-            const tw::model::TwinState &start, const stunts::CandidateSidecar &seed)
-        : world_(std::move(world)), start_(start), seed_(seed),
+            const tw::model::TwinState &start, const stunts::CandidateSidecar &seed, bool endsAtRecordedFinish)
+        : world_(std::move(world)), start_(start), seed_(seed), endsAtRecordedFinish_(endsAtRecordedFinish),
           cache_(experimental::twin::internal::NewCollisionCache(world_->Internal())) {}
     bool Begin(std::string *) override {
         state_ = start_;
@@ -596,7 +600,7 @@ public:
         if (count != 1u || events_.status != tw::step::Status::Ok || state_.tickMs != tick.timeMs)
             return false;
         const auto inputs = ToStuntInputs(tick, tick.stuntsInput);
-        recordedFinish_ = inputs.recordedFinish;
+        recordedFinish_ = endsAtRecordedFinish_ && inputs.recordedFinish;
         const tw::stunts::TickContacts contacts{events_.wheelContacts, events_.bodyContacts,
                 {events_.bodyNormalSum[0], events_.bodyNormalSum[1], events_.bodyNormalSum[2]}, events_.respawns};
         return stunts::Advance<CpuStuntMath>(score_,
@@ -622,6 +626,7 @@ private:
     tw::step::Events events_{};
     experimental::twin::internal::CollisionCachePtr cache_;
     std::uint32_t control_ = 0u;
+    bool endsAtRecordedFinish_ = true;   // RecordedFinishEnds
     bool recordedFinish_ = false;
 };
 
@@ -630,8 +635,9 @@ class TwinScriptPhysics final : public CandidatePhysics {
 public:
     // stunts: where the stunt points start, null without them.
     TwinScriptPhysics(std::shared_ptr<const experimental::twin::TwinWorld> world, std::shared_ptr<const tw::fv::ScriptStart> start,
-                      const stunts::CandidateSidecar *stunts)
-        : world_(std::move(world)), start_(std::move(start)), physics_(*world_->Internal().packs) {
+                      const stunts::CandidateSidecar *stunts, bool endsAtRecordedFinish)
+        : world_(std::move(world)), start_(std::move(start)), physics_(*world_->Internal().packs),
+          endsAtRecordedFinish_(endsAtRecordedFinish) {
         if (stunts != nullptr) seed_ = *stunts;
     }
     bool Begin(std::string *diagnostic) override {
@@ -645,7 +651,7 @@ public:
     bool Step(const ReplayControlTick &tick) override {
         control_ = TwinPhysics::ToTwinControl(tick);
         if (!physics_.Step(tick) || physics_.State().tickMs != tick.timeMs) return false;
-        recordedFinish_ = seed_ && tick.actions.finishRace;
+        recordedFinish_ = endsAtRecordedFinish_ && seed_ && tick.actions.finishRace;
         if (!seed_) return true;
         const tw::step::Events &events = physics_.Events();
         const tw::stunts::TickContacts contacts{events.wheelContacts, events.bodyContacts,
@@ -688,6 +694,7 @@ private:
     std::optional<stunts::CandidateSidecar> seed_;
     stunts::CandidateSidecar score_{};
     std::uint32_t control_ = 0u;
+    bool endsAtRecordedFinish_ = true;   // RecordedFinishEnds
     bool recordedFinish_ = false;
 };
 
@@ -813,7 +820,8 @@ public:
         const CudaSearchEvaluatorKind kind = config_.evaluator.kind;
         // the judge's reads beyond the body and the finish (TwinPhysics::ReadFull)
         fullState_ = kind == CudaSearchEvaluatorKind::Scripted || kind == CudaSearchEvaluatorKind::CheckpointEvent ||
-                     kind == CudaSearchEvaluatorKind::Distance || config_.condition.has_value();
+                     kind == CudaSearchEvaluatorKind::Distance || config_.condition.has_value() ||
+                     (kind == CudaSearchEvaluatorKind::GateEntry && GatesReadWheels(config_.evaluator));
         if (fullState_ && source_.options.debugDelegateToOptimizedCpu) {
             return fail("the FV delegate judges velocity, point, pose, volume, stunt and finish targets only");
         }
@@ -945,15 +953,16 @@ public:
             worker->view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
             worker->view.otherCars = config_.evaluator.otherCars;
             worker->view.clips = Clips();
+            worker->view.moreSlots = MoreSlots();
             if (delegate_) {
                 auto physics = std::make_unique<FvPhysics>();
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
                 worker->physics = std::move(physics);
             } else if (scriptStart_) {
-                worker->physics = std::make_unique<TwinScriptPhysics>(twinWorld_, scriptStart_, stuntsBranch_.get());
+                worker->physics = std::make_unique<TwinScriptPhysics>(twinWorld_, scriptStart_, stuntsBranch_.get(), RecordedFinishEnds());
             } else if (stuntsBranch_) {
                 worker->physics = std::make_unique<TwinStuntPhysics>(twinWorld_,
-                        experimental::twin::internal::ToModel(twinBranch_), *stuntsBranch_);
+                        experimental::twin::internal::ToModel(twinBranch_), *stuntsBranch_, RecordedFinishEnds());
             } else if (!InitTwinRunner(*worker, diagnostic)) {
                 return false;
             }
@@ -1369,9 +1378,30 @@ private:
             }
             const auto &tick = source_.timeline[source_.branchCursor + t];
             (*out)[t] = TwinPhysics::ToTwinControl(ControlsFromState(control), tick.actions);
-            if (stuntInputs != nullptr)
+            if (stuntInputs != nullptr) {
                 (*stuntInputs)[t] = ToStuntInputs(tick, StuntsFromState(control, config_.prestartDurationMs));
+                if (!RecordedFinishEnds()) (*stuntInputs)[t].recordedFinish = false;
+            }
         }
+    }
+
+    // On a Stunts map the recording's own finish (an input event) ends the count of the points, so also the attempt. The
+    // finish time is of the car that crosses the line, as in the exact engines: sooner or later than the recording's.
+    bool RecordedFinishEnds() const { return config_.evaluator.kind != CudaSearchEvaluatorKind::FinishTime; }
+
+    static bool GatesReadWheels(const CudaSearchEvaluatorConfiguration &evaluator) {
+        const auto *gates = reinterpret_cast<const experimental::gate_entry::Gate *>(evaluator.customVolumeVertices);
+        return std::any_of(gates, gates + evaluator.customVolumeVertexCount,
+                           [](const experimental::gate_entry::Gate &gate) { return gate.minimumWheels > 0.0; });
+    }
+    static std::uint32_t WheelsOnGround(const CudaCandidatePhysicsState &state) {
+        std::uint32_t count = 0u;
+        for (std::uint32_t wheel = 0u; wheel < 4u; ++wheel) {
+            const CudaSearchConditionValue contact = static_cast<CudaSearchConditionValue>(
+                    static_cast<std::uint32_t>(CudaSearchConditionValue::WheelGroundContact0) + wheel);
+            if (twin_search::ReadScoringField(contact, state).x != 0.0) ++count;
+        }
+        return count;
     }
 
     // The tick before the one judged, as the kernel keeps it: previousPosition, previousVelocity,
@@ -1405,6 +1435,7 @@ private:
         std::uint32_t windowsMet = 0u;   // the conditions' `once` rules met
         PreviousTick before;   // previous[] with the rest of the previous tick
         experimental::VelocityHold velocityHold;
+        experimental::gate_entry::State gates;
         std::uint32_t objectiveCount = 0u;   // Scripted: each objective's best so far
         double objectiveScores[CudaSearchMaximumScriptedObjectives] = {};
         double metricValues[CudaSearchMaximumScriptedObjectives] = {};
@@ -1421,6 +1452,7 @@ private:
     };
     // The words of one attempt's history (0: no program reads the latest ticks).
     // The map's clips and blocks that move, null when it has none.
+    bool MoreSlots() const { return twinWorld_ && twinWorld_->Internal().packs->race.moreSlots; }
     const tw::model::TwinRaceClips *Clips() const { return twinWorld_ ? twinWorld_->Internal().model.clips : nullptr; }
     std::uint32_t TemporalWords() const {
         const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
@@ -1550,6 +1582,39 @@ private:
                 ++evaluationIndex_;
                 return progress.raceCompleted ? Settle() : Verdict::Continue;
             }
+            if (kind == CudaSearchEvaluatorKind::GateEntry) {
+                namespace gate_entry = experimental::gate_entry;
+                // a crossing scores its own time: none on a later tick beats the incumbent's
+                if (incumbent_.valid && incumbent_.score < gate_entry::kMissScoreBase &&
+                    static_cast<double>(publicTime - c.tickDurationMs) >= incumbent_.timeMs) {
+                    return TargetDone(publicTime);
+                }
+                const CHmsDyna::CHmsStateDyna &now = state.body.current;
+                const gate_entry::Car last{static_cast<double>(publicTime - c.tickDurationMs),
+                                           before.position[0], before.position[1], before.position[2],
+                                           {before.velocity[0], before.velocity[1], before.velocity[2]},
+                                           {before.quat[0], before.quat[1], before.quat[2], before.quat[3]}};
+                gate_entry::Car here{static_cast<double>(publicTime), now.position.x, now.position.y, now.position.z,
+                                     {now.linearSpeed.x, now.linearSpeed.y, now.linearSpeed.z},
+                                     {now.rotationQuat.x, now.rotationQuat.y, now.rotationQuat.z, now.rotationQuat.w}};
+                if (e_.fullState_) here.wheels = WheelsOnGround(state);
+                gate_entry::Settings settings;
+                settings.gates = reinterpret_cast<const gate_entry::Gate *>(c.evaluator.customVolumeVertices);
+                settings.count = c.evaluator.customVolumeVertexCount;
+                settings.soft = (c.evaluator.optionFlags & 1u) != 0u;
+                settings.yawWeight = c.evaluator.values[0];
+                settings.speedWeight = c.evaluator.values[1];
+                DeviceSample sample{};
+                sample.valid = gate_entry::Observe(settings, last, here, progress.raceCompleted, gates_, sample.score,
+                                                   sample.timeMs);
+                Identify(&sample, evaluationIndex_);
+                if (StrictlyBetter(sample, best_, false)) {
+                    best_ = sample;
+                    RememberScoringReadings(state);
+                }
+                ++evaluationIndex_;
+                return gates_.complete != 0u ? TargetDone(publicTime) : Verdict::Continue;
+            }
             if (finishTime && !reported_ && !progress.raceCompleted) {
                 // EvaluateState returns an invalid sample here: skip its
                 // 330-byte DeviceSample (exact; the index still advances).
@@ -1664,9 +1729,13 @@ private:
             if ((e_.config_.evaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
                 j->velocityHold = velocityHold_;
             }
+            if constexpr (!std::is_same<J, PrefixJudge>::value) {   // (OnTickGates)
+                if (e_.config_.evaluator.kind == CudaSearchEvaluatorKind::GateEntry) std::memcpy(j->velocityHold.scores, &gates_, sizeof gates_);
+            }
             for (int a = 0; a < 3; ++a) j->previous[a] = before_.position[a];
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 j->before = before_;
+                j->gates = gates_;
                 j->objectiveCount = best_.scriptedObjectiveCount;
                 for (std::uint32_t i = 0u; i < best_.scriptedObjectiveCount; ++i) {
                     j->objectiveScores[i] = best_.objectiveScores[i];
@@ -1684,6 +1753,7 @@ private:
             }
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 before_ = j.before;
+                gates_ = j.gates;
             } else {
                 before_ = PreviousTick{};
                 for (int a = 0; a < 3; ++a) before_.position[a] = j.previous[a];
@@ -1779,6 +1849,7 @@ private:
         std::shared_ptr<const PrefixHistory> prefixHistory_;   // ContinueHistory
         std::uint32_t prefixTick_ = 0u;
         experimental::VelocityHold velocityHold_;
+        experimental::gate_entry::State gates_;
         bool targetDone_ = false;
     };
 
@@ -2153,6 +2224,7 @@ private:
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         view.otherCars = config_.evaluator.otherCars;
         view.clips = Clips();
+        view.moreSlots = MoreSlots();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         judge.Start(*view.state);
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -2554,9 +2626,7 @@ private:
 #if FOREVERVALIDATOR_TWIN_GPU
     // Pose's near-best ticks judged again on the host (the device's own judge; FV's evaluator there needs none)
     bool RejudgesPose() const { return config_.evaluator.kind == CudaSearchEvaluatorKind::Pose && !gpuTargets_; }
-    // Whether the candidates of a search with FV's evaluator code on the device are made there too: not where a job needs more from
-    // the host than its controls and the shared prefix's judge (stunts, scripted objectives, the latest ticks'
-    // history, programs that read the iteration) or a batch may have to run again with other tables (around walls).
+    // Whether the candidates of a search with FV's evaluator code on the device are made there too.
     // TW_GPU_GEN_TARGETS=0 (at compile time) or FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS=0: on the host.
 #ifndef TW_GPU_GEN_TARGETS
 #define TW_GPU_GEN_TARGETS 1
@@ -2574,8 +2644,7 @@ private:
             const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS");
             return TW_GPU_GEN_TARGETS != 0 && (v == nullptr || std::strcmp(v, "0") != 0);
         }();
-        return on && !stuntsBranch_ && (!scriptStart_ || GeneratesForScripts()) && config_.evaluator.kind != CudaSearchEvaluatorKind::Scripted &&
-               TemporalWords() == 0u && !perCandidatePrefix_ && aroundWalls_ == nullptr;
+        return on && (!scriptStart_ || GeneratesForScripts());
     }
     // The per-candidate work on the device for the current program, baseline and snapshots; engine: the GPU engine's job
     // sets and buffers too (at InitGpu; a promoted baseline keeps them).
@@ -2585,7 +2654,8 @@ private:
         for (std::uint32_t t = 0; t < timelineTickCount_; ++t) {
             actionBits[t] = TwinPhysics::ToTwinControl(ReplayVehicleControlState{}, source_.timeline[source_.branchCursor + t].actions);
         }
-        const std::uint32_t snapCount = snapControls_.empty() ? 0u
+        // (programs that read the iteration: every candidate runs from the branch, no prefix is judged once for all)
+        const std::uint32_t snapCount = snapControls_.empty() || perCandidatePrefix_ || stuntsBranch_ ? 0u
                                                               : static_cast<std::uint32_t>(std::min(snapControls_.size(), snapStates_.size()));
         DeviceSample none{};
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
@@ -2593,8 +2663,9 @@ private:
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         view.otherCars = config_.evaluator.otherCars;
         view.clips = Clips();
+        view.moreSlots = MoreSlots();
         if (scriptStart_) {
-            TwinScriptPhysics physics(twinWorld_, scriptStart_, nullptr);
+            TwinScriptPhysics physics(twinWorld_, scriptStart_, nullptr, RecordedFinishEnds());
             if (!physics.Begin(error)) return false;
             physics.Read(&view);
         } else {
@@ -2605,19 +2676,37 @@ private:
         fresh.Export(&initial);
         // a job set per batch in flight: this one and those run ahead (2 at least: a batch's chunks alternate)
         const int sets = std::max(2, static_cast<int>(gpuAhead_ ? gpuDepth_ : 0u) + 1);
+        // a Stunts map: what the ticks of every attempt share, and the keys' times at the branch
+        const auto setStunts = [&](twin_search::DeviceGeneration &g) {
+            if (!stuntsBranch_) return true;
+            std::vector<tw::stunts::TickInputs> shared(timelineTickCount_);
+            for (std::uint32_t t = 0u; t < timelineTickCount_; ++t) {
+                shared[t] = ToStuntInputs(source_.timeline[source_.branchCursor + t], ReplayStuntInputState{});
+                if (!RecordedFinishEnds()) shared[t].recordedFinish = false;
+            }
+            const ReplayStuntInputState keys = StuntsFromState(program_.mutableBoundaryControls, config_.prestartDurationMs);
+            return g.SetStunts(shared.data(), ToStuntInputs(ReplayControlTick{}, keys).inputLastChangeTimeMs, config_.prestartDurationMs, error);
+        };
         if (!engine && gpuGen_) {   // a promoted baseline: the generator's buffers stay
             if (!gpuGen_->Rebase(program_, config_.branchTimeMs, actionBits.data(), timelineTickCount_, snapControls_.data(), snapCount,
-                                 initial, error)) {
+                                 initial, error) ||
+                !setStunts(*gpuGen_)) {
                 return false;
             }
         } else {
             auto g = std::make_unique<twin_search::DeviceGeneration>();
             if (!g->Init(program_, config_.branchTimeMs, actionBits.data(), timelineTickCount_, snapControls_.data(), snapCount, initial,
-                         RejudgesPose(), error)) {
+                         RejudgesPose(), error) ||
+                !setStunts(*g)) {
                 return false;
             }
             gpuGen_ = std::move(g);
             if (scriptStart_) gpuGen_->SetScripts();
+            if (perCandidatePrefix_) gpuGen_->SetAllRun();
+            if (gpuTargets_ && kind == CudaSearchEvaluatorKind::Scripted) {
+                gpuGen_->SetObjectives(config_.evaluator.scriptedObjectiveCount);
+                gpu_->SetScripted();
+            }
             if (engine && !gpu_->SetSets(sets, error)) return false;
             gpuGen_->SetSets(sets);
         }
@@ -2625,6 +2714,10 @@ private:
         // batches in one chunk
         const std::uint32_t group = gpuAhead_ && kind != CudaSearchEvaluatorKind::FinishTime ? gpuGroup_ : 1u;
         const std::uint64_t groupSlots = static_cast<std::uint64_t>(config_.maximumBatchSize) * group;
+        if (stuntsBranch_ && engine) {   // an attempt's points take 4 KB: batches past the memory for them in parts
+            const std::size_t slots = gpu_->MaximumStuntSlots(sets);
+            if (slots < groupSlots) gpuChunk_ = static_cast<std::uint32_t>(gpuChunk_ == 0u ? slots : std::min<std::size_t>(slots, gpuChunk_));
+        }
         const std::uint32_t most = static_cast<std::uint32_t>(std::max<std::uint64_t>(
                 1u, std::min<std::uint64_t>(gpuChunk_ == 0u ? groupSlots : std::min<std::uint64_t>(gpuChunk_, groupSlots), groupSlots)));
         if (!gpuGen_->Reserve(most, error) || (engine && !gpu_->ReserveJobs(most, error))) return false;
@@ -2737,6 +2830,8 @@ private:
         if (const char *chunk = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_CHUNK"); chunk != nullptr && *chunk != '\0') {
             gpuChunk_ = static_cast<std::uint32_t>(std::strtoul(chunk, nullptr, 10));
         }
+        // (around walls a batch may have to run again with more of the tables' corners: none ahead of it)
+        if (aroundWalls_ != nullptr) gpuAhead_ = false;
         // the per-candidate host work on the device (twin_search_device.cu; FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN=host: on the
         // session's threads, as round 1)
         const char *gen = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN");
@@ -3261,17 +3356,37 @@ private:
             j.reported = p.reported;
             j.targetDone = p.targetDone;
             j.windowsMet = p.windowsMet;
-            if ((jc.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
+            if (config_.evaluator.kind == CudaSearchEvaluatorKind::GateEntry) {
+                std::memcpy(j.velocityHold.scores, &p.gates, sizeof p.gates);   // (OnTickGates)
+            } else if ((jc.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
                 j.velocityHold = p.velocityHold;
             }
             for (int a = 0; a < 3; ++a) j.previous[a] = p.previous[a];
         }
         const std::uint8_t stopStatus = prefixStopVerdict_ == TickJudge::Verdict::Unsupported ? 3u : 0u;
         void *stream = gpu_->Stream(set);
+        const std::uint32_t historyWords = gpuTargets_ ? TemporalWords() : 0u;
+        if (historyWords != 0u) {   // the histories the jobs go on from
+            const std::size_t rows = prefixHistory_ != nullptr ? prefixHistory_->Count() : 0u;
+            std::uint64_t *seeds = gpu_->TemporalSeeds(set, rows, false, &error);
+            if (seeds == nullptr) throw std::runtime_error(error);
+            if (rows != 0u) std::memcpy(seeds, prefixHistory_->ticks.data(), sizeof(std::uint64_t) * prefixHistory_->ticks.size());
+        }
+        double *objectives = nullptr;   // scripted: their objectives after each tick of the prefix
+        if (gpuTargets_ && config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted) {
+            objectives = gpu_->ScriptedSeeds(set, prefix_.size(), &error);
+            if (objectives == nullptr) throw std::runtime_error(error);
+            static_assert(tw::gpu::kScriptedDoubles == 2u * CudaSearchMaximumScriptedObjectives);
+            for (std::size_t i = 0; i < prefix_.size(); ++i) {
+                double *to = objectives + tw::gpu::kScriptedDoubles * i;
+                std::copy_n(prefix_[i].objectiveScores, CudaSearchMaximumScriptedObjectives, to);
+                std::copy_n(prefix_[i].metricValues, CudaSearchMaximumScriptedObjectives, to + CudaSearchMaximumScriptedObjectives);
+            }
+        }
         if (!gpuGen_->Generate(set, stream, b.first + lo, n, false, program_.changedSegmentCount, devPrefix_.data(),
-                               static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, &error) ||
+                               static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, objectives, &error) ||
             !gpu_->SubmitJobs(set, jc, gpuGen_->Jobs(set), gpuGen_->Controls(set), gpuGen_->JobCount(set), n, &error, after,
-                                 gpuGen_->Heard(set)) ||
+                                 gpuGen_->Heard(set), gpuGen_->Stunts(set)) ||
             !DevOutcomes(set, &error)) {
             throw std::runtime_error(error);
         }
@@ -3282,7 +3397,7 @@ private:
     // The work after a set's lanes: its slots' outcomes to the host.
     bool DevOutcomes(int set, std::string *error) {
         if (!gpuGen_->Finish(set, gpu_->PostStream(set), gpu_->DeviceResults(set), gpu_->LanesOpen(set),
-                             RejudgesPose(), error)) return false;
+                             RejudgesPose(), gpu_->DeviceScripted(set), error)) return false;
         gpu_->MarkPost(set);
         return true;
     }
@@ -3325,6 +3440,8 @@ private:
         const std::uint32_t at = group ? part * b.count : 0u;   // the batch's first slot in the chunk's arrays
         const twin_search::DeviceSlot *d = gpuGen_->Slots(set) + at;
         const tw::gpu::SearchResult *results = gpuGen_->Results(set);
+        const std::uint32_t objectives = config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted ? config_.evaluator.scriptedObjectiveCount : 0u;
+        const double *found = objectives != 0u ? gpuGen_->Objectives(set) + static_cast<std::size_t>(at) * 2u * objectives : nullptr;
         const std::uint32_t lo = group ? 0u : b.lo[k], n = group ? b.count : b.hi[k] - b.lo[k];
         const std::uint64_t first = b.first + static_cast<std::uint64_t>(at);
         const bool windows = config_.evaluator.conditionWindowCount != 0u;   // (TickJudge::Best)
@@ -3384,6 +3501,12 @@ private:
                             sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * evaluationTickCount_ + x.evaluationTick;
                             sample.mutation = true;
                             sample.preciseFinish = x.preciseFinish != 0u;
+                            if (objectives != 0u) {
+                                const double *its = found + static_cast<std::size_t>(i) * 2u * objectives;
+                                sample.scriptedObjectiveCount = objectives;
+                                std::copy_n(its, objectives, sample.objectiveScores);
+                                std::copy_n(its + objectives, objectives, sample.metricValues);
+                            }
                             if (reads && (x.flags & twin_search::kSlotPhysics) != 0u && r.status == SlotStatus::Success &&
                                 firstEvaluationTick + x.evaluationTick >= x.first) {
                                 r.gpuScoringStart = x.first;
@@ -3990,7 +4113,7 @@ private:
                 kept_.reset();
             }
             const bool devEarly =
-                    twinWorld_ && gpu_ && gpuGen_ && !config_.orderedAdmission &&
+                    twinWorld_ && gpu_ && gpuGen_ && !config_.orderedAdmission && aroundWalls_ == nullptr &&
                     !baseline && !recording && !checkBranching_ && DevEarly(count);
             if (devEarly && !kept) DevTake(first, count, incumbent, cancel, nullptr);
 #else

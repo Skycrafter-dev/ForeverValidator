@@ -160,8 +160,18 @@ inline TwGoldenError ImportGolden(Find &&find, const TwGoldenContext &ctx, TwinS
         }
         case TwCodec::SLOTS:
             if (g.count < f.count) return fail(TwGoldenStatus::BadCount, f.golden);
-            for (std::uint32_t k = f.count; k < g.count; ++k)
-                if (g.words[k] != 0u) return fail(TwGoldenStatus::HighSlots, f.golden);
+            // (race::TwRaceMap::moreSlots: the next words where raceClips is)
+            if (ctx.requiredCps + 1u > 32u * static_cast<std::uint32_t>(f.count)) {
+                std::uint32_t more[sizeof(RaceClipState) / 4u] = {};
+                for (std::uint32_t k = f.count; k < g.count; ++k) {
+                    if (g.words[k] != 0u && k - f.count >= sizeof more / 4u) return fail(TwGoldenStatus::HighSlots, f.golden);
+                    if (k - f.count < sizeof more / 4u) more[(k - f.count + 1u) % (sizeof more / 4u)] = g.words[k];   // race::MoreSlotPlace
+                }
+                std::memcpy(&out->raceClips, more, sizeof more);
+            } else {
+                for (std::uint32_t k = f.count; k < g.count; ++k)
+                    if (g.words[k] != 0u) return fail(TwGoldenStatus::HighSlots, f.golden);
+            }
             for (int k = 0; k < f.count; ++k) detail::StoreElement(out, f, k, g.words[k]);
             break;
         case TwCodec::FINLO:
@@ -255,6 +265,12 @@ inline void ExportGolden(const TwinState &s, const TwGoldenContext &ctx, Put &&p
         }
         case TwCodec::SLOTS:
             for (int k = 0; k < 8; ++k) w[k] = k < f.count ? detail::LoadElement(s, f, k) : 0u;
+            if (ctx.requiredCps + 1u > 32u * static_cast<std::uint32_t>(f.count)) {
+                constexpr std::uint32_t words = sizeof(RaceClipState) / 4u;
+                std::uint32_t more[words];
+                std::memcpy(more, &s.raceClips, sizeof more);
+                for (std::uint32_t k = 0u; k < words; ++k) w[f.count + k] = more[(k + 1u) % words];
+            }
             put(f.golden, w, 8u);
             break;
         case TwCodec::FINLO: {
