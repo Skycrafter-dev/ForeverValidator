@@ -80,21 +80,22 @@ struct Lane {
 #endif
     std::uint32_t why = 0u;
     // What every round asks, in one word: apart, each is read from the stack again, and the warp waits for each.
-    std::uint32_t left : 11 = 0u;             // substeps that the car's tick still has
-    std::uint32_t first : 1 = 0u;             // the next one is the tick's first
-    std::uint32_t held : 1 = 0u;              // the warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts
-    std::uint32_t has : 1 = 0u;               // there is a car
-    std::uint32_t goes : 1 = 0u;              // it had a substep to make in this round
-    std::uint32_t finishes : 1 = 0u;          // the target is the finish
-    std::uint32_t looks : 1 = 0u;             // the tick is measured at its contact checks
-    std::uint32_t judging : 1 = 0u;           // and at its end
-    std::uint32_t waits : 1 = 0u;             // it waits for the present kernel
-    std::uint32_t stops : 1 = 0u;             // (the same for the warp) no tick begins any more
-    std::uint32_t hasNextEvent : 1 = 0u;
-    std::uint32_t evaluatorReported : 1 = 0u;
-    std::uint32_t raceCompleted : 1 = 0u;
-    std::uint32_t targetDone : 1 = 0u;
-    std::uint32_t measures : 1 = 0u;          // the time of its finish, which is in this tick, is being measured
+    // (They begin at 0: a lane is made with braces, and C++17 has no initializers for bit-fields.)
+    std::uint32_t left : 11;                  // substeps that the car's tick still has
+    std::uint32_t first : 1;                  // the next one is the tick's first
+    std::uint32_t held : 1;                   // the warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts
+    std::uint32_t has : 1;                    // there is a car
+    std::uint32_t goes : 1;                   // it had a substep to make in this round
+    std::uint32_t finishes : 1;               // the target is the finish
+    std::uint32_t looks : 1;                  // the tick is measured at its contact checks
+    std::uint32_t judging : 1;                // and at its end
+    std::uint32_t waits : 1;                  // it waits for the present kernel
+    std::uint32_t stops : 1;                  // (the same for the warp) no tick begins any more
+    std::uint32_t hasNextEvent : 1;
+    std::uint32_t evaluatorReported : 1;
+    std::uint32_t raceCompleted : 1;
+    std::uint32_t targetDone : 1;
+    std::uint32_t measures : 1;               // the time of its finish, which is in this tick, is being measured
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
