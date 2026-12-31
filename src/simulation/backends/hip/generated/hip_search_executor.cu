@@ -638,6 +638,12 @@ public:
         Slice &slice = slices_[(first_ + queued_) % kSlots];
         slice.apart = slice.kernel.Valid() && hipEventRecord(slice.kernel.Get()) == hipSuccess;
     }
+    // From within 'launch': a second kernel comes now. It is a launch of its own: LongestMilliseconds() has each for itself, the next
+    // slices' length goes by both.
+    void NextKernelBegins() {
+        Slice &slice = slices_[(first_ + queued_) % kSlots];
+        slice.two = slice.second.Valid() && hipEventRecord(slice.second.Get()) == hipSuccess;
+    }
     // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
     // a kernel that never gets further must not hold the search for ever.
     std::uint32_t mostStalls = UINT32_MAX;
@@ -650,10 +656,12 @@ private:
     struct Slice {
         Event started;
         Event kernel;
+        Event second;
         Event finished;
         std::uint32_t slot = 0u;
         bool timed = false;
         bool apart = false;   // (kernel is recorded)
+        bool two = false;     // (second is)
     };
 
     SliceLimits Limits() const {
@@ -675,7 +683,7 @@ private:
             return hipErrorOutOfMemory;
         }
         hipEventRecord(slice.started.Get());
-        slice.apart = false;
+        slice.apart = slice.two = false;
         hipError_t error = hipMemsetAsync(runningDevice + slot, 0, sizeof(*runningDevice));
         if (error == hipSuccess) {
             error = launch(resumed, limits, runningDevice + slot);
@@ -730,7 +738,9 @@ private:
                                  slice.finished.Get()) == hipSuccess) {
             if (measured) measured(slice.slot, timed, milliseconds);
             if (float its = 0.0f; slice.apart && hipEventElapsedTime(&its, slice.kernel.Get(), slice.finished.Get()) == hipSuccess) milliseconds = its;
-            longest_ = std::max(longest_, static_cast<double>(milliseconds));
+            float one = milliseconds;
+            if (float other = 0.0f; slice.two && hipEventElapsedTime(&other, slice.second.Get(), slice.finished.Get()) == hipSuccess) one = std::max(other, milliseconds - other);
+            longest_ = std::max(longest_, static_cast<double>(one));
             if (Traces()) trace_.push_back({milliseconds, lastRunning_});
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
@@ -10230,6 +10240,7 @@ struct HipSearchExecutor::Impl {
         launch.pool.coreRounds = rounds;
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
+        slices.NextKernelBegins();
         error = LaunchSimulation(launch, true, limits, running);
         if (error == hipSuccess && limits.ticks != 0u) error = hip::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.more, a.candidateCount, running);
         return error;
