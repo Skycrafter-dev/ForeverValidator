@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 #include <x86intrin.h>
 
@@ -1043,6 +1045,117 @@ void CcCache::Flush() {
     last.owner = 0;
 }
 
+namespace {
+// Memos with very many triangles, shared by all caches of a thread: refilling one takes longer than all else of the calls
+// that it holds for, and the candidates of a search come by at about the same places. A memo depends on its box alone
+// and the output not on the memo, so any that holds will do. Up to a few megabytes; the one not used for the longest
+// gives way, but not one of the last 32 used: a pass of 16 lanes uses its memos to the end.
+struct SharedMemos {
+    static constexpr std::uint32_t kDense = 512u;       // triangles
+    static constexpr std::size_t kMost = 256u, kLeast = 32u, kMostTriangles = std::size_t(1) << 17;
+    static constexpr float kGrid = 0.5f;                // boxes start and end at multiples of this (m)
+    struct Entry {
+        std::uint64_t owner = 0, lastUse = 0;
+        Memo m;
+    };
+    std::vector<std::unique_ptr<Entry>> entries;
+    std::uint64_t clock = 0;
+    std::size_t triangles = 0;
+
+    bool Holds(std::size_t i, std::uint64_t owner, const Box3 &u) {
+        Entry &e = *entries[i];
+        if (e.owner != owner || !Contains(e.m.box, u)) return false;
+        e.lastUse = ++clock;
+        return true;
+    }
+    std::size_t Find(std::uint64_t owner, const Box3 &u) {
+        std::size_t i = 0;
+        while (i < entries.size() && !Holds(i, owner, u)) ++i;
+        return i;
+    }
+    std::size_t Take(std::uint64_t owner) {   // the caller refills it and adds its triangles
+        std::size_t i = entries.size();
+        if (i == kMost || (triangles >= kMostTriangles && i >= kLeast)) {
+            i = 0;
+            for (std::size_t j = 1; j < entries.size(); ++j) if (entries[j]->lastUse < entries[i]->lastUse) i = j;
+            triangles -= entries[i]->m.n;
+        } else {
+            entries.push_back(std::make_unique<Entry>());
+        }
+        entries[i]->owner = owner;
+        entries[i]->lastUse = ++clock;
+        entries[i]->m.n = 0;
+        return i;
+    }
+};
+}  // namespace
+
+__attribute__((always_inline)) inline Memo &CcCollision::MemoFor(const Box3 &u, CcCache &cc, StageStats *stats) const {
+    float center[3];
+    for (int a = 0; a < 3; ++a) center[a] = 0.5f * (u.lo[a] + u.hi[a]);
+    if (cc.owner == id_ && cc.shared == nullptr && Contains(cc.m.box, u)) {
+        cc.used = &cc.m;
+        ++cc.reuses;
+    } else {
+        FindMemo(u, center, cc, stats);
+    }
+    for (int a = 0; a < 3; ++a) cc.lastCenter[a] = center[a];
+    cc.haveLast = true;
+    return *cc.used;
+}
+
+__attribute__((noinline)) void CcCollision::FindMemo(const Box3 &u, const float center[3], CcCache &cc, StageStats *stats) const {
+    thread_local SharedMemos sharedMemos;
+    SharedMemos &sm = sharedMemos;
+    const bool same = cc.owner == id_ && cc.haveLast;
+    bool holds = false;
+    if (cc.owner == id_ && cc.shared == &sm && cc.sharedPlace < sm.entries.size() && sm.Holds(cc.sharedPlace, id_, u)) {
+        holds = true;
+        cc.used = &sm.entries[cc.sharedPlace]->m;
+    }
+    if (!holds && cc.owner == id_ && cc.dense) {
+        const std::size_t i = sm.Find(id_, u);
+        if (i < sm.entries.size()) {
+            holds = true;
+            cc.shared = &sm;
+            cc.sharedPlace = static_cast<std::uint32_t>(i);
+            cc.used = &sm.entries[i]->m;
+        }
+    }
+    if (!holds) {
+        ++cc.refills;
+        if (stats) ++stats->refills;
+        if (cc.owner != id_) cc.dense = false;
+        cc.owner = id_;
+        Box3 big = u;
+        if (same)   // extend along the recent motion (only affects reuse, never the output)
+            for (int a = 0; a < 3; ++a) {
+                const float d = math::max(-opt_.memoMaxLead, math::min(opt_.memoMaxLead, (center[a] - cc.lastCenter[a]) * opt_.leadPoses));
+                if (d > 0.0f) big.hi[a] += d; else big.lo[a] += d;
+            }
+        Box3 box = Inflate(big, opt_.unionMargin);
+        if (cc.dense) {
+            for (int a = 0; a < 3; ++a) {
+                box.lo[a] = std::floor(box.lo[a] / SharedMemos::kGrid) * SharedMemos::kGrid;
+                box.hi[a] = std::ceil(box.hi[a] / SharedMemos::kGrid) * SharedMemos::kGrid;
+            }
+            cc.sharedPlace = static_cast<std::uint32_t>(sm.Take(id_));
+            cc.shared = &sm;
+            cc.used = &sm.entries[cc.sharedPlace]->m;
+        } else {
+            cc.shared = nullptr;
+            cc.used = &cc.m;
+        }
+        float origin[3];
+        for (int a = 0; a < 3; ++a) origin[a] = 0.5f * (box.lo[a] + box.hi[a]);
+        Refill(*view_, *bvh_, modelAbs_, box, origin, cc.used, opt_.legacy ? nullptr : fvb_, opt_.legacy || opt_.bodyGate ? nullptr : fast_);
+        if (cc.shared != nullptr) sm.triangles += cc.used->n;
+        cc.dense = cc.used->n >= SharedMemos::kDense;
+    } else {
+        ++cc.reuses;
+    }
+}
+
 std::size_t CcCache::Bytes() const {
     std::size_t b = m.tri.capacity() * sizeof(std::uint32_t) + m.ref.capacity() * sizeof(cq::Ref) + m.planes.capacity() * sizeof(exact::FastTri) +
                     m.fv.capacity() * sizeof(std::uint32_t) + m.ready.capacity() + m.near.capacity() * sizeof(std::uint32_t) +
@@ -1052,7 +1165,7 @@ std::size_t CcCache::Bytes() const {
     return b + sizeof(*this);
 }
 
-std::shared_ptr<const CcCollision::WorldTables> CcCollision::BuildTables(const world::WorldPackView &view) {
+std::shared_ptr<const CcCollision::WorldTables> CcCollision::BuildTables(const world::WorldPackView &view, bool legacy) {
     auto built = std::make_shared<WorldTables>();
     WorldTables &tables = *built;
     tables.fast.resize(view.modelTris.size());
@@ -1071,9 +1184,11 @@ std::shared_ptr<const CcCollision::WorldTables> CcCollision::BuildTables(const w
             for (int c = 0; c < 3; ++c) tables.verts[m.firstTri + t].v[c] = vv[c];
         }
     }
-    World w;
-    w.tris.assign(view.tris.begin(), view.tris.end());
-    tables.bvh.Build(w);
+    if (legacy) {   // no other refill goes by it
+        World w;
+        w.tris.assign(view.tris.begin(), view.tris.end());
+        tables.bvh.Build(w);
+    }
     tables.fvb.Build(view);
     tables.outRec.resize(view.tris.size());
     for (std::size_t t = 0; t < view.tris.size(); ++t) {
@@ -1126,7 +1241,7 @@ bool CcCollision::Init(const world::WorldPackView &view, const collide::CarShape
         for (int k = 0; k < 16; ++k) irad_[a][k] = 1.0f / car.shape[k & 7].radii[a];   // Narrow16: 1 / radius per shape
     static std::atomic<std::uint64_t> nextId{1};
     id_ = nextId.fetch_add(1) | (std::uint64_t(1) << 63);
-    tables_ = sameWorld != nullptr ? sameWorld->tables_ : BuildTables(view);
+    tables_ = sameWorld != nullptr ? sameWorld->tables_ : BuildTables(view, opt.legacy);
     bvh_ = &tables_->bvh;
     fvb_ = &tables_->fvb;
     outRec_ = tables_->outRec.data();
@@ -1189,7 +1304,7 @@ void CcCollision::DetectPose(const float pos[3], const float quat[4], const floa
             o1.res.resize(2 * ns + 32u);
             o1.hits.resize((2 * ns + 32u) / 16u + 1u);
         }
-        const cq::Ref *ref = cc.m.ref.data();
+        const cq::Ref *ref = cc.used->ref.data();
         for (std::uint32_t i = 0; i < ns; ++i) StageOne(&o1.stage[i], &ref[o1.sv.e[i]], o1.sv.k[i]);
         const float *rows = reinterpret_cast<const float *>(o1.shapes);
         for (std::uint32_t p0 = 0; p0 < ns; p0 += 16u)
@@ -1204,7 +1319,7 @@ void CcCollision::DetectPose(const float pos[3], const float quat[4], const floa
     if (LanesBatchable()) {   // lane = shape prepare (the same bits), the per-call narrow phase
         thread_local Scratch sc;
         PrepareLane(pos, quat, absorb, shapes, cc, nullptr);
-        NoiseNarrowT(StageSrc{*view_, cc.m, verts_}, shapes, cc.lists, sc, nullptr, sphere_);
+        NoiseNarrowT(StageSrc{*view_, *cc.used, verts_}, shapes, cc.lists, sc, nullptr, sphere_);
         out.n = 0;
         out.overflow = false;
         MergeOutLean(sc.rawn, outRec_, out);
@@ -1449,28 +1564,7 @@ bool CcCollision::DetectLanes16(const float (*pos)[16], const float (*quat)[16],
             u.lo[a] = fs.ulo[a][l];
             u.hi[a] = fs.uhi[a][l];
         }
-        float center[3];
-        for (int a = 0; a < 3; ++a) center[a] = 0.5f * (u.lo[a] + u.hi[a]);
-        Memo &m = cc.m;
-        if (cc.owner != id_ || !Contains(m.box, u)) {
-            ++cc.refills;
-            const bool same = cc.owner == id_ && cc.haveLast;
-            cc.owner = id_;
-            Box3 big = u;
-            if (same)   // extend along the recent motion (only affects reuse, never the output)
-                for (int a = 0; a < 3; ++a) {
-                    const float d = math::max(-opt_.memoMaxLead, math::min(opt_.memoMaxLead, (center[a] - cc.lastCenter[a]) * opt_.leadPoses));
-                    if (d > 0.0f) big.hi[a] += d; else big.lo[a] += d;
-                }
-            const Box3 box = Inflate(big, opt_.unionMargin);
-            float origin[3];
-            for (int a = 0; a < 3; ++a) origin[a] = 0.5f * (box.lo[a] + box.hi[a]);
-            Refill(v, *bvh_, modelAbs_, box, origin, &m, fvb_, fast_);
-        } else {
-            ++cc.reuses;
-        }
-        for (int a = 0; a < 3; ++a) cc.lastCenter[a] = center[a];
-        cc.haveLast = true;
+        Memo &m = MemoFor(u, cc);
         m.verts = nullptr;
         for (int a = 0; a < 3; ++a) fs.org[a][l] = m.origin[a];
         fs.d1[l] = m.maxD1;
@@ -1532,7 +1626,7 @@ bool CcCollision::DetectLanes16(const float (*pos)[16], const float (*quat)[16],
     std::uint32_t ready = 0u;
     for (std::uint32_t mm = mask; mm != 0u; mm &= mm - 1u) {
         const int l = __builtin_ctz(mm);
-        memos[l] = &static_cast<CcCache *>(caches[l])->m;
+        memos[l] = static_cast<CcCache *>(caches[l])->used;
         if (memos[l]->allReady) ready |= 1u << l;
     }
 #if CC_STEADYSTATS
@@ -1555,7 +1649,7 @@ bool CcCollision::DetectLanes16(const float (*pos)[16], const float (*quat)[16],
         const int l = __builtin_ctz(mm);
         CcCache &cc = *static_cast<CcCache *>(caches[l]);
         Survivors &sv = fs.sv[0];
-        Filter(v, fast_, cc.m, fs.st[l], fs.u[l], &cc.lists, gate, &sv);
+        Filter(v, fast_, *cc.used, fs.st[l], fs.u[l], &cc.lists, gate, &sv);
         if (ps.e.size() < ps.n + sv.n + 16u) { ps.e.resize(2 * (ps.n + sv.n) + 32u); ps.k.resize(2 * (ps.n + sv.n) + 32u); }
         ps.s0[l] = ps.n;
         for (std::uint32_t j = 0; j < sv.n; ++j) { ps.e[ps.n] = sv.e[j]; ps.k[ps.n++] = sv.k[j]; }
@@ -1727,7 +1821,7 @@ void CcCollision::SteadyCount(std::uint32_t mask, step::CollisionCache *const *c
         ++C.calls;
         std::vector<std::uint64_t> &ek = loc.exactKeys, &rk = loc.rawKeys, &keys = loc.keys;
         ek.clear();
-        const cq::Ref *ref = cc.m.ref.data();
+        const cq::Ref *ref = cc.used->ref.data();
         for (std::uint32_t j = ps.s0[l]; j < ps.s1[l]; ++j) ek.push_back(std::uint64_t(ref[ps.e[j]].local) << 3 | ps.k[j]);
         C.exact += ek.size();
         rk.clear();
@@ -1782,9 +1876,9 @@ void CcCollision::SteadyCount(std::uint32_t mask, step::CollisionCache *const *c
             // a full call: the list for this pose, every shape grown by the margin
             ++C.fulls[i];
             const Box3 U = Inflate(fs.u[l], mg);
-            Memo *mp = &cc.m;
+            Memo *mp = cc.used;
             ShapeTable g = fs.st[l];
-            if (!Contains(cc.m.box, U)) {   // a design would refill here: a temporary memo around the grown union
+            if (!Contains(cc.used->box, U)) {   // a design would refill here: a temporary memo around the grown union
                 ++C.memoMiss[i];
                 const Box3 box = Inflate(U, opt_.unionMargin);
                 float origin[3];
@@ -1888,9 +1982,9 @@ void CcCollision::SteadyCount(std::uint32_t mask, step::CollisionCache *const *c
                     U.lo[a] = std::min(U.lo[a], blo[a][k]);
                     U.hi[a] = std::max(U.hi[a], bhi[a][k]);
                 }
-            Memo *mp = &cc.m;
+            Memo *mp = cc.used;
             ShapeTable g = fs.st[l];
-            if (!Contains(cc.m.box, U)) {
+            if (!Contains(cc.used->box, U)) {
                 ++C.memoMiss[i];
                 const Box3 box = Inflate(U, opt_.unionMargin);
                 float origin[3];
@@ -2052,30 +2146,8 @@ void CcCollision::PrepareLane(const float pos[3], const float quat[4], const flo
         u.lo[a] = _mm_cvtss_f32(l);
         u.hi[a] = _mm_cvtss_f32(h);
     }
-    // the memo (as Prepare)
     const world::WorldPackView &v = *view_;
-    float center[3];
-    for (int a = 0; a < 3; ++a) center[a] = 0.5f * (u.lo[a] + u.hi[a]);
-    Memo &m = cc.m;
-    if (cc.owner != id_ || !Contains(m.box, u)) {
-        ++cc.refills;
-        const bool same = cc.owner == id_ && cc.haveLast;
-        cc.owner = id_;
-        Box3 big = u;
-        if (same)   // extend along the recent motion (only affects reuse, never the output)
-            for (int a = 0; a < 3; ++a) {
-                const float d = math::max(-opt_.memoMaxLead, math::min(opt_.memoMaxLead, (center[a] - cc.lastCenter[a]) * opt_.leadPoses));
-                if (d > 0.0f) big.hi[a] += d; else big.lo[a] += d;
-            }
-        const Box3 box = Inflate(big, opt_.unionMargin);
-        float origin[3];
-        for (int a = 0; a < 3; ++a) origin[a] = 0.5f * (box.lo[a] + box.hi[a]);
-        Refill(v, *bvh_, modelAbs_, box, origin, &m, fvb_, opt_.bodyGate ? nullptr : fast_);
-    } else {
-        ++cc.reuses;
-    }
-    for (int a = 0; a < 3; ++a) cc.lastCenter[a] = center[a];
-    cc.haveLast = true;
+    Memo &m = MemoFor(u, cc);
     // ShapeFilters (cc_memo.cpp, the same formula per lane); rows stored whole (Filter loads them as 8 lanes:
     // a load spanning two smaller stores would stall on store forwarding)
     auto StT = [](float *row, Y v) { _mm256_store_ps(row, v); };
@@ -2135,29 +2207,7 @@ bool CcCollision::Prepare(const collide::ShapePose shapes[8], CcCache &cc, Stage
         }
     }
     lap(stats ? &stats->tBoxes : &dummy);
-    float center[3];
-    for (int a = 0; a < 3; ++a) center[a] = 0.5f * (u.lo[a] + u.hi[a]);
-    Memo &m = cc.m;
-    if (cc.owner != id_ || !Contains(m.box, u)) {
-        ++cc.refills;
-        if (stats) ++stats->refills;
-        const bool same = cc.owner == id_ && cc.haveLast;
-        cc.owner = id_;
-        Box3 big = u;
-        if (same)   // extend along the recent motion (only affects reuse, never the output)
-            for (int a = 0; a < 3; ++a) {
-                const float d = math::max(-opt_.memoMaxLead, math::min(opt_.memoMaxLead, (center[a] - cc.lastCenter[a]) * opt_.leadPoses));
-                if (d > 0.0f) big.hi[a] += d; else big.lo[a] += d;
-            }
-        const Box3 box = Inflate(big, opt_.unionMargin);
-        float origin[3];
-        for (int a = 0; a < 3; ++a) origin[a] = 0.5f * (box.lo[a] + box.hi[a]);
-        Refill(v, *bvh_, modelAbs_, box, origin, &m, opt_.legacy ? nullptr : fvb_, opt_.legacy || opt_.bodyGate ? nullptr : fast_);
-    } else {
-        ++cc.reuses;
-    }
-    for (int a = 0; a < 3; ++a) cc.lastCenter[a] = center[a];
-    cc.haveLast = true;
+    Memo &m = MemoFor(u, cc, stats);
     lap(stats ? &stats->tMemo : &dummy);
     if (opt_.stopAfter == 1) return false;
     // per shape: the memo's candidates in its box that pass the support prefilter, in FV order
@@ -2184,7 +2234,7 @@ void CcCollision::Shapes(const collide::ShapePose shapes[8], step::SubstepContac
     std::uint64_t dummy = 0;
     auto lap = [&](std::uint64_t *acc) { if (stats) { const std::uint64_t t1 = __rdtsc(); *acc += t1 - t0; t0 = t1; } };
     if (!Prepare(shapes, cc, stats, &t0)) return;
-    Memo &m = cc.m;
+    Memo &m = *cc.used;
     if (opt_.noise) {
         NoiseCounts nc;
         NoiseNarrowT(StageSrc{v, m, verts_}, shapes, cc.lists, sc, stats ? &nc : nullptr, sphere_);
@@ -2418,7 +2468,7 @@ std::uint32_t CcCollision::ProveLanes16(const float (*sweep)[16], std::uint32_t 
                 U.lo[a] = std::min(U.lo[a], g.lo[a][k]);
                 U.hi[a] = std::max(U.hi[a], g.hi[a][k]);
             }
-        if (!Contains(cc.m.box, U)) continue;
+        if (!Contains(cc.used->box, U)) continue;
         for (int f = 0; f < 14; ++f)
             for (int k = 0; k < 8; ++k) g.t[f][k] = st.t[f][k];
         for (int k = 0; k < 8; ++k) {
@@ -2428,7 +2478,7 @@ std::uint32_t CcCollision::ProveLanes16(const float (*sweep)[16], std::uint32_t 
             g.t[kTtol][k] = st.t[kTtol][k] + r;
             g.t[kTlazy][k] = st.t[kTlazy][k] - r;
         }
-        Filter(*view_, fast_, cc.m, g, U, &cc.lists, gate, &fs.proof, nullptr, 0);
+        Filter(*view_, fast_, *cc.used, g, U, &cc.lists, gate, &fs.proof, nullptr, 0);
         if (fs.proof.n == 0u) proven |= 1u << l;
     }
     return proven;
