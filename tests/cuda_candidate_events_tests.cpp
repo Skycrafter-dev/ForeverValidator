@@ -491,7 +491,7 @@ bool SparseInsertionBatch() {
         return false;
     }
     const std::uint32_t sequentialSnapshot = sequential.Snapshot();
-    const std::uint32_t batchedSnapshot = batched.BeginInsertionBatch();
+    static_cast<void>(batched.BeginInsertionBatch(5u));
     std::int32_t operationTimes[capacity]{};
     std::uint32_t operation = 0u;
 
@@ -505,15 +505,15 @@ bool SparseInsertionBatch() {
                         4u, 2u, start, end, 0);
         const std::int32_t batchedPrevious =
                 batched.InsertionBatchChannelStateAt(
-                        batchedSnapshot, operationTimes,
+                        operationTimes,
                         firstOperation, relativeOperation,
                         4u, 2u, start, 0);
         const std::int32_t sequentialRestore =
                 sequential.SnapshotChannelStateAt(
                         sequentialSnapshot, 4u, 2u, end, 0);
         const std::int32_t batchedRestore =
-                batched.SnapshotChannelStateAt(
-                        batchedSnapshot, 4u, 2u, end, 0);
+                batched.ChannelStateAt(
+                        4u, 2u, end, 0);
         const CudaSearchInputEvent startEvent{
                 start, 4u, 2u, sequentialPrevious + delta};
         const CudaSearchInputEvent endEvent{
@@ -542,15 +542,15 @@ bool SparseInsertionBatch() {
                         action, 1u, start, end, 0);
         const std::int32_t batchedPrevious =
                 batched.InsertionBatchChannelStateAt(
-                        batchedSnapshot, operationTimes,
+                        operationTimes,
                         firstOperation, relativeOperation,
                         action, 1u, start, 0);
         const std::int32_t sequentialRestore =
                 sequential.SnapshotChannelStateAt(
                         sequentialSnapshot, action, 1u, end, 0);
         const std::int32_t batchedRestore =
-                batched.SnapshotChannelStateAt(
-                        batchedSnapshot, action, 1u, end, 0);
+                batched.ChannelStateAt(
+                        action, 1u, end, 0);
         const CudaSearchInputEvent startEvent{
                 start, action, 1u,
                 sequentialPrevious == 0 ? 1 : 0};
@@ -573,7 +573,7 @@ bool SparseInsertionBatch() {
                 3u, steeringOperations + accelerateOperations,
                 0u, 15, 35) ||
         !batched.FinishInsertionBatch(
-                batchedSnapshot, operationTimes,
+                operationTimes,
                 steeringOperations, accelerateOperations, 1u) ||
         sequential.Count() != batched.Count()) {
         return false;
