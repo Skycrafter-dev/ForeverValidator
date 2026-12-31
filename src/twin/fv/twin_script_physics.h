@@ -1,5 +1,5 @@
-// Twin on the processor for a map of TMUnlimiter 2.0 with scripts (twin_script_car.cuh): one candidate at a time, whose car,
-// collision shapes and blocks are its own.
+// Twin on the processor for a map of TMUnlimiter 2.0 with scripts (twin_script_car.cuh): a candidate whose car, collision shapes
+// and blocks are its own.
 #ifndef TW_FV_TWIN_SCRIPT_PHYSICS_H
 #define TW_FV_TWIN_SCRIPT_PHYSICS_H
 
@@ -10,6 +10,7 @@
 
 #include "race_clip_cars.h"
 #include "simulation/backends/cuda/cuda_state_layout.h"
+#include "tw_isa.h"
 #include "tw_state.h"
 #include "tw_step.h"
 
@@ -61,12 +62,16 @@ public:
     ~ScriptPhysics();
 
     bool Begin(const ScriptStart &start);
-    // Everything the next ticks depend on, and back to it (the same ScriptPhysics only).
+    // Everything the next ticks depend on, and back to it, or to that of another ScriptPhysics on the same map.
     struct Place;
     std::shared_ptr<const Place> Save() const;
     void Resume(const Place &place);
     // False: a script needs more than there is, or made a car that Twin has no numbers for.
     bool Step(const ReplayControlTick &tick);
+    // One tick of up to 16 cars side by side, the same as Step of each. lanes: of the world's ISA variant (TickTable::newHostCars).
+    // cars[l] may be null; works[l]: as Step returns it.
+    static void StepTogether(const tw::isa::TickTable &table, void *lanes, ScriptPhysics *const *cars, const ReplayControlTick *const *ticks,
+                             int count, bool *works);
 
     const tw::model::TwinState &State() const;
     // The car as its scripts see it, after the tick.
@@ -84,6 +89,7 @@ public:
     struct Impl;
 
 private:
+    void Take(const Place &place);
     std::unique_ptr<Impl> impl_;
 };
 
