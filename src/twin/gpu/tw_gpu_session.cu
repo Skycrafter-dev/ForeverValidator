@@ -873,6 +873,8 @@ struct JobSet {
     std::size_t scriptedSeeds = 0u;
     Pinned hTemporalSeeds;   // TemporalSeeds: the next Submit's
     Grow dTemporalSeeds, dTemporalJobs;
+    Pinned hTemporalJobs;   // KeepHistories
+    std::size_t historyWords = 0u;   // ... of a job, to be copied by CopyBack
     std::size_t temporalSeeds = 0u;
     bool temporalOwnSeeds = false;
     bool temporalStaged = false;
@@ -940,6 +942,7 @@ struct SearchEngine::Dev {
     JobSet sets[kMaxSets];
     std::uint32_t temporalWords = 0u;      // SetTemporal
     bool scripted = false;                 // SetScripted
+    bool keepHistories = false;            // KeepHistories
     int used = 2;                          // SetSets
     LanesEntry lanes = nullptr;            // Init: LanesKernel, with or without the map's clips
     double timerPerMs = 1e6;               // GlobalTimer's rate
@@ -1318,6 +1321,11 @@ static bool CopyStats(JobSet &js, std::string *error) {
 
 // Submit's results to the host, on the set's stream.
 static bool CopyBack(JobSet &js, const double *scripted, std::string *error) {
+    const std::size_t histories = sizeof(std::uint64_t) * js.historyWords * js.n;
+    if (histories != 0u &&
+        (!js.hTemporalJobs.Fit(histories, error) ||
+         !Check(cudaMemcpyAsync(js.hTemporalJobs.p, js.dTemporalJobs.b.ptr, histories, cudaMemcpyDeviceToHost, js.stream), "histories D2H", error)))
+        return false;
     return Check(cudaMemcpyAsync(js.hResults.p, js.dResults.b.ptr, sizeof(SearchResult) * js.n, cudaMemcpyDeviceToHost, js.stream),
                  "results D2H", error) &&
            CopyStats(js, error) &&
@@ -1546,6 +1554,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
             config.scripted = static_cast<double *>(js.dScripted.b.ptr);
         }
         if (d.temporalWords != 0u && config.scoringCount == 0u && !StageTemporal(js, d.temporalWords, n, config, error)) return false;
+        js.historyWords = d.keepHistories && config.scoringCount == 0u ? d.temporalWords : 0u;
     }
     const std::uint32_t threads = BlockThreads();
     static const bool clocks = std::getenv("FOREVERVALIDATOR_TWIN_GPU_CLOCKS") != nullptr;
@@ -1590,15 +1599,25 @@ void SearchEngine::SetScripted() {
     if (dev_) dev_->scripted = true;
 }
 
-double *SearchEngine::ScriptedSeeds(int set, std::size_t rows, std::string *error) {
+double *SearchEngine::ScriptedSeeds(int set, std::size_t rows, std::string *error, std::size_t more) {
     JobSet &js = dev_->sets[set];
-    if (!js.hScriptedSeeds.Fit(sizeof(double) * kScriptedDoubles * std::max<std::size_t>(rows, 1u), error)) return nullptr;
+    if (!js.hScriptedSeeds.Fit(sizeof(double) * (kScriptedDoubles + more) * std::max<std::size_t>(rows, 1u), error)) return nullptr;
     js.scriptedSeeds = rows;
     return static_cast<double *>(js.hScriptedSeeds.p);
 }
 
 const double *SearchEngine::DeviceScripted(int set) const {
     return dev_->scripted ? static_cast<const double *>(dev_->sets[set].dScripted.b.ptr) : nullptr;
+}
+
+const std::uint64_t *SearchEngine::DeviceHistories(int set) const {
+    return static_cast<const std::uint64_t *>(dev_->sets[set].dTemporalJobs.b.ptr);
+}
+void SearchEngine::KeepHistories() {
+    if (dev_) dev_->keepHistories = true;
+}
+const std::uint64_t *SearchEngine::Histories(int set) const {
+    return static_cast<const std::uint64_t *>(dev_->sets[set].hTemporalJobs.p);
 }
 
 void SearchEngine::SetTemporal(std::uint32_t words) {

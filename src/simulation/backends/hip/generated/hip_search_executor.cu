@@ -56,6 +56,7 @@
 #include "simulation/backends/hip/generated/hip_search_segments.cuh"
 #include "simulation/backends/hip/generated/hip_search_winner_selection.cuh"
 #include "simulation/backends/ordered_search_admission.h"
+#include "simulation/backends/scripted_lines.h"
 #include "simulation/backends/hip/generated/hip_slice_timer.cuh"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
@@ -187,6 +188,7 @@ using hip_search_detail::ControlsFromState;
 using hip_search_detail::DeviceControlState;
 using hip_search_detail::DeviceSample;
 using hip_search_detail::InvalidCandidateSlot;
+using hip_search_detail::MoreScriptedRows;
 using hip_search_detail::ApplyControlEvent;
 using hip_search_detail::StuntsFromState;
 using hip_search_detail::StrictlyBetter;
@@ -3191,6 +3193,49 @@ __device__ bool ConditionWindowsMet(
     return true;
 }
 
+__device__ __forceinline__ double ScriptedScore(const HipSearchScriptedObjective &objective, double value) {
+    return objective.kind == 0u ? -value
+            : objective.kind == 1u ? value
+            : -fabs(value - objective.target);
+}
+
+// The lines beyond the sample's own (scripted_lines.h): all their values at
+// this tick first, then each one's best.
+__device__ __noinline__ bool ReadMoreScriptedLines(
+        const HipSearchEvaluatorConfiguration &evaluator,
+        const HipCandidatePhysicsState &state,
+        std::uint64_t iterationCount,
+        double lastImprovementTimeSeconds,
+        double lastRestartTimeSeconds,
+        double currentTimeSeconds,
+        double currentTimeMs,
+        const double *previous,
+        std::int64_t stuntPoints,
+        const experimental::TemporalHistory *history,
+        std::uint64_t *rows) {
+    for (std::uint32_t line = scripted_lines::Kept; line < evaluator.scriptedObjectiveCount; ++line, rows += scripted_lines::RowWords) {
+        const HipSearchScriptedObjective objective = scripted_lines::Line<HipSearchScriptedObjective>(evaluator, line);
+        const DeviceExpressionResult expression = EvaluateExpression(
+                evaluator.scriptedInstructions + objective.firstInstruction, objective.instructionCount, state, iterationCount,
+                lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
+                previous, &evaluator, stuntPoints, history);
+        if (!expression.valid || !isfinite(expression.value) || !isfinite(ScriptedScore(objective, expression.value))) return false;
+        scripted_lines::Put(rows + 2u, expression.value);
+    }
+    return true;
+}
+__device__ __noinline__ void KeepMoreScriptedLines(
+        const HipSearchEvaluatorConfiguration &evaluator, bool first, std::uint64_t *rows) {
+    for (std::uint32_t line = scripted_lines::Kept; line < evaluator.scriptedObjectiveCount; ++line, rows += scripted_lines::RowWords) {
+        const double value = scripted_lines::Number(rows + 2u);
+        const double score = ScriptedScore(scripted_lines::Line<HipSearchScriptedObjective>(evaluator, line), value);
+        if (first || score > scripted_lines::Number(rows)) {
+            scripted_lines::Put(rows, score);
+            scripted_lines::Put(rows + 1u, value);
+        }
+    }
+}
+
 __device__ bool UpdateScriptedSample(
         const HipSearchEvaluatorConfiguration &evaluator,
         const HipCandidatePhysicsState &state,
@@ -3205,8 +3250,9 @@ __device__ bool UpdateScriptedSample(
         const experimental::TemporalHistory *history = nullptr) {
     double values[16];
     double scores[16];
+    const std::uint32_t kept = scripted_lines::InSample(evaluator.scriptedObjectiveCount);
     for (std::uint32_t i = 0u;
-         i < evaluator.scriptedObjectiveCount; ++i) {
+         i < kept; ++i) {
         const HipSearchScriptedObjective objective =
                 evaluator.scriptedObjectives[i];
         const DeviceExpressionResult expression = EvaluateExpression(
@@ -3225,12 +3271,20 @@ __device__ bool UpdateScriptedSample(
                   : -fabs(values[i] - objective.target);
         if (!isfinite(scores[i])) return false;
     }
+    if (kept != evaluator.scriptedObjectiveCount) {
+        if (history == nullptr) return false;
+        std::uint64_t *const rows = reinterpret_cast<std::uint64_t *>(const_cast<experimental::TemporalHistory *>(history)) +
+                scripted_lines::HistoryWords(evaluator);
+        if (!ReadMoreScriptedLines(evaluator, state, iterationCount, lastImprovementTimeSeconds, lastRestartTimeSeconds,
+                                   currentTimeSeconds, currentTimeMs, previous, stuntPoints, history, rows)) return false;
+        KeepMoreScriptedLines(evaluator, !sample->valid, rows);
+    }
     // the time is when the first objective reached its best
     if (!sample->valid || scores[0] > sample->objectiveScores[0]) {
         sample->timeMs = currentTimeMs;
     }
     for (std::uint32_t i = 0u;
-         i < evaluator.scriptedObjectiveCount; ++i) {
+         i < kept; ++i) {
         if (!sample->valid ||
             scores[i] > sample->objectiveScores[i]) {
             sample->objectiveScores[i] = scores[i];
@@ -4344,6 +4398,7 @@ __global__ void TallySearchBatchKernel(
         bool maximize,
         bool scripted,
         bool ordered,
+        MoreScriptedRows rows,
         DeviceBatchTally *tally) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
@@ -4365,9 +4420,9 @@ __global__ void TallySearchBatchKernel(
     const DeviceSample &incumbent = samples[0];
     const bool improves = ordered
             ? ordered_search_admission::Improves(
-                      candidate, incumbent, maximize, scripted)
+                      candidate, incumbent, maximize, scripted, rows.Of(candidate), rows.Of(incumbent))
             : scripted
-            ? StrictlyDominates(candidate, incumbent)
+            ? StrictlyDominates(candidate, incumbent, rows.Of(candidate), rows.Of(incumbent))
             : StrictlyBetter(candidate, incumbent, maximize);
     if (improves) {
         atomicAdd(&tally->improvingCount, 1u);
@@ -4381,7 +4436,7 @@ __global__ void TallySearchBatchKernel(
 constexpr std::uint32_t SlotFailed = 1u, SlotNeedsScriptMemory = 2u, SlotActive = 4u, SlotImproves = 8u, SlotBits = 4u;
 __global__ void TellSearchSlotsKernel(
         const DeviceSample *samples, const std::uint32_t *mutationCounts, const DeviceCandidateStatus *statuses,
-        const bool *activeCandidates, std::uint32_t candidateCount, bool maximize, bool scripted, std::uint32_t *facts) {
+        const bool *activeCandidates, std::uint32_t candidateCount, bool maximize, bool scripted, MoreScriptedRows rows, std::uint32_t *facts) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
     std::uint32_t fact = mutationCounts[slot] << SlotBits;
@@ -4389,7 +4444,7 @@ __global__ void TellSearchSlotsKernel(
     if (statuses[slot] == DeviceCandidateStatus::ScriptMemoryExceeded) fact |= SlotNeedsScriptMemory;
     if (activeCandidates[slot]) fact |= SlotActive;
     const DeviceSample &candidate = samples[slot + 1u];
-    if (candidate.valid && (scripted ? StrictlyDominates(candidate, samples[0]) : StrictlyBetter(candidate, samples[0], maximize))) fact |= SlotImproves;
+    if (candidate.valid && (scripted ? StrictlyDominates(candidate, samples[0], rows.Of(candidate), rows.Of(samples[0])) : StrictlyBetter(candidate, samples[0], maximize))) fact |= SlotImproves;
     facts[slot] = fact;
 }
 
@@ -4536,6 +4591,7 @@ constexpr std::uint32_t DominanceChunk = 256u;
 __global__ void SelectScriptedWinnerKernel(
         const DeviceSample *samples,
         std::uint32_t candidateCount,
+        MoreScriptedRows rows,
         DeviceBatchTally *tally,
         DeviceSample *winner) {
     __shared__ bool ahead[DominanceChunk];
@@ -4554,7 +4610,7 @@ __global__ void SelectScriptedWinnerKernel(
         for (;;) {
             __syncthreads();
             ahead[lane] = lane >= from && own < end &&
-                    StrictlyDominates(samples[own + 1u], samples[best]);
+                    StrictlyDominates(samples[own + 1u], samples[best], rows.Of(samples[own + 1u]), rows.Of(samples[best]));
             __syncthreads();
             std::uint32_t picked = from;
             while (picked < DominanceChunk && !ahead[picked]) ++picked;
@@ -5701,7 +5757,8 @@ __global__ void GroupLanesKernel(
 #endif
 
 // Every candidate's experimental::TemporalHistory, each in `wordStride` words
-// (none for programs that read only the current and previous tick).
+// (none for programs that read only the current and previous tick), and
+// behind it the lines that a Custom target has beyond the sample's own.
 struct TemporalBuffers {
     std::uint64_t *words = nullptr;
     std::uint32_t wordStride = 0u;
@@ -7458,10 +7515,14 @@ struct HipSearchExecutor::Impl {
     // The candidates' histories, for programs that read the latest ticks.
     DeviceAllocation<std::uint64_t> temporalHistories;
     std::uint32_t TemporalWords() const {
-        const auto &programs = configuration.evaluator;
-        return programs.temporalPredicateCount == 0u && programs.temporalScalarCount == 0u ? 0u
-                : static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(programs.temporalScalarCount) /
-                                             sizeof(std::uint64_t));
+        return scripted_lines::Words(configuration.evaluator);
+    }
+    std::uint32_t MoreRowWords() const {
+        return scripted_lines::RowWords * scripted_lines::More(configuration.evaluator.scriptedObjectiveCount);
+    }
+    hip_search_detail::MoreScriptedRows MoreRows() const {
+        if (MoreRowWords() == 0u) return {};
+        return {temporalHistories.Get() + (TemporalWords() - MoreRowWords()), globalBestRows.Get(), TemporalStride()};
     }
     // (two for each candidate: the core keeps the one of its record too)
     std::uint32_t TemporalStride() const { return 2u * TemporalWords(); }
@@ -7816,6 +7877,7 @@ struct HipSearchExecutor::Impl {
     double captureTimeScale = 1.0;
     MappedCancellation cancellation;
     DeviceAllocation<DeviceSample> globalBestSample;
+    DeviceAllocation<std::uint64_t> globalBestRows;   // (MoreRowWords)
     DeviceAllocation<HipCandidateState> globalBestState;
     DeviceAllocation<HipSearchInputEvent> globalBestInputs;
     DeviceAllocation<std::uint32_t> globalBestEventCount;
@@ -7908,6 +7970,7 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(sliceRunning);
         ADD_BYTES(cancellation);
         ADD_BYTES(globalBestSample);
+        ADD_BYTES(globalBestRows);
         ADD_BYTES(globalBestState);
         ADD_BYTES(globalBestInputs);
         ADD_BYTES(globalBestEventCount);
@@ -8903,7 +8966,8 @@ struct HipSearchExecutor::Impl {
                 {reinterpret_cast<std::byte *>(globalBestEventCount.Get()),
                  globalBestEventCount.Bytes()},
                 {reinterpret_cast<std::byte *>(globalBestMutationCount.Get()),
-                 globalBestMutationCount.Bytes()}};
+                 globalBestMutationCount.Bytes()},
+                {reinterpret_cast<std::byte *>(globalBestRows.Get()), globalBestRows.Bytes()}};
         std::size_t total = 0u;
         for (const auto &part : parts) total += part.second;
         if (globalBestBackup.Bytes() != total && !globalBestBackup.Allocate(total)) {
@@ -8911,6 +8975,7 @@ struct HipSearchExecutor::Impl {
         }
         std::size_t offset = 0u;
         for (const auto &part : parts) {
+            if (part.second == 0u) continue;
             std::byte *backup = globalBestBackup.Get() + offset;
             const hipError_t error = hipMemcpy(restore ? part.first : backup,
                                                  restore ? backup : part.first, part.second,
@@ -10246,7 +10311,7 @@ struct HipSearchExecutor::Impl {
             TellSearchSlotsKernel<<<(slotCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
                     candidateBestSamples.Get(), mutationCounts.Get(), statuses.Get(), activeCandidates.Get(), slotCount,
                     MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
-                    configuration.evaluator.kind == HipSearchEvaluatorKind::Scripted, aheadFacts.Get());
+                    configuration.evaluator.kind == HipSearchEvaluatorKind::Scripted, MoreRows(), aheadFacts.Get());
             hipEventRecord(finished.Get());
             while ((error = hipEventQuery(finished.Get())) == hipErrorNotReady) {
                 cancelRequested();
@@ -10307,6 +10372,7 @@ struct HipSearchExecutor::Impl {
                 configuration.evaluator.kind ==
                         HipSearchEvaluatorKind::Scripted,
                 configuration.orderedAdmission && !baseline,
+                MoreRows(),
                 batchTally.Get());
         if (configuration.orderedAdmission && !baseline) {
             SelectOrderedWinnerKernel<<<1u, 1u>>>(
@@ -10316,7 +10382,7 @@ struct HipSearchExecutor::Impl {
         } else if (configuration.evaluator.kind ==
             HipSearchEvaluatorKind::Scripted) {
             SelectScriptedWinnerKernel<<<1u, DominanceChunk>>>(
-                    candidateBestSamples.Get() + firstSlot, candidateCount,
+                    candidateBestSamples.Get() + firstSlot, candidateCount, MoreRows(),
                     batchTally.Get(), reducedBest.Get());
             error = hipGetLastError();
         } else {
@@ -10586,6 +10652,16 @@ struct HipSearchExecutor::Impl {
             error = hipMemcpy(
                     &bestSample, globalBestSample.Get(),
                     sizeof(bestSample), hipMemcpyDeviceToHost);
+            if (error == hipSuccess && MoreRowWords() != 0u) {
+                if (hostSummary.bestChanged) {
+                    error = hipMemcpy(globalBestRows.Get(), MoreRows().Of(bestSample), globalBestRows.Bytes(), hipMemcpyDeviceToDevice);
+                }
+                result.best.moreRows.resize(MoreRowWords());
+                if (error == hipSuccess) {
+                    error = hipMemcpy(result.best.moreRows.data(), globalBestRows.Get(), globalBestRows.Bytes(), hipMemcpyDeviceToHost);
+                }
+                result.deviceToHostBytes += globalBestRows.Bytes();
+            }
             if (configuration.captureBestState) {
                 result.best.state = std::make_shared<HipCandidateState>();
             }
@@ -10602,7 +10678,7 @@ struct HipSearchExecutor::Impl {
                 return result;
             }
             if (bestSample.scriptedObjectiveCount >
-                HipSearchMaximumScriptedObjectives) {
+                configuration.evaluator.scriptedObjectiveCount) {
                 result.status = HipSearchStatus::DeviceFailure;
                 result.diagnostic =
                         "the GPU's best result is invalid (" +
@@ -10658,7 +10734,7 @@ struct HipSearchExecutor::Impl {
             result.best.scriptedObjectiveCount =
                     bestSample.scriptedObjectiveCount;
             for (std::uint32_t i = 0u;
-                 i < bestSample.scriptedObjectiveCount; ++i) {
+                 i < scripted_lines::InSample(bestSample.scriptedObjectiveCount); ++i) {
                 result.best.objectiveScores[i] =
                         bestSample.objectiveScores[i];
                 result.best.metricValues[i] =
@@ -11489,6 +11565,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
              !impl->sliceRunningHost.Allocate(SlicedLaunch::kSlots)) ||
             !impl->cancellation.Allocate() ||
             !impl->globalBestSample.Allocate(1u) ||
+            !impl->globalBestRows.Allocate(impl->MoreRowWords()) ||
             !impl->globalBestState.Allocate(1u) ||
             !impl->globalBestInputs.Allocate(
                     preparedConfiguration.maximumEventCount) ||
@@ -11637,7 +11714,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             sample.scriptedObjectiveCount =
                     incumbent.scriptedObjectiveCount;
             for (std::uint32_t i = 0u;
-                 i < sample.scriptedObjectiveCount; ++i) {
+                 i < scripted_lines::InSample(sample.scriptedObjectiveCount); ++i) {
                 sample.objectiveScores[i] = incumbent.objectiveScores[i];
                 sample.metricValues[i] = incumbent.metricValues[i];
             }
@@ -11665,6 +11742,14 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                         impl->baselineInputs.Get(),
                         eventCount * sizeof(HipSearchInputEvent),
                         hipMemcpyDeviceToDevice);
+            }
+            if (error == hipSuccess && impl->MoreRowWords() != 0u) {
+                if (preparedConfiguration.incumbentRows.size() != impl->MoreRowWords()) {
+                    if (diagnostic != nullptr) *diagnostic = "the incumbent has too few objectives";
+                    return {};
+                }
+                error = hipMemcpy(impl->globalBestRows.Get(), preparedConfiguration.incumbentRows.data(),
+                                   impl->globalBestRows.Bytes(), hipMemcpyHostToDevice);
             }
             impl->initialUploadBytes += sizeof(sample) +
                     sizeof(eventCount) + sizeof(incumbent.mutationCount) +
