@@ -8490,6 +8490,7 @@ struct CudaSearchExecutor::Impl {
             if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, its, &kinds.back().any)) return refuse("a car of the clips");
             farthest(its);
             usual.reach = std::max(usual.reach, its.reach); usual.flatness = std::max(usual.flatness, its.flatness);
+            usual.plain |= its.plain & 0xff00u;   // (whether any of them has spheres)
         }
         if (std::all_of(kinds.begin(), kinds.end(), [&](const nearlist::Kind &one) { return std::memcmp(&one, &kinds[0], sizeof one) == 0; }) || kinds.size() > 65535u) {
             if (kinds.size() > 65535u) return refuse("clips with too many cars");
