@@ -1897,7 +1897,7 @@ struct CudaSearchExecutor::Impl {
     }
     std::uint32_t stepsAtOnce = [] {
         const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PASSES_AT_ONCE");   // (to measure)
-        return said != nullptr ? std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), 1u) : 2u;
+        return said != nullptr ? std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), 1u) : 1u;   // (RTX 5060, ten passes: 274,000 attempts a second with one, 262,000 with two, 247,000 with four)
     }();
     const bool listsTogether = [] {
         const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_LISTS_TOGETHER");   // (to measure)
@@ -1923,7 +1923,6 @@ struct CudaSearchExecutor::Impl {
             else if (InputsAtOnce() > 1024u) ++piecesHalved;
         } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds) {
             if (piecesHalved != 0u) --piecesHalved;
-            else if (stepsAtOnce < InputSteps(false)) ++stepsAtOnce;
         }
     }
     template <typename Launch>
