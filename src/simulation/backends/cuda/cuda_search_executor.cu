@@ -2515,8 +2515,19 @@ __device__ DeviceConditionValue ConditionAngles(
     const double pitch = fabs(sinPitch) >= 1.0
             ? copysign(1.57079632679489661923, sinPitch)
             : asin(sinPitch);
-    return {atan2(sinYaw, cosYaw), pitch,
+    DeviceConditionValue angles{atan2(sinYaw, cosYaw), pitch,
             atan2(sinRoll, cosRoll), true};
+    // A turn has two sets of angles. The one whose roll is within 90 degrees
+    // is read: past vertical the pitch goes on to 180, and the yaw and the
+    // roll stay as they were. (The products are exact, so that every engine
+    // takes the same set.) CPU: ForeverTAS, CarAnglesFromRotation.
+    if (cosRoll < 0.0) {
+        constexpr double halfTurn = 3.14159265358979323846;
+        angles.x -= copysign(halfTurn, angles.x);
+        angles.y = copysign(halfTurn, sinPitch) - angles.y;
+        angles.z -= copysign(halfTurn, angles.z);
+    }
+    return angles;
 }
 
 // A length of the car's shapes on a car `scale` times as large
@@ -2607,7 +2618,9 @@ __device__ DeviceConditionValue ConditionSource(
     case CudaSearchConditionValue::CompletedLaps:
         return {static_cast<double>(state.race.progress.completedLapCount)};
     case CudaSearchConditionValue::CheckpointCount:
-        return {static_cast<double>(state.race.progress.checkpointCount)};
+        // with every pass of the lap line and the finish
+        return {static_cast<double>(state.race.progress.checkpointCount) +
+                static_cast<double>(state.race.progress.completedLapCount)};
     case CudaSearchConditionValue::InputSteer:
         return {static_cast<double>(state.vehicle.controls.steeringControl) * 65536.0};
     case CudaSearchConditionValue::InputAccelerate:
