@@ -2,6 +2,7 @@
 #ifndef FOREVERVALIDATOR_HIP_STATE_LAYOUT_H
 #define FOREVERVALIDATOR_HIP_STATE_LAYOUT_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -224,6 +225,8 @@ struct HipRacePhysicsState {
     ReplayRaceProgress progress{};
 };
 
+// A full history leaves a kernel as a ring: its size is then its capacity and
+// the place of the oldest entry. From the host it always comes in order.
 struct HipStuntState {
     bool replayStuntsEnabled = false;
     bool replayStuntStateAvailable = false;
@@ -250,6 +253,19 @@ struct HipStuntState {
     std::uint32_t stuntFigureScores[39]{};
     std::uint32_t stuntsScore = 0u;
 };
+
+// A history that a kernel left, in order.
+template <typename Entry, std::size_t Capacity>
+inline void OrderHipStuntHistory(Entry (&history)[Capacity], std::uint32_t &size) {
+    if (size <= Capacity || size >= 2u * Capacity) return;
+    std::rotate(history, history + (size - Capacity), history + Capacity);
+    size = static_cast<std::uint32_t>(Capacity);
+}
+
+inline void OrderStuntHistories(HipStuntState &stunts) {
+    OrderHipStuntHistory(stunts.stuntInputHistory, stunts.stuntInputHistorySize);
+    OrderHipStuntHistory(stunts.stuntLocationHistory, stunts.stuntLocationHistorySize);
+}
 
 struct HipRaceState : HipRacePhysicsState {
     HipStuntState stunts{};

@@ -4156,7 +4156,15 @@ struct BaselineSnapshots {
     std::uint32_t lastTick = 0u;
     const std::uint32_t *startTicks = nullptr;
     const std::uint32_t *order = nullptr;
+    // What the baseline's programs remembered at each (TemporalHistory and
+    // the lines behind it; null: they remember nothing).
+    const std::uint64_t *histories = nullptr;
 
+    // Into a candidate's own place, of 'words' words.
+    __device__ void CopyHistory(std::uint32_t snapshot, std::uint32_t words, void *to) const {
+        const std::uint64_t *const from = histories + static_cast<std::size_t>(snapshot) * words;
+        for (std::uint32_t i = 0u; i < words; ++i) static_cast<std::uint64_t *>(to)[i] = from[i];
+    }
     __device__ std::uint32_t At(std::uint32_t slot) const {
         const std::uint32_t tick =
                 startTicks[slot] < lastTick ? startTicks[slot] : lastTick;
@@ -6631,7 +6639,10 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     std::uint32_t windowsMet = configuredEvaluator.conditionWindowsMetBefore;
     // (kept in its buffer from one slice to the next)
     experimental::TemporalHistory *history = temporal.At(slot);
-    if (history != nullptr && !resumed) history->Clear();
+    if (history != nullptr && !resumed) {
+        if (snapshot != 0u) snapshots.CopyHistory(snapshot, temporal.wordStride / 2u, history);
+        else history->Clear();
+    }
     bool targetDone = false;
     experimental::VelocityHold velocityHold;
     const bool holdVelocity =
@@ -8241,6 +8252,7 @@ struct HipSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> startKeys;
     DeviceAllocation<std::uint32_t> startCounts;
     DeviceAllocation<std::uint32_t> snapshotWords;
+    DeviceAllocation<std::uint64_t> snapshotHistories;   // (TemporalWords() for each)
     DeviceAllocation<std::uint32_t> snapshotRunning;
     std::uint32_t snapshotCount = 0u;
     // Recorded, or tried: not again for this baseline.
@@ -8340,8 +8352,9 @@ struct HipSearchExecutor::Impl {
     // it stays there to its end, it comes back when it has driven some ticks, or all of the batch is the present kernel's from the start.
     struct MoverWay {
         enum Way : std::uint32_t { Stays, Present, ComesBack, Ways };
-        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch, when each was last tried)
-        std::uint32_t slots = 0u, batches = 0u;
+        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch of slots, as each was when last tried)
+        std::uint32_t triedAt[Ways]{}, slots = 0u, batches = 0u;
+        bool resized = false;
         Way way = Stays;
         std::chrono::steady_clock::time_point began;
         double Fastest() const {
@@ -8350,12 +8363,17 @@ struct HipSearchExecutor::Impl {
             return least;
         }
         void Begin(std::uint32_t slotCount) {
-            if (slotCount > 2u * slots || slots > 2u * slotCount) { *this = MoverWay{}; slots = slotCount; }
+            // (Batches grow, and larger ones run ahead between smaller ones: what is known goes with them.)
+            resized = slots != 0u && slotCount != slots;
+            if (resized) for (double &one : milliseconds) if (Known(one)) one *= static_cast<double>(slotCount) / slots;
+            slots = slotCount;
             std::uint32_t next = 0u;
             while (next < Ways && milliseconds[next] >= 0.0) ++next;
             if (next == Ways) {   // (now and then one of the others again: the search has gone on)
                 next = 0u;
                 for (std::uint32_t one = 1u; one < Ways; ++one) if (milliseconds[one] < milliseconds[next]) next = one;
+                const double least = milliseconds[next];
+                for (std::uint32_t one = 0u; one < Ways; ++one) if (one != next && Known(milliseconds[one]) && slotCount / 8u >= triedAt[one] && milliseconds[one] < 4.0 * least) { next = one; break; }
                 if (++batches % 48u == 0u) {
                     const std::uint32_t other = (next + 1u + batches / 48u % 2u) % Ways;
                     if (milliseconds[other] < 2.0 * milliseconds[next]) next = other;
@@ -8367,7 +8385,13 @@ struct HipSearchExecutor::Impl {
         double Elapsed() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(); }
         // near, driven: the ticks that this batch left to the present kernel and those that it did not.
         void End(std::uint32_t near, std::uint32_t driven) {
-            milliseconds[way] = Elapsed();
+            const double took = Elapsed();
+            if (resized && Known(milliseconds[way]) && milliseconds[way] > 0.0) {   // (a larger batch takes less than so many times as long: the others' would too)
+                const double less = took / milliseconds[way];
+                for (std::uint32_t one = 0u; one < Ways; ++one) if (one != way && Known(milliseconds[one])) milliseconds[one] *= less;
+            }
+            milliseconds[way] = took;
+            triedAt[way] = std::max(triedAt[way], slots);
             if (way != Stays) return;
             // Where hardly a car comes near them the other ways have nothing to win.
             const auto pointless = [this](Way other, bool so) { if (so) milliseconds[other] = Never; else if (milliseconds[other] == Never) milliseconds[other] = -1.0; };
@@ -8375,6 +8399,7 @@ struct HipSearchExecutor::Impl {
             pointless(ComesBack, near == 0u);
         }
         static constexpr double Never = 1.0e30;
+        static bool Known(double one) { return one >= 0.0 && one != Never; }
         // The ticks that a car leaves to the present kernel at once. (Coming back may take many launches: not for much longer than the others took.)
         std::uint32_t Ticks(std::uint32_t timeline) const {
             if (const std::uint32_t said = Said(); said != 0u) return said;
@@ -8499,6 +8524,7 @@ struct HipSearchExecutor::Impl {
             if (!nearlist::MakeCar(reinterpret_cast<const HipPackedStaticConfigurationHeader *>(car.data()) + setup, its, &kinds.back().any)) return refuse("a car of the clips");
             farthest(its);
             usual.reach = std::max(usual.reach, its.reach); usual.flatness = std::max(usual.flatness, its.flatness);
+            usual.plain |= its.plain & 0xff00u;   // (whether any of them has spheres)
         }
         if (std::all_of(kinds.begin(), kinds.end(), [&](const nearlist::Kind &one) { return std::memcmp(&one, &kinds[0], sizeof one) == 0; }) || kinds.size() > 65535u) {
             if (kinds.size() > 65535u) return refuse("clips with too many cars");
@@ -8717,6 +8743,7 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(startKeys);
         ADD_BYTES(startCounts);
         ADD_BYTES(snapshotWords);
+        ADD_BYTES(snapshotHistories);
         ADD_BYTES(snapshotRunning);
         ADD_BYTES(poolTaken);
         ADD_BYTES(aheadFacts);
@@ -10246,7 +10273,7 @@ struct HipSearchExecutor::Impl {
     // (0: only at the branch). Up to the first tick judged, no program has
     // read anything of the attempt.
     std::uint32_t LastStartTick() const {
-        if (Scripted() || TemporalWords() != 0u || timelineTickCount < 2u) {
+        if (Scripted() || timelineTickCount < 2u) {
             return 0u;
         }
         if (!ProgramsReadSearch()) return timelineTickCount - 1u;
@@ -10269,6 +10296,7 @@ struct HipSearchExecutor::Impl {
         snapshots.lastTick = lastStartTick;
         snapshots.startTicks = startTicks.Get();
         snapshots.order = laneOrder.Get();
+        snapshots.histories = snapshotHistories.Get();
         return snapshots;
     }
 
@@ -10411,9 +10439,11 @@ struct HipSearchExecutor::Impl {
         if (!snapshotWords.Allocate(
                     static_cast<std::size_t>(records) *
                     SimulationRecordWords()) ||
+            !snapshotHistories.Allocate(static_cast<std::size_t>(records) * TemporalWords()) ||
             !snapshotRunning.Allocate(records)) {
             static_cast<void>(hipGetLastError());
             snapshotWords.Reset();
+            snapshotHistories.Reset();
             snapshotRunning.Reset();
             return false;
         }
@@ -10435,7 +10465,7 @@ struct HipSearchExecutor::Impl {
             const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PROCESSOR_SNAPSHOTS");
             return said == nullptr || std::atoi(said) != 0;
         }();
-        if (!wanted || !states || Scripted() ||
+        if (!wanted || !states || Scripted() || TemporalWords() != 0u ||
             configuration.evaluator.conditionWindowCount != 0u ||
             !ReserveSnapshots()) {
             return;
@@ -10542,6 +10572,12 @@ struct HipSearchExecutor::Impl {
             if (error == hipSuccess && record != records) {
                 error = LaunchSimulation(launch, record != first, limits,
                                          snapshotRunning.Get() + record);
+                if (error == hipSuccess && TemporalWords() != 0u) {   // (the baseline has the first place)
+                    error = hipMemcpyAsync(
+                            snapshotHistories.Get() + static_cast<std::size_t>(record) * TemporalWords(),
+                            temporalHistories.Get(), TemporalWords() * sizeof(std::uint64_t),
+                            hipMemcpyDeviceToDevice);
+                }
             }
             launch.snapshots = BaselineSnapshots{};
         }

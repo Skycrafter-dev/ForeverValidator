@@ -1,6 +1,7 @@
 #ifndef FOREVERVALIDATOR_CUDA_STATE_LAYOUT_H
 #define FOREVERVALIDATOR_CUDA_STATE_LAYOUT_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -223,6 +224,8 @@ struct CudaRacePhysicsState {
     ReplayRaceProgress progress{};
 };
 
+// A full history leaves a kernel as a ring: its size is then its capacity and
+// the place of the oldest entry. From the host it always comes in order.
 struct CudaStuntState {
     bool replayStuntsEnabled = false;
     bool replayStuntStateAvailable = false;
@@ -249,6 +252,19 @@ struct CudaStuntState {
     std::uint32_t stuntFigureScores[39]{};
     std::uint32_t stuntsScore = 0u;
 };
+
+// A history that a kernel left, in order.
+template <typename Entry, std::size_t Capacity>
+inline void OrderCudaStuntHistory(Entry (&history)[Capacity], std::uint32_t &size) {
+    if (size <= Capacity || size >= 2u * Capacity) return;
+    std::rotate(history, history + (size - Capacity), history + Capacity);
+    size = static_cast<std::uint32_t>(Capacity);
+}
+
+inline void OrderStuntHistories(CudaStuntState &stunts) {
+    OrderCudaStuntHistory(stunts.stuntInputHistory, stunts.stuntInputHistorySize);
+    OrderCudaStuntHistory(stunts.stuntLocationHistory, stunts.stuntLocationHistorySize);
+}
 
 struct CudaRaceState : CudaRacePhysicsState {
     CudaStuntState stunts{};
