@@ -1,5 +1,6 @@
-// Twin GPU engine with nvcc and cl.exe as the host compiler (Windows): the GCC builtins and attributes the twin's
-// sources spell, for both of nvcc's passes. Force-included there (src/twin/CMakeLists.txt); nothing elsewhere.
+// The exact and the Twin GPU engine with nvcc and cl.exe as the host compiler (Windows): the GCC builtins and attributes
+// their sources spell, for both of nvcc's passes. Force-included there (CMakeLists.txt, src/twin/CMakeLists.txt); nothing
+// elsewhere. (__builtin_assume_aligned is nvcc's own with every host compiler.)
 #ifndef TW_CUDA_MSVC_COMPAT_H
 #define TW_CUDA_MSVC_COMPAT_H
 
