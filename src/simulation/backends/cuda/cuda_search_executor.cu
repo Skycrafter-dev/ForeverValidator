@@ -2803,6 +2803,10 @@ __device__ inline ShapesOfCar CarShapes(
             other.bodyCenter, other.bodyRadius, other.radius};
 }
 
+#ifndef FOREVERVALIDATOR_TRIGGER_FEW_TRIANGLES
+#define FOREVERVALIDATOR_TRIGGER_FEW_TRIANGLES 16
+#endif
+
 // Matches the CPU ConditionProgram's current-state collision distance.
 // Unlike the ordinary Distance target, this uses neither a coarse far-field
 // value nor a route proxy. Moving wheels are the native judge's current poses.
@@ -3003,7 +3007,31 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         if (lacksWheel) break;
     }
     if (nearest == UINT32_MAX) return DBL_MAX;
-    for (std::uint32_t turn = 0u; turn <= evaluator.carTriggerExpressionCount; ++turn) {
+    std::uint32_t firstTurn = 0u;
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    // Of a few triangles (a box has twelve) each at once in doubles: the cars
+    // of a warp then all do the same, which looking for the likely pairs costs
+    // more than it saves.
+    if (evaluator.distanceTriggers[nearest][2] <= static_cast<double>(FOREVERVALIDATOR_TRIGGER_FEW_TRIANGLES)) {
+        const TriggerPlace place = PlaceTrigger(evaluator, nearest, state.raceClips.blockClockMs);
+        const auto first = static_cast<std::uint32_t>(place.trigger[1]);
+        const auto count = static_cast<std::uint32_t>(place.trigger[2]);
+        for (std::uint32_t s = 0u; s < shapes; ++s) {
+            const metric::Pose pose = poseOf(s);
+            const double radius = fmax(fmax(pose.radii.x, pose.radii.y), pose.radii.z);
+            if (place.BoxDistance(pose.center.x, pose.center.y, pose.center.z) - radius >= best) continue;
+            for (std::uint32_t t = first; t < first + count; ++t) {
+                const double distance = metric::Measure(pose, place.Corner(t, 0), place.Corner(t, 1), place.Corner(t, 2));
+                if (distance < best) best = distance;
+            }
+            if (best <= 0.0) return 0.0;
+        }
+        if (best < static_cast<double>(most)) most = static_cast<float>(best);
+        if (lacksWheel) return DBL_MAX;
+        firstTurn = 1u;
+    }
+#endif
+    for (std::uint32_t turn = firstTurn; turn <= evaluator.carTriggerExpressionCount; ++turn) {
         const std::uint32_t i = turn == 0u ? nearest : turn - 1u;
         if (turn != 0u && (i == nearest || !selects(evaluator.distanceTriggers[i]) || isFar(triggerSquare(i), carReach))) continue;
         const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
