@@ -94,7 +94,7 @@ struct Lane {
     std::uint32_t evaluatorReported : 1 = 0u;
     std::uint32_t raceCompleted : 1 = 0u;
     std::uint32_t targetDone : 1 = 0u;
-    std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
+    std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at which attempt its lists fitted last: Contacts)
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
@@ -157,26 +157,34 @@ struct Lane {
             nl::CarBox(car, pose, wheelY, lower, upper);
         }
         const bool within = lower.x >= mine.lower.x && lower.y >= mine.lower.y && lower.z >= mine.lower.z && upper.x <= mine.upper.x && upper.y <= mine.upper.y && upper.z <= mine.upper.z;
-        bool later = false;
+        bool later = false, close = false;
         const auto makeLists = [&] {
             nl::Mine fresh;
             // All cars that are there, a way ahead; if that is too much for the warp's memory only what is next to the cars that
-            // need it now; then half as many cars, those first that were held before, and so on.
+            // need it now, for this substep; then half as many cars, those first that were held before, and so on. (each time from where it went last)
             const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held != 0u), others = __ballot_sync(0xffffffffu, turn && held == 0u), below = (1u << thread) - 1u;
             const std::uint32_t rank = held != 0u ? __popc(before & below) : __popc(before) + __popc(others & below);
             const float ticksMs = static_cast<float>(state.world.schemePeriodMs);
-            std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
+            const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]};
+            const nl::Hot &hot = Kinds && memory.kinds != nullptr ? memory.kinds[state.raceClips.setup].car.hot : car.hot;
+            const bool tried = crowd != 0u && (tries & 0xffffu) == 0u;
+            const std::uint32_t began = tried ? crowd - 1u : crowd;
+            std::uint32_t attempt = began;
             for (;; ++attempt) {
                 const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
                 const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (attempt == 0u ? NEAR_AHEAD : 0.0f)));
                 const float margin = attempt == 0u ? 0.1f : 0.03f;
                 nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, block, back, attempt == 0u ? alive : turn && rank < cars,
                               {lower.x + fminf(travel.x, 0.0f) - margin, lower.y + fminf(travel.y, 0.0f) - margin, lower.z + fminf(travel.z, 0.0f) - margin},
-                              {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh);
+                              {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh, attempt != 0u, hot, where, heights);
                 if (block.failed == 0u || cars == 1u) break;
             }
-            crowd = attempt < 2u ? 0u : attempt - 1u;
-            if (crowd != 0u && (++tries & 15u) == 0u) --crowd;   // (now and then it tries more again)
+            close = attempt != 0u;
+            crowd = attempt;
+            // (now and then it tries more again: after 4 times, and when that was in vain after twice as many, up to 64. tries: how many are left, and of how many << 16)
+            if (tried) tries = (attempt > began ? (tries >> 16u < 32u ? tries >> 15u : 64u) : 4u) * 0x10001u;
+            else if (crowd > began) tries = 4u * 0x10001u;
+            else if (crowd != 0u) --tries;
             later = turn && attempt >= 2u && rank >= 32u >> (attempt - 1u);
             mine = fresh;
         };
@@ -190,12 +198,12 @@ struct Lane {
             search.Together();
             if (!lists && !kinds) search.Publish(mine, pose, wheelY);
             search.RunTogether(mine, turn, lower, upper, steps, lists || kinds, [&] {
-                if (lists) { makeLists(); if (crowd == 0u) return; }
+                if (lists) { makeLists(); if (!close) return; }
                 const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
                 if (kinds) nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
                 else nl::RunAlone(scene, car, search.any, memory.scene, block, back, thread, list, turn, where, heights, its[0], its[1]);
             });
-            if (lists && crowd == 0u) { held = turn ? 1u : 0u; return Later; }
+            if (lists && !close) { held = turn ? 1u : 0u; return Later; }
             room = search.room;
         } else if (lists) makeLists();
         const bool listed = turn && mine.count != nl::NoList;
@@ -214,6 +222,7 @@ struct Lane {
         }
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = listed && room ? ordered : nl::NoList;
+        if (close && mine.count != nl::NoList) mine = nl::Mine{};   // (those lists are of this substep alone)
         held = later ? 1u : 0u;
         if (later) return Later;
         if (turn && count == nl::NoList) why = !listed ? NoListHere : !room ? NoRoomHere : UnknownOrder;
