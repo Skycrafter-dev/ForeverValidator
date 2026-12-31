@@ -24,6 +24,9 @@ public:
     // Launches of each way that a decision wants, and the trial's batches that do not count (the table gets most of its blocks in them) or are its most.
     static constexpr std::uint32_t Samples = 8u, WarmBatches = 2u, MostBatches = 64u, CheckEvery = 16u;
 
+    // A launch by the table that takes so long (its cars waited for a table that is made anew) ends the trial, or the table's time: the screen would stand still.
+    static constexpr double TooLong = 100.0;
+
     explicit CoreWay(double first = First) : next_(first) {}
 
     // A batch begins.
@@ -67,6 +70,7 @@ public:
             return;
         }
         if (!whole || !(ticks > 0.0)) return;
+        if (byTable && milliseconds > TooLong) { ToLists(); return; }
         const std::uint32_t way = byTable ? 1u : 0u;
         ticks_[way] += ticks; milliseconds_[way] += milliseconds; ++launches_[way];
         if (phase_ != Phase::Table) return;
