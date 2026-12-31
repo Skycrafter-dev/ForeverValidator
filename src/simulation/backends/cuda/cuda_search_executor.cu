@@ -653,8 +653,8 @@ public:
         Slice &slice = slices_[(first_ + queued_) % kSlots];
         slice.two = slice.second.Valid() && cudaEventRecord(slice.second.Get()) == cudaSuccess;
     }
-    // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
-    // a kernel that never gets further must not hold the search for ever.
+    // So many slices one after the other in which no attempt ended, and five minutes of them, are an error: a kernel that never gets
+    // further must not hold the search for ever. (Where all attempts end on the same tick, a slow card has thousands before it.)
     std::uint32_t mostStalls = UINT32_MAX;
     // For measurements (FOREVERVALIDATOR_CORE_SAYS=2): each slice's milliseconds, and how many attempts it left.
     static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
@@ -733,7 +733,8 @@ private:
         lastRunning_ = runningHost_[slice.slot];
         const bool ranOut = lastRunning_ != 0u;
         stalls_ = lastRunning_ == before ? stalls_ + 1u : 0u;
-        if (ranOut && stalls_ >= mostStalls) return cudaErrorUnknown;
+        if (stalls_ == 0u) lastEnd_ = std::chrono::steady_clock::now();
+        if (ranOut && stalls_ >= mostStalls && std::chrono::steady_clock::now() - lastEnd_ > std::chrono::minutes(5)) return cudaErrorUnknown;
         if (!ranOut) {
             over_ = true;
         }
@@ -776,6 +777,7 @@ private:
     std::uint32_t launches_ = 0u;
     std::uint32_t lastRunning_ = 0u;
     std::uint32_t stalls_ = 0u;
+    std::chrono::steady_clock::time_point lastEnd_ = std::chrono::steady_clock::now();
     double longest_ = 0.0;
     bool cancelled_ = false;
     bool over_ = false;
