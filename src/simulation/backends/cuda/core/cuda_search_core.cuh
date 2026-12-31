@@ -881,7 +881,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             (kind == CudaSearchEvaluatorKind::Velocity || kind == CudaSearchEvaluatorKind::Point || kind == CudaSearchEvaluatorKind::Pose ||
              kind == CudaSearchEvaluatorKind::StuntPoints || kind == CudaSearchEvaluatorKind::VolumeEntry || kind == CudaSearchEvaluatorKind::CustomVolumeEntry);
     // (and what only they read of the car as well)
-    const bool copiesLast = rulesLast && !CoreScripted && windowCount == 0u && a.evaluator->previousValueCount == 0u && a.temporalWords == nullptr && !a.stunts;
+    const bool previousStay = !CoreScripted && PreviousValuesStay(a.evaluator->previousValues, a.evaluator->previousValueCount);
+    const bool copiesLast = rulesLast && !CoreScripted && windowCount == 0u && previousStay && a.temporalWords == nullptr && !a.stunts;
     [[maybe_unused]] ShortHistory pastHere;
     const bool shortPast = CoreJudges && a.temporalWords != nullptr && a.temporalStride <= 2u * ShortHistoryWords && scripted_lines::More(a.evaluator->scriptedObjectiveCount) == 0u;
     const std::uint32_t pastValues = shortPast ? a.evaluator->temporalScalarCount : 0u;
@@ -1219,7 +1220,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     if constexpr (CoreRich && !CoreScripted) leavesMovers();
                 } else {
                     car.judging = judges && !car.targetDone && publicTime >= a.evaluationStartTimeMs;
-                    if constexpr (CoreJudges) ReadPreviousValues(*a.evaluator, judged, previousValues);
+                    if constexpr (CoreJudges) ReadPreviousValues(*a.evaluator, previousStay ? state : judged, previousValues);
                     previousPosition = state.body.current.position;
                     previousVelocity = state.body.current.linearSpeed;
                     if constexpr (CoreJudges) if (kind == CudaSearchEvaluatorKind::GateEntry) KeepRotationForGates(state.body.current.rotationQuat, velocityHold);

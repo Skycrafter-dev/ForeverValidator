@@ -102,6 +102,22 @@ inline void FillClipCars(CoreConstants &to, const void *headers, const std::vect
 #if !defined(FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS)
 #define FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS 0
 #endif
+// Whether all that a search reads of the tick before (car.prev) stays with a car between two ticks and in its record: the members of CopyJudged that
+// cuda_core_words.inc has as CORE_HOT. The car has it itself then, up to the begin of its next tick.
+__host__ __device__ __forceinline__ bool PreviousValuesStay(const CudaSearchConditionValue *values, std::uint32_t count) {
+    using Value = CudaSearchConditionValue;
+    for (std::uint32_t i = 0u; i < count && i < CudaSearchMaximumPreviousValues; ++i) {
+        switch (values[i]) {
+        case Value::Position: case Value::Velocity: case Value::LocalVelocity: case Value::AngularVelocity: case Value::BodyAngularVelocity:
+        case Value::Yaw: case Value::Pitch: case Value::Roll: case Value::Speed: case Value::LocalSpeed:
+        case Value::FreeWheeling: case Value::LateralContact: case Value::Gear: case Value::Rpm: case Value::TurboType:
+        case Value::InputSteer: case Value::InputAccelerate: case Value::InputBrake: break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
 struct CoreArguments {
     const void *scene;
     nearlist::Scene nearScene;
