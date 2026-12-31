@@ -8790,12 +8790,9 @@ struct CudaSearchExecutor::Impl {
     // The candidates' states carry stunts (CudaSearchStuntState).
     bool SimulatesStunts() const {
         if (!configuration.branchState.stuntsEnabled) return false;
-        if (configuration.evaluator.kind != CudaSearchEvaluatorKind::FinishTime) return true;
-        if (!configuration.condition) return false;
-        return std::any_of(configuration.condition->instructions.begin(),
-                configuration.condition->instructions.end(), [](const auto &instruction) {
-                    return instruction.opcode == CudaSearchConditionOpcode::StuntPoints;
-                });
+        // (the map's scripts may read them too)
+        return ReadsStuntPoints(configuration.evaluator, configuration.condition) ||
+                (Scripted() && configuration.evaluator.kind != CudaSearchEvaluatorKind::FinishTime);
     }
 
     bool Sliced() const {

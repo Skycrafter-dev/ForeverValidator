@@ -1,11 +1,13 @@
 #ifndef FOREVERVALIDATOR_CUDA_SEARCH_EXECUTOR_H
 #define FOREVERVALIDATOR_CUDA_SEARCH_EXECUTOR_H
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -424,6 +426,22 @@ struct CudaSearchConditionConfiguration {
     double lastImprovementTimeSeconds = 0.0;
     double lastRestartTimeSeconds = 0.0;
 };
+
+// Whether the search asks for an attempt's stunt points. (Nothing else of an
+// attempt depends on them: without it the ticks go by without counting any.)
+inline bool ReadsStuntPoints(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const std::optional<CudaSearchConditionConfiguration> &condition) {
+    const auto reads = [](const CudaSearchConditionInstruction &instruction) {
+        return instruction.opcode == CudaSearchConditionOpcode::StuntPoints;
+    };
+    return evaluator.kind == CudaSearchEvaluatorKind::StuntPoints ||
+            (condition && std::any_of(condition->instructions.begin(),
+                                      condition->instructions.end(), reads)) ||
+            (evaluator.kind == CudaSearchEvaluatorKind::Scripted &&
+             std::any_of(std::begin(evaluator.scriptedInstructions),
+                         std::end(evaluator.scriptedInstructions), reads));
+}
 
 struct alignas(16) CudaSearchInputEvent {
     std::int32_t timeMs = 0;
