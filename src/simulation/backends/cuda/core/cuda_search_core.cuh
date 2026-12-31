@@ -538,8 +538,8 @@ __device__ __noinline__ void GoOnFromFork(const CoreArguments a, std::uint32_t *
 // between which two times the finish is), so that it goes on in the next launch.
 struct FinishTry { float step; bool goesOn, found; };   // (the substep's length; neither: the attempt has no finish that counts)
 __device__ __noinline__ FinishTry MeasureFinish(const CoreArguments a, std::uint32_t slot, std::uint32_t tickTimeMs, std::uint32_t substeps, float split, float last, bool tried, bool finished) {
-    const auto real = [](std::uint64_t bits) { return __longlong_as_double(static_cast<long long>(bits)); };
-    const auto bits = [](double value) { return static_cast<std::uint64_t>(__double_as_longlong(value)); };
+    const auto real = [](std::uint64_t bits) { double value; __builtin_memcpy(&value, &bits, 8u); return value; };
+    const auto bits = [](double value) { std::uint64_t bits; __builtin_memcpy(&bits, &value, 8u); return bits; };
     const DeviceSample &incumbent = a.candidateBestSamples[0];
     const std::uint64_t before = static_cast<std::uint64_t>(a.prestartDurationMs) * 1000000u, least = incumbent.preciseFinish ? before + static_cast<std::uint64_t>(incumbent.score) : ~std::uint64_t{0};
     const cuda::finish::EarlierFinishes earlier{a.finishBests, cuda::finish::EarlierFinishes::GroupOf(slot, a.candidateCount)};
