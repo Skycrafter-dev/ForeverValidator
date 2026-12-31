@@ -424,10 +424,12 @@ void DecodeVehicle(const CudaVehicleState &source,
 
 void DecodeRace(
                 const CudaRacePhysicsState &source,
-                const CudaStuntState &stunts,
+                const CudaStuntState &leftStunts,
                 const CudaFixedArray<ReplayStuntEvent, 2048u>
                         &stuntEvents,
                 CTrackManiaRace::RuntimeClone &destination) {
+    CudaStuntState stunts = leftStunts;
+    OrderStuntHistories(stunts);
     destination.player.RestoreRuntimeClone(source.player);
     destination.checkpointSlotsPassed.resize(
             source.checkpointSlotsPassed.count);

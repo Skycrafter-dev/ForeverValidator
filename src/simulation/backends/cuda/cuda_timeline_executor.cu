@@ -994,6 +994,7 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
             output.executedRespawnCount =
                     deviceOutput.executedRespawnCount;
             output.finalState = states[index];
+            OrderStuntHistories(output.finalState.stunts);
             output.scripts = std::move(finalScripts[index]);
             const DeviceTimelineDescriptor &descriptor =
                     descriptors[index];

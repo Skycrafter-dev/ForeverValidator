@@ -127,6 +127,7 @@ CudaStuntExecution ExecuteCudaStuntCommandsForCertification(
                 &result.finalState, deviceRace, sizeof(CudaRaceState),
                 cudaMemcpyDeviceToHost);
     }
+    OrderStuntHistories(result.finalState.stunts);
     cleanup();
     if (error != cudaSuccess) {
         result.diagnostic = Failure("CUDA stunt execution", error);
