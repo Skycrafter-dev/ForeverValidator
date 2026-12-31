@@ -8320,8 +8320,9 @@ struct CudaSearchExecutor::Impl {
     // it stays there to its end, it comes back when it has driven some ticks, or all of the batch is the present kernel's from the start.
     struct MoverWay {
         enum Way : std::uint32_t { Stays, Present, ComesBack, Ways };
-        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch, when each was last tried)
-        std::uint32_t slots = 0u, batches = 0u;
+        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch of slots, as each was when last tried)
+        std::uint32_t triedAt[Ways]{}, slots = 0u, batches = 0u;
+        bool resized = false;
         Way way = Stays;
         std::chrono::steady_clock::time_point began;
         double Fastest() const {
@@ -8330,12 +8331,17 @@ struct CudaSearchExecutor::Impl {
             return least;
         }
         void Begin(std::uint32_t slotCount) {
-            if (slotCount > 2u * slots || slots > 2u * slotCount) { *this = MoverWay{}; slots = slotCount; }
+            // (Batches grow, and larger ones run ahead between smaller ones: what is known goes with them.)
+            resized = slots != 0u && slotCount != slots;
+            if (resized) for (double &one : milliseconds) if (Known(one)) one *= static_cast<double>(slotCount) / slots;
+            slots = slotCount;
             std::uint32_t next = 0u;
             while (next < Ways && milliseconds[next] >= 0.0) ++next;
             if (next == Ways) {   // (now and then one of the others again: the search has gone on)
                 next = 0u;
                 for (std::uint32_t one = 1u; one < Ways; ++one) if (milliseconds[one] < milliseconds[next]) next = one;
+                const double least = milliseconds[next];
+                for (std::uint32_t one = 0u; one < Ways; ++one) if (one != next && Known(milliseconds[one]) && slotCount / 8u >= triedAt[one] && milliseconds[one] < 4.0 * least) { next = one; break; }
                 if (++batches % 48u == 0u) {
                     const std::uint32_t other = (next + 1u + batches / 48u % 2u) % Ways;
                     if (milliseconds[other] < 2.0 * milliseconds[next]) next = other;
@@ -8347,7 +8353,13 @@ struct CudaSearchExecutor::Impl {
         double Elapsed() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(); }
         // near, driven: the ticks that this batch left to the present kernel and those that it did not.
         void End(std::uint32_t near, std::uint32_t driven) {
-            milliseconds[way] = Elapsed();
+            const double took = Elapsed();
+            if (resized && Known(milliseconds[way]) && milliseconds[way] > 0.0) {   // (a larger batch takes less than so many times as long: the others' would too)
+                const double less = took / milliseconds[way];
+                for (std::uint32_t one = 0u; one < Ways; ++one) if (one != way && Known(milliseconds[one])) milliseconds[one] *= less;
+            }
+            milliseconds[way] = took;
+            triedAt[way] = std::max(triedAt[way], slots);
             if (way != Stays) return;
             // Where hardly a car comes near them the other ways have nothing to win.
             const auto pointless = [this](Way other, bool so) { if (so) milliseconds[other] = Never; else if (milliseconds[other] == Never) milliseconds[other] = -1.0; };
@@ -8355,6 +8367,7 @@ struct CudaSearchExecutor::Impl {
             pointless(ComesBack, near == 0u);
         }
         static constexpr double Never = 1.0e30;
+        static bool Known(double one) { return one >= 0.0 && one != Never; }
         // The ticks that a car leaves to the present kernel at once. (Coming back may take many launches: not for much longer than the others took.)
         std::uint32_t Ticks(std::uint32_t timeline) const {
             if (const std::uint32_t said = Said(); said != 0u) return said;
