@@ -608,6 +608,10 @@ std::vector<Kind> Kinds() {
         return Condition(Join({Latest(Op::TicksAtLeast, 3.0, 10.0, kFaster), {I(Op::Constant, Val::Speed, 0.5), I(Op::Greater)}})); });
     rule("condition-trigger", [](const Context &) {
         return Condition({I(Op::CarTriggerDistance, Val::Speed, -1.0), Number(-1.0), I(Op::Greater)}); });
+    rule("condition-trigger-near", [](const Context &) {
+        return Condition({I(Op::CarTriggerDistance, Val::Speed, -1.0), Number(12.0), I(Op::Less)}); });
+    rule("condition-trigger-far", [](const Context &) {
+        return Condition({I(Op::CarTriggerDistance, Val::Speed, -1.0), Number(30.0), I(Op::GreaterOrEqual)}); });
     rule("condition-wheel", [](const Context &x) {
         const Vector3 p = x.At(0.5).position;
         return Condition({I(Op::ConstantVector, Val::Speed, p.x, p.y, p.z), I(Op::WheelShapeDistance, Val::WheelShape0),

@@ -23,6 +23,7 @@
 #include <forevervalidator/experimental/trigger_zone.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 
+#include "simulation/backends/scripted_lines.h"
 #include "race_clip_cars.h"
 #include "tw_gpu_session.h"
 #include "tw_gpu_scripts.cuh"
@@ -37,6 +38,7 @@ __device__ GmIso4 MovedBlockLocation(const tmunlimiter_motion::Keys &motion, con
 namespace tw::gpu::fvjudge {
 
 using dev::MovedBlockLocation;
+namespace scripted_lines = ::forevervalidator::simulation::scripted_lines;
 
 // ---- FV's state types, the members the evaluator reads ----
 struct GmVec3 {
@@ -561,7 +563,8 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
         sample.valid = j.valid != 0u;
         // The helper changes timeMs only when the primary improves.
         sample.timeMs = j.timeMs;
-        for (std::uint32_t i = 0u; i < e.scriptedObjectiveCount; ++i) {
+        const std::uint32_t kept = scripted_lines::InSample(e.scriptedObjectiveCount);   // (more lines: in the history)
+        for (std::uint32_t i = 0u; i < kept; ++i) {
             sample.objectiveScores[i] = scripted[i];
             sample.metricValues[i] = scripted[CudaSearchMaximumScriptedObjectives + i];
         }
@@ -570,7 +573,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
             const auto tick = !j.valid || sample.timeMs != j.timeMs
                     ? j.evaluationIndex : j.evaluationTick;
             SetBest(j, sample, tick);
-            for (std::uint32_t i = 0u; i < e.scriptedObjectiveCount; ++i) {
+            for (std::uint32_t i = 0u; i < kept; ++i) {
                 scripted[i] = sample.objectiveScores[i];
                 scripted[CudaSearchMaximumScriptedObjectives + i] = sample.metricValues[i];
             }

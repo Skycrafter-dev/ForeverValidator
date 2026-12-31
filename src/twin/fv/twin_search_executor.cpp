@@ -117,10 +117,24 @@ using cuda_search_detail::ApplyControlEvent;
 using cuda_search_detail::BetterSample;
 using cuda_search_detail::ControlsFromState;
 using cuda_search_detail::DeviceControlState;
-using cuda_search_detail::DeviceSample;
+// A sample with a Custom target's lines beyond its own (scripted_lines.h).
+struct DeviceSample : cuda_search_detail::DeviceSample {
+    std::vector<std::uint64_t> more;
+    DeviceSample() = default;
+    DeviceSample(const cuda_search_detail::DeviceSample &sample) : cuda_search_detail::DeviceSample(sample) {}
+};
+bool SameMoreLines(const DeviceSample &a, const DeviceSample &b) {
+    if (a.more.size() != b.more.size()) return false;
+    for (std::size_t i = 0u; i < a.more.size(); ++i) {   // (the row's last word is no result)
+        if (i % scripted_lines::RowWords != 2u && a.more[i] != b.more[i]) return false;
+    }
+    return true;
+}
 using cuda_search_detail::InvalidCandidateSlot;
 using cuda_search_detail::StrictlyBetter;
-using cuda_search_detail::StrictlyDominates;
+bool StrictlyDominates(const DeviceSample &candidate, const DeviceSample &incumbent) {
+    return cuda_search_detail::StrictlyDominates(candidate, incumbent, candidate.more.data(), incumbent.more.data());
+}
 using cuda_search_detail::StuntsFromState;
 using Clock = std::chrono::steady_clock;
 
@@ -1062,16 +1076,20 @@ public:
             globalBest_.mutation = incumbent.mutation;
             globalBest_.preciseFinish = incumbent.preciseFinish;
             globalBest_.scriptedObjectiveCount = incumbent.scriptedObjectiveCount;
-            for (std::uint32_t i = 0u; i < incumbent.scriptedObjectiveCount; ++i) {
+            for (std::uint32_t i = 0u; i < scripted_lines::InSample(incumbent.scriptedObjectiveCount); ++i) {
                 globalBest_.objectiveScores[i] = incumbent.objectiveScores[i];
                 globalBest_.metricValues[i] = incumbent.metricValues[i];
             }
+            globalBest_.more = config_.incumbentRows;
             globalBest_.eventCount = static_cast<std::uint32_t>(program_.baselineInputs.size());
             globalBestEvents_ = program_.baselineInputs;
             globalBestMutationCount_ = incumbent.mutationCount;
             baselineEvaluated_ = true;
         } else {
-            std::memset(static_cast<void *>(&globalBest_), 0, sizeof(globalBest_));
+            globalBest_ = DeviceSample{};
+            globalBest_.logicalOrder = 0u;
+            globalBest_.candidateSlot = 0u;
+            globalBest_.eventCount = 0u;
             baselineEvaluated_ = false;
         }
         globalBestStateValid_ = false;
@@ -1484,6 +1502,7 @@ private:
         std::uint32_t objectiveCount = 0u;   // Scripted: each objective's best so far
         double objectiveScores[CudaSearchMaximumScriptedObjectives] = {};
         double metricValues[CudaSearchMaximumScriptedObjectives] = {};
+        std::vector<std::uint64_t> more;   // (DeviceSample's)
     };
 
     // The shared prefix's histories (experimental::TemporalHistory, TemporalWords() words each), one per tick judged, for
@@ -1500,10 +1519,10 @@ private:
     bool MoreSlots() const { return twinWorld_ && twinWorld_->Internal().packs->race.moreSlots; }
     const tw::model::TwinRaceClips *Clips() const { return twinWorld_ ? twinWorld_->Internal().model.clips : nullptr; }
     std::uint32_t TemporalWords() const {
-        const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
-        return e.temporalPredicateCount == 0u && e.temporalScalarCount == 0u ? 0u
-                : static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(e.temporalScalarCount) / sizeof(std::uint64_t));
+        return scripted_lines::Words(config_.evaluator);
     }
+    // ... and of them the last ones, a Custom target's lines beyond those in a sample.
+    std::uint32_t MoreWords() const { return scripted_lines::RowWords * scripted_lines::More(config_.evaluator.scriptedObjectiveCount); }
 
     // The per-tick body of SimulateSearchCandidatesKernel (and the
     // finish refinement) for one candidate, independent of the engine.
@@ -1593,6 +1612,7 @@ private:
                 if (twin_search::UpdateScriptedSearchSample(c.evaluator, state, iteration, e_.clock_,
                                                             static_cast<double>(publicTime), &best_, before.values,
                                                             stuntPoints, history)) {
+                    if (e_.MoreWords() != 0u) best_.more.assign(temporal_.end() - e_.MoreWords(), temporal_.end());
                     const bool primaryImproved = !hadWinner || best_.timeMs != previousBestTimeMs;
                     Identify(&best_, primaryImproved ? evaluationIndex_ : best_.evaluationTick);
                     if (primaryImproved) RememberScoringReadings(state);
@@ -1729,8 +1749,9 @@ private:
                 o[CudaSearchMaximumScriptedObjectives + i] = best_.metricValues[i];
             }
         }
-        void ImportObjectives(const double *o) {
+        void ImportObjectives(const double *o, const std::uint64_t *more) {
             if (!best_.valid) return;
+            if (more != nullptr) best_.more.assign(more, more + e_.MoreWords());
             best_.scriptedObjectiveCount = e_.config_.evaluator.scriptedObjectiveCount;
             for (std::uint32_t i = 0u; i < CudaSearchMaximumScriptedObjectives; ++i) {
                 best_.objectiveScores[i] = o[i];
@@ -1782,10 +1803,11 @@ private:
                 j->before = before_;
                 j->gates = gates_;
                 j->objectiveCount = best_.scriptedObjectiveCount;
-                for (std::uint32_t i = 0u; i < best_.scriptedObjectiveCount; ++i) {
+                for (std::uint32_t i = 0u; i < scripted_lines::InSample(best_.scriptedObjectiveCount); ++i) {
                     j->objectiveScores[i] = best_.objectiveScores[i];
                     j->metricValues[i] = best_.metricValues[i];
                 }
+                j->more = best_.more;
             }
         }
         template <class J> void Import(const J &j) {
@@ -1816,10 +1838,11 @@ private:
             sample.preciseFinish = j.preciseFinish != 0u;
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 sample.scriptedObjectiveCount = j.objectiveCount;
-                for (std::uint32_t i = 0u; i < j.objectiveCount; ++i) {
+                for (std::uint32_t i = 0u; i < scripted_lines::InSample(j.objectiveCount); ++i) {
                     sample.objectiveScores[i] = j.objectiveScores[i];
                     sample.metricValues[i] = j.metricValues[i];
                 }
+                sample.more = j.more;
             }
             Identify(&sample, j.evaluationTick);
             best_ = sample;
@@ -2957,7 +2980,7 @@ private:
             if (scriptStart_) gpuGen_->SetScripts();
             if (perCandidatePrefix_) gpuGen_->SetAllRun();
             if (gpuTargets_ && kind == CudaSearchEvaluatorKind::Scripted) {
-                gpuGen_->SetObjectives(config_.evaluator.scriptedObjectiveCount);
+                gpuGen_->SetObjectives(config_.evaluator.scriptedObjectiveCount, MoreWords(), TemporalWords());
                 gpu_->SetScripted();
             }
             if (engine && !gpu_->SetSets(sets, error)) return false;
@@ -3057,6 +3080,7 @@ private:
             }
         }
         if (gpuTargets_) gpu_->SetTemporal(TemporalWords());
+        if (gpuTargets_ && MoreWords() != 0u) gpu_->KeepHistories();
         if (stuntsBranch_ && !gpu_->SetStuntSeed(*stuntsBranch_, &error)) {
             gpu_.reset();
             return fail(error);
@@ -3142,8 +3166,10 @@ private:
         default: break;
         }
         if (config_.condition) reads |= GpuReadsOf(config_.condition->instructions.data(), config_.condition->instructions.size());
-        for (std::uint32_t o = 0u; o < e.scriptedObjectiveCount; ++o)
-            reads |= GpuReadsOf(e.scriptedInstructions + e.scriptedObjectives[o].firstInstruction, e.scriptedObjectives[o].instructionCount);
+        for (std::uint32_t o = 0u; o < e.scriptedObjectiveCount; ++o) {
+            const auto line = scripted_lines::Line<CudaSearchScriptedObjective>(e, o);
+            reads |= GpuReadsOf(e.scriptedInstructions + line.firstInstruction, line.instructionCount);
+        }
         for (std::uint32_t p = 0u; p < e.previousValueCount; ++p) reads |= GpuReadsOf(e.previousValues[p]);
         return reads;
     }
@@ -3308,7 +3334,8 @@ private:
         const std::vector<std::uint32_t> &jobs = b.jobs[k];
         const std::uint64_t f0 = Tsc();
         tw::gpu::SearchStats st;
-        const tw::gpu::SearchResult *results = gpu_->Collect(b.sets[k], &st, &error);
+        const tw::gpu::SearchResult *results = gpu_->Collect(b.sets[k], &st, &error, waitCancel_);
+        if (st.cancelled) throw GivenUp{};
         if (results == nullptr && !jobs.empty()) throw std::runtime_error(error);
         const std::uint64_t f1 = Tsc();
         t.kernelMs += st.kernelMs;
@@ -3328,6 +3355,8 @@ private:
         const double *objectives = gpuTargets_ && config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted
                                            ? gpu_->Scripted(b.sets[k], 0u, &error)   // the set's results (Collect)
                                            : nullptr;
+        const std::uint32_t historyWords = TemporalWords(), moreWords = MoreWords();
+        const std::uint64_t *histories = objectives != nullptr && moreWords != 0u ? gpu_->Histories(b.sets[k]) : nullptr;
         std::atomic<std::size_t> nextJob{0u};
         if (!pool_->Run([&](std::uint32_t th) {
                 Worker &w = *workers_[th];
@@ -3358,7 +3387,10 @@ private:
                         }
                     } else {
                         sw.judge->Import(r.judge);
-                        if (objectives != nullptr) sw.judge->ImportObjectives(objectives + tw::gpu::kScriptedDoubles * i);
+                        if (objectives != nullptr) {
+                            sw.judge->ImportObjectives(objectives + tw::gpu::kScriptedDoubles * i,
+                                                       histories != nullptr ? histories + (i + 1u) * historyWords - moreWords : nullptr);
+                        }
                     }
                     out.best = sw.judge->Best();
                     out.status = r.verdict == tw::gpu::kJudgeUnsupported ? SlotStatus::Unsupported : SlotStatus::Success;
@@ -3681,13 +3713,19 @@ private:
         }
         double *objectives = nullptr;   // scripted: their objectives after each tick of the prefix
         if (gpuTargets_ && config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted) {
-            objectives = gpu_->ScriptedSeeds(set, prefix_.size(), &error);
+            // (behind all ticks' kScriptedDoubles each one's lines beyond them)
+            const std::uint32_t moreWords = MoreWords();
+            objectives = gpu_->ScriptedSeeds(set, prefix_.size(), &error, moreWords);
             if (objectives == nullptr) throw std::runtime_error(error);
             static_assert(tw::gpu::kScriptedDoubles == 2u * CudaSearchMaximumScriptedObjectives);
             for (std::size_t i = 0; i < prefix_.size(); ++i) {
                 double *to = objectives + tw::gpu::kScriptedDoubles * i;
                 std::copy_n(prefix_[i].objectiveScores, CudaSearchMaximumScriptedObjectives, to);
                 std::copy_n(prefix_[i].metricValues, CudaSearchMaximumScriptedObjectives, to + CudaSearchMaximumScriptedObjectives);
+                if (prefix_[i].more.size() == moreWords && moreWords != 0u) {
+                    std::memcpy(objectives + tw::gpu::kScriptedDoubles * prefix_.size() + moreWords * i, prefix_[i].more.data(),
+                                sizeof(std::uint64_t) * moreWords);
+                }
             }
         }
         if (!gpuGen_->Generate(set, stream, b.first + lo, n, false, program_.changedSegmentCount, devPrefix_.data(),
@@ -3704,7 +3742,7 @@ private:
     // The work after a set's lanes: its slots' outcomes to the host.
     bool DevOutcomes(int set, std::string *error) {
         if (!gpuGen_->Finish(set, gpu_->PostStream(set), gpu_->DeviceResults(set), gpu_->LanesOpen(set),
-                             RejudgesPose(), gpu_->DeviceScripted(set), error)) return false;
+                             RejudgesPose(), gpu_->DeviceScripted(set), gpu_->DeviceHistories(set), error)) return false;
         gpu_->MarkPost(set);
         return true;
     }
@@ -3714,6 +3752,7 @@ private:
     bool DevWait(int set, tw::gpu::SearchStats *st, std::string *error) {
         if (!gpu_->Wait(set, st, error)) return false;
         while (st->open) {
+            if (waitCancel_ != nullptr && *waitCancel_ && (*waitCancel_)()) throw GivenUp{};
             if (!gpu_->Continue(set, error) || !DevOutcomes(set, error) || !gpu_->Wait(set, st, error)) return false;
         }
         return true;
@@ -3748,7 +3787,9 @@ private:
         const twin_search::DeviceSlot *d = gpuGen_->Slots(set) + at;
         const tw::gpu::SearchResult *results = gpuGen_->Results(set);
         const std::uint32_t objectives = config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted ? config_.evaluator.scriptedObjectiveCount : 0u;
-        const double *found = objectives != 0u ? gpuGen_->Objectives(set) + static_cast<std::size_t>(at) * 2u * objectives : nullptr;
+        const std::uint32_t inSample = scripted_lines::InSample(objectives), moreWords = MoreWords();
+        const std::size_t row = 2u * inSample + moreWords;
+        const double *found = objectives != 0u ? gpuGen_->Objectives(set) + static_cast<std::size_t>(at) * row : nullptr;
         const std::uint32_t lo = group ? 0u : b.lo[k], n = group ? b.count : b.hi[k] - b.lo[k];
         const std::uint64_t first = b.first + static_cast<std::uint64_t>(at);
         const bool windows = config_.evaluator.conditionWindowCount != 0u;   // (TickJudge::Best)
@@ -3809,10 +3850,14 @@ private:
                             sample.mutation = true;
                             sample.preciseFinish = x.preciseFinish != 0u;
                             if (objectives != 0u) {
-                                const double *its = found + static_cast<std::size_t>(i) * 2u * objectives;
+                                const double *its = found + static_cast<std::size_t>(i) * row;
                                 sample.scriptedObjectiveCount = objectives;
-                                std::copy_n(its, objectives, sample.objectiveScores);
-                                std::copy_n(its + objectives, objectives, sample.metricValues);
+                                std::copy_n(its, inSample, sample.objectiveScores);
+                                std::copy_n(its + inSample, inSample, sample.metricValues);
+                                if (moreWords != 0u) {
+                                    sample.more.resize(moreWords);
+                                    std::memcpy(sample.more.data(), its + 2u * inSample, sizeof(std::uint64_t) * moreWords);
+                                }
                             }
                             if (reads && (x.flags & twin_search::kSlotPhysics) != 0u && r.status == SlotStatus::Success &&
                                 firstEvaluationTick + x.evaluationTick >= x.first) {
@@ -3973,14 +4018,24 @@ private:
         for (auto &worker : workers_) worker->generator.Fit();
     }
 
+    // A batch given up while the device was on it (Execute's cancel, asked between groups of launches): thrown from the wait to
+    // Execute, whose batch is then cancelled as a whole and whose sets are free again (GiveUp).
+    struct GivenUp {};
+    const std::function<bool()> *waitCancel_ = nullptr;
+    void GiveUp() {
+        std::string error;
+        gpu_->Rest(&error);
+        devAhead_.clear();
+        ahead_ = GpuBatch{};
+        kept_.reset();
+        PassAroundWallsOn(false);
+    }
+
     // The host path's batch run ahead (RunGpuBatchOnce), waited for and forgotten: before anything it was judged with, or
     // the job set it runs on, changes.
     void DropHostAhead() {
         std::string error;
-        for (std::size_t k = 0; ahead_.valid && k < ahead_.jobs.size(); ++k) {
-            tw::gpu::SearchStats st;
-            gpu_->Collect(ahead_.sets[k], &st, &error);
-        }
+        if (ahead_.valid) gpu_->Rest(&error);
         ahead_ = GpuBatch{};
     }
 
@@ -4293,9 +4348,9 @@ private:
                                              sample.score == winner.best.score &&
                                              sample.evaluationTick == winner.best.evaluationTick;
         if (scripted && metrics_.winnerVerificationMatched) {
-            const auto count = sample.scriptedObjectiveCount;
+            const auto count = scripted_lines::InSample(sample.scriptedObjectiveCount);
             metrics_.winnerVerificationMatched = sample.timeMs == winner.best.timeMs &&
-                    count == winner.best.scriptedObjectiveCount &&
+                    sample.scriptedObjectiveCount == winner.best.scriptedObjectiveCount && SameMoreLines(sample, winner.best) &&
                     std::equal(sample.objectiveScores, sample.objectiveScores + count, winner.best.objectiveScores) &&
                     std::equal(sample.metricValues, sample.metricValues + count, winner.best.metricValues);
         }
@@ -4428,6 +4483,10 @@ private:
             constexpr bool kept = false;
 #endif
             std::vector<SlotResult> slots(count);
+#if FOREVERVALIDATOR_TWIN_GPU
+            waitCancel_ = &cancel;
+            struct Forget { const std::function<bool()> **asked; ~Forget() { *asked = nullptr; } } forget{&waitCancel_};
+#endif
             if (kept) {
 #if FOREVERVALIDATOR_TWIN_GPU
                 slots = std::move(kept->slots);
@@ -4499,7 +4558,7 @@ private:
                 result.totalMutationCount += s.mutationCount;
                 if (ordered) {
                     if (pick == &incumbent &&
-                        ordered_search_admission::Improves(s.best, incumbent, maximize_, scripted)) {
+                        ordered_search_admission::Improves(s.best, incumbent, maximize_, scripted, s.best.more.data(), incumbent.more.data())) {
                         pick = &s.best;
                         result.admittedCandidateCount = slot + 1u;
                         result.mutationImprovementCount = 1u;
@@ -4594,11 +4653,12 @@ private:
                             repeated.evaluationTick != winner.evaluationTick ||
                             repeated.scriptedObjectiveCount != winner.scriptedObjectiveCount ||
                             !std::equal(repeated.objectiveScores,
-                                        repeated.objectiveScores + repeated.scriptedObjectiveCount,
+                                        repeated.objectiveScores + scripted_lines::InSample(repeated.scriptedObjectiveCount),
                                         winner.objectiveScores) ||
                             !std::equal(repeated.metricValues,
-                                        repeated.metricValues + repeated.scriptedObjectiveCount,
+                                        repeated.metricValues + scripted_lines::InSample(repeated.scriptedObjectiveCount),
                                         winner.metricValues) ||
+                            !SameMoreLines(repeated, winner) ||
                             scoringReadings.size() != config_.scoringReadFields.size()) {
                             throw std::runtime_error("the native Twin scoring state did not reproduce");
                         }
@@ -4630,10 +4690,11 @@ private:
                 best.detail0 = globalBest_.detail0;
                 best.detail1 = globalBest_.detail1;
                 best.scriptedObjectiveCount = globalBest_.scriptedObjectiveCount;
-                for (std::uint32_t i = 0u; i < globalBest_.scriptedObjectiveCount; ++i) {
+                for (std::uint32_t i = 0u; i < scripted_lines::InSample(globalBest_.scriptedObjectiveCount); ++i) {
                     best.objectiveScores[i] = globalBest_.objectiveScores[i];
                     best.metricValues[i] = globalBest_.metricValues[i];
                 }
+                best.moreRows = globalBest_.more;
                 if (best.stateCaptured) best.state = std::make_shared<CudaCandidateState>(globalBestState_);
                 best.inputs = program_.immutablePrefix;
                 for (CudaSearchInputEvent e : globalBestEvents_) {
@@ -4660,6 +4721,13 @@ private:
             result.winnerKernelMilliseconds = metrics_.selectionMilliseconds;
             result.winnerStateCaptureKernelMilliseconds = metrics_.verificationMilliseconds;
             return result;
+#if FOREVERVALIDATOR_TWIN_GPU
+        } catch (const GivenUp &) {
+            GiveUp();
+            result.status = CudaSearchStatus::Cancelled;
+            result.diagnostic = std::string("twin search batch status: ") + CudaSearchStatusName(result.status);
+            return result;
+#endif
         } catch (const std::bad_alloc &) {
             result.status = CudaSearchStatus::CapacityExceeded;
             result.diagnostic = "twin search host allocation failed";

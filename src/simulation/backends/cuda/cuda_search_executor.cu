@@ -54,6 +54,7 @@
 #include "simulation/backends/cuda/cuda_search_segments.cuh"
 #include "simulation/backends/cuda/cuda_search_winner_selection.cuh"
 #include "simulation/backends/ordered_search_admission.h"
+#include "simulation/backends/scripted_lines.h"
 #include "simulation/backends/cuda/cuda_slice_timer.cuh"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
@@ -186,6 +187,7 @@ using cuda_search_detail::ControlsFromState;
 using cuda_search_detail::DeviceControlState;
 using cuda_search_detail::DeviceSample;
 using cuda_search_detail::InvalidCandidateSlot;
+using cuda_search_detail::MoreScriptedRows;
 using cuda_search_detail::ApplyControlEvent;
 using cuda_search_detail::StuntsFromState;
 using cuda_search_detail::StrictlyBetter;
@@ -2806,9 +2808,11 @@ __device__ inline ShapesOfCar CarShapes(
 // Matches the CPU ConditionProgram's current-state collision distance.
 // Unlike the ordinary Distance target, this uses neither a coarse far-field
 // value nor a route proxy. Moving wheels are the native judge's current poses.
+// Of a distance of more than `matters` nobody asks how much more it is: any
+// larger number may be the answer.
 __device__ __noinline__ double CarTriggerDistanceAtState(
         const CudaSearchEvaluatorConfiguration &evaluator,
-        const CudaCandidatePhysicsState &state, double selector) {
+        const CudaCandidatePhysicsState &state, double selector, double matters = DBL_MAX) {
     namespace metric = ::forevervalidator::experimental::car_trigger_distance;
     const auto asVec = [](const GmVec3 &value) -> metric::Vec { return {value.x, value.y, value.z}; };
     const auto asRough = [](const GmVec3 &value) -> metric::RoughVec { return {value.x, value.y, value.z}; };
@@ -2876,8 +2880,18 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         std::uint32_t trigger, triangle, shape;
     } pairs[MostPairs];
     std::uint32_t pairCount = 0u;
-    float most = FLT_MAX;   // the nearest is no farther than this
+    float most = FLT_MAX;   // the nearest is no farther than this, or than what matters
     double best = DBL_MAX;
+    // Whether a triangle has a distance (none has where the car is behind all
+    // of them): from then on only what matters is looked for.
+    bool measurable = false;
+    const auto limit = [&] {
+        measurable = true;
+        if (lacksWheel || !(matters < static_cast<double>(FLT_MAX))) return;
+        float least = static_cast<float>(matters);
+        least += fabsf(least) * 1.2e-7f + 1.0e-30f;
+        if (least < most) most = least;
+    };
     const auto keepNearPairs = [&] {
         std::uint32_t kept = 0u;
         for (std::uint32_t k = 0u; k < pairCount; ++k) {
@@ -3016,7 +3030,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         for (std::uint32_t s = 0u; s < shapes; ++s) {
             const metric::Pose pose = poseOf(s);
             const double radius = fmax(fmax(pose.radii.x, pose.radii.y), pose.radii.z);
-            if (place.BoxDistance(pose.center.x, pose.center.y, pose.center.z) - radius >= best) continue;
+            const double atLeast = place.BoxDistance(pose.center.x, pose.center.y, pose.center.z) - radius;
+            if (atLeast >= best || (best < DBL_MAX && !lacksWheel && (matters < 0.0 || atLeast > matters))) continue;
             for (std::uint32_t t = first; t < first + count; ++t) {
                 const double distance = metric::Measure(pose, place.Corner(t, 0), place.Corner(t, 1), place.Corner(t, 2));
                 if (distance < best) best = distance;
@@ -3025,6 +3040,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         }
         if (best < static_cast<double>(most)) most = static_cast<float>(best);
         if (lacksWheel) return DBL_MAX;
+        if (best < DBL_MAX) limit();
         firstTurn = 1u;
     }
 #endif
@@ -3088,12 +3104,19 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                 const double distance = metric::Measure(poses[s], place.Corner(first + t, 0), place.Corner(first + t, 1), place.Corner(first + t, 2));
                 if (distance < best) best = distance;
                 if (best < static_cast<double>(most)) most = static_cast<float>(best);   // (isFar allows for the rounding)
+                if (!measurable && distance < DBL_MAX) limit();
+                if (measurable && matters < 0.0 && !lacksWheel) return 0.0;
                 continue;
 #else
                 const metric::RoughDistance found = metric::MeasureRoughly(rough[s], a, b, c);
                 const float least = found.metres - found.error;
                 if (found.isBehind || least > most) continue;
                 if (found.isInFront && found.metres + found.error < most) most = found.metres + found.error;
+                if (!measurable && found.isInFront) {
+                    limit();
+                    if (matters < 0.0 && !lacksWheel) return 0.0;
+                    if (least > most) continue;
+                }
                 if (pairCount == MostPairs) keepNearPairs();
                 if (pairCount == MostPairs) {
                     refinePairs();
@@ -3113,7 +3136,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     // The public expression measures clearance: touching and penetration both
     // mean zero, not a negative depth.
     if (best <= 0.0) return 0.0;
-    return lacksWheel ? DBL_MAX : best;
+    if (lacksWheel) return DBL_MAX;
+    return best == DBL_MAX && measurable && matters < static_cast<double>(FLT_MAX) ? matters + 1.0 : best;
 }
 
 struct DeviceExpressionResult {
@@ -3177,7 +3201,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         const double *previous,
         const CudaSearchEvaluatorConfiguration *geometry,
         std::int64_t stuntPoints = -1,
-        const experimental::TemporalHistory *history = nullptr) {
+        const experimental::TemporalHistory *history = nullptr,
+        double known = DBL_MAX) {   // of a distance alone: a larger one than this changes nothing
     if (instructionCount == 0u) {
         return {1.0, true};
     }
@@ -3205,7 +3230,14 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         }
         if (instruction.opcode == CudaSearchConditionOpcode::CarTriggerDistance) {
             if (size >= 32u || geometry == nullptr) return {};
-            const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x);
+            // (compared with a number right away: how much more it is than that matters to nobody)
+            double matters = known;
+            if (index + 2u < instructionCount && instructions[index + 1u].opcode == CudaSearchConditionOpcode::Constant &&
+                (instructions[index + 2u].opcode == CudaSearchConditionOpcode::Less || instructions[index + 2u].opcode == CudaSearchConditionOpcode::LessOrEqual ||
+                 instructions[index + 2u].opcode == CudaSearchConditionOpcode::Greater || instructions[index + 2u].opcode == CudaSearchConditionOpcode::GreaterOrEqual)) {
+                matters = instructions[index + 1u].x;
+            }
+            const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x, matters);
             if (distance == DBL_MAX || !isfinite(distance)) return {};
             stack[size++] = {distance};
             continue;
@@ -3447,6 +3479,49 @@ __device__ bool ConditionWindowsMet(
     return true;
 }
 
+__device__ __forceinline__ double ScriptedScore(const CudaSearchScriptedObjective &objective, double value) {
+    return objective.kind == 0u ? -value
+            : objective.kind == 1u ? value
+            : -fabs(value - objective.target);
+}
+
+// The lines beyond the sample's own (scripted_lines.h): all their values at
+// this tick first, then each one's best.
+__device__ __noinline__ bool ReadMoreScriptedLines(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaCandidatePhysicsState &state,
+        std::uint64_t iterationCount,
+        double lastImprovementTimeSeconds,
+        double lastRestartTimeSeconds,
+        double currentTimeSeconds,
+        double currentTimeMs,
+        const double *previous,
+        std::int64_t stuntPoints,
+        const experimental::TemporalHistory *history,
+        std::uint64_t *rows) {
+    for (std::uint32_t line = scripted_lines::Kept; line < evaluator.scriptedObjectiveCount; ++line, rows += scripted_lines::RowWords) {
+        const CudaSearchScriptedObjective objective = scripted_lines::Line<CudaSearchScriptedObjective>(evaluator, line);
+        const DeviceExpressionResult expression = EvaluateExpression(
+                evaluator.scriptedInstructions + objective.firstInstruction, objective.instructionCount, state, iterationCount,
+                lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
+                previous, &evaluator, stuntPoints, history);
+        if (!expression.valid || !isfinite(expression.value) || !isfinite(ScriptedScore(objective, expression.value))) return false;
+        scripted_lines::Put(rows + 2u, expression.value);
+    }
+    return true;
+}
+__device__ __noinline__ void KeepMoreScriptedLines(
+        const CudaSearchEvaluatorConfiguration &evaluator, bool first, std::uint64_t *rows) {
+    for (std::uint32_t line = scripted_lines::Kept; line < evaluator.scriptedObjectiveCount; ++line, rows += scripted_lines::RowWords) {
+        const double value = scripted_lines::Number(rows + 2u);
+        const double score = ScriptedScore(scripted_lines::Line<CudaSearchScriptedObjective>(evaluator, line), value);
+        if (first || score > scripted_lines::Number(rows)) {
+            scripted_lines::Put(rows, score);
+            scripted_lines::Put(rows + 1u, value);
+        }
+    }
+}
+
 __device__ bool UpdateScriptedSample(
         const CudaSearchEvaluatorConfiguration &evaluator,
         const CudaCandidatePhysicsState &state,
@@ -3461,8 +3536,9 @@ __device__ bool UpdateScriptedSample(
         const experimental::TemporalHistory *history = nullptr) {
     double values[16];
     double scores[16];
+    const std::uint32_t kept = scripted_lines::InSample(evaluator.scriptedObjectiveCount);
     for (std::uint32_t i = 0u;
-         i < evaluator.scriptedObjectiveCount; ++i) {
+         i < kept; ++i) {
         const CudaSearchScriptedObjective objective =
                 evaluator.scriptedObjectives[i];
         const DeviceExpressionResult expression = EvaluateExpression(
@@ -3471,7 +3547,8 @@ __device__ bool UpdateScriptedSample(
                 objective.instructionCount, state, iterationCount,
                 lastImprovementTimeSeconds,
                 lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
-                previous, &evaluator, stuntPoints, history);
+                previous, &evaluator, stuntPoints, history,
+                sample->valid && objective.kind == 0u && objective.instructionCount == 1u ? -sample->objectiveScores[i] : DBL_MAX);
         values[i] = expression.value;
         if (!expression.valid || !isfinite(values[i])) return false;
         scores[i] = objective.kind == 0u
@@ -3481,12 +3558,20 @@ __device__ bool UpdateScriptedSample(
                   : -fabs(values[i] - objective.target);
         if (!isfinite(scores[i])) return false;
     }
+    if (kept != evaluator.scriptedObjectiveCount) {
+        if (history == nullptr) return false;
+        std::uint64_t *const rows = reinterpret_cast<std::uint64_t *>(const_cast<experimental::TemporalHistory *>(history)) +
+                scripted_lines::HistoryWords(evaluator);
+        if (!ReadMoreScriptedLines(evaluator, state, iterationCount, lastImprovementTimeSeconds, lastRestartTimeSeconds,
+                                   currentTimeSeconds, currentTimeMs, previous, stuntPoints, history, rows)) return false;
+        KeepMoreScriptedLines(evaluator, !sample->valid, rows);
+    }
     // the time is when the first objective reached its best
     if (!sample->valid || scores[0] > sample->objectiveScores[0]) {
         sample->timeMs = currentTimeMs;
     }
     for (std::uint32_t i = 0u;
-         i < evaluator.scriptedObjectiveCount; ++i) {
+         i < kept; ++i) {
         if (!sample->valid ||
             scores[i] > sample->objectiveScores[i]) {
             sample->objectiveScores[i] = scores[i];
@@ -4962,6 +5047,7 @@ __global__ void TallySearchBatchKernel(
         bool maximize,
         bool scripted,
         bool ordered,
+        MoreScriptedRows rows,
         DeviceBatchTally *tally) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
@@ -4983,9 +5069,9 @@ __global__ void TallySearchBatchKernel(
     const DeviceSample &incumbent = samples[0];
     const bool improves = ordered
             ? ordered_search_admission::Improves(
-                      candidate, incumbent, maximize, scripted)
+                      candidate, incumbent, maximize, scripted, rows.Of(candidate), rows.Of(incumbent))
             : scripted
-            ? StrictlyDominates(candidate, incumbent)
+            ? StrictlyDominates(candidate, incumbent, rows.Of(candidate), rows.Of(incumbent))
             : StrictlyBetter(candidate, incumbent, maximize);
     if (improves) {
         atomicAdd(&tally->improvingCount, 1u);
@@ -4999,7 +5085,7 @@ __global__ void TallySearchBatchKernel(
 constexpr std::uint32_t SlotFailed = 1u, SlotNeedsScriptMemory = 2u, SlotActive = 4u, SlotImproves = 8u, SlotBits = 4u;
 __global__ void TellSearchSlotsKernel(
         const DeviceSample *samples, const std::uint32_t *mutationCounts, const DeviceCandidateStatus *statuses,
-        const bool *activeCandidates, std::uint32_t candidateCount, bool maximize, bool scripted, std::uint32_t *facts) {
+        const bool *activeCandidates, std::uint32_t candidateCount, bool maximize, bool scripted, MoreScriptedRows rows, std::uint32_t *facts) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
     std::uint32_t fact = mutationCounts[slot] << SlotBits;
@@ -5007,7 +5093,7 @@ __global__ void TellSearchSlotsKernel(
     if (statuses[slot] == DeviceCandidateStatus::ScriptMemoryExceeded) fact |= SlotNeedsScriptMemory;
     if (activeCandidates[slot]) fact |= SlotActive;
     const DeviceSample &candidate = samples[slot + 1u];
-    if (candidate.valid && (scripted ? StrictlyDominates(candidate, samples[0]) : StrictlyBetter(candidate, samples[0], maximize))) fact |= SlotImproves;
+    if (candidate.valid && (scripted ? StrictlyDominates(candidate, samples[0], rows.Of(candidate), rows.Of(samples[0])) : StrictlyBetter(candidate, samples[0], maximize))) fact |= SlotImproves;
     facts[slot] = fact;
 }
 
@@ -5154,6 +5240,7 @@ constexpr std::uint32_t DominanceChunk = 256u;
 __global__ void SelectScriptedWinnerKernel(
         const DeviceSample *samples,
         std::uint32_t candidateCount,
+        MoreScriptedRows rows,
         DeviceBatchTally *tally,
         DeviceSample *winner) {
     __shared__ bool ahead[DominanceChunk];
@@ -5172,7 +5259,7 @@ __global__ void SelectScriptedWinnerKernel(
         for (;;) {
             __syncthreads();
             ahead[lane] = lane >= from && own < end &&
-                    StrictlyDominates(samples[own + 1u], samples[best]);
+                    StrictlyDominates(samples[own + 1u], samples[best], rows.Of(samples[own + 1u]), rows.Of(samples[best]));
             __syncthreads();
             std::uint32_t picked = from;
             while (picked < DominanceChunk && !ahead[picked]) ++picked;
@@ -6296,7 +6383,8 @@ __global__ void GroupLanesKernel(
 #endif
 
 // Every candidate's experimental::TemporalHistory, each in `wordStride` words
-// (none for programs that read only the current and previous tick).
+// (none for programs that read only the current and previous tick), and
+// behind it the lines that a Custom target has beyond the sample's own.
 struct TemporalBuffers {
     std::uint64_t *words = nullptr;
     std::uint32_t wordStride = 0u;
@@ -8077,10 +8165,14 @@ struct CudaSearchExecutor::Impl {
     // The candidates' histories, for programs that read the latest ticks.
     DeviceAllocation<std::uint64_t> temporalHistories;
     std::uint32_t TemporalWords() const {
-        const auto &programs = configuration.evaluator;
-        return programs.temporalPredicateCount == 0u && programs.temporalScalarCount == 0u ? 0u
-                : static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(programs.temporalScalarCount) /
-                                             sizeof(std::uint64_t));
+        return scripted_lines::Words(configuration.evaluator);
+    }
+    std::uint32_t MoreRowWords() const {
+        return scripted_lines::RowWords * scripted_lines::More(configuration.evaluator.scriptedObjectiveCount);
+    }
+    cuda_search_detail::MoreScriptedRows MoreRows() const {
+        if (MoreRowWords() == 0u) return {};
+        return {temporalHistories.Get() + (TemporalWords() - MoreRowWords()), globalBestRows.Get(), TemporalStride()};
     }
     // (two for each candidate: the core keeps the one of its record too)
     std::uint32_t TemporalStride() const { return 2u * TemporalWords(); }
@@ -8533,6 +8625,7 @@ struct CudaSearchExecutor::Impl {
     double captureTimeScale = 1.0;
     MappedCancellation cancellation;
     DeviceAllocation<DeviceSample> globalBestSample;
+    DeviceAllocation<std::uint64_t> globalBestRows;   // (MoreRowWords)
     DeviceAllocation<CudaCandidateState> globalBestState;
     DeviceAllocation<CudaSearchInputEvent> globalBestInputs;
     DeviceAllocation<std::uint32_t> globalBestEventCount;
@@ -8628,6 +8721,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(sliceRunning);
         ADD_BYTES(cancellation);
         ADD_BYTES(globalBestSample);
+        ADD_BYTES(globalBestRows);
         ADD_BYTES(globalBestState);
         ADD_BYTES(globalBestInputs);
         ADD_BYTES(globalBestEventCount);
@@ -9620,7 +9714,8 @@ struct CudaSearchExecutor::Impl {
                 {reinterpret_cast<std::byte *>(globalBestEventCount.Get()),
                  globalBestEventCount.Bytes()},
                 {reinterpret_cast<std::byte *>(globalBestMutationCount.Get()),
-                 globalBestMutationCount.Bytes()}};
+                 globalBestMutationCount.Bytes()},
+                {reinterpret_cast<std::byte *>(globalBestRows.Get()), globalBestRows.Bytes()}};
         std::size_t total = 0u;
         for (const auto &part : parts) total += part.second;
         if (globalBestBackup.Bytes() != total && !globalBestBackup.Allocate(total)) {
@@ -9628,6 +9723,7 @@ struct CudaSearchExecutor::Impl {
         }
         std::size_t offset = 0u;
         for (const auto &part : parts) {
+            if (part.second == 0u) continue;
             std::byte *backup = globalBestBackup.Get() + offset;
             const cudaError_t error = cudaMemcpy(restore ? part.first : backup,
                                                  restore ? backup : part.first, part.second,
@@ -11019,7 +11115,7 @@ struct CudaSearchExecutor::Impl {
             TellSearchSlotsKernel<<<(slotCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
                     candidateBestSamples.Get(), mutationCounts.Get(), statuses.Get(), activeCandidates.Get(), slotCount,
                     MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
-                    configuration.evaluator.kind == CudaSearchEvaluatorKind::Scripted, aheadFacts.Get());
+                    configuration.evaluator.kind == CudaSearchEvaluatorKind::Scripted, MoreRows(), aheadFacts.Get());
             cudaEventRecord(finished.Get());
             while ((error = cudaEventQuery(finished.Get())) == cudaErrorNotReady) {
                 cancelRequested();
@@ -11080,6 +11176,7 @@ struct CudaSearchExecutor::Impl {
                 configuration.evaluator.kind ==
                         CudaSearchEvaluatorKind::Scripted,
                 configuration.orderedAdmission && !baseline,
+                MoreRows(),
                 batchTally.Get());
         if (configuration.orderedAdmission && !baseline) {
             SelectOrderedWinnerKernel<<<1u, 1u>>>(
@@ -11089,7 +11186,7 @@ struct CudaSearchExecutor::Impl {
         } else if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::Scripted) {
             SelectScriptedWinnerKernel<<<1u, DominanceChunk>>>(
-                    candidateBestSamples.Get() + firstSlot, candidateCount,
+                    candidateBestSamples.Get() + firstSlot, candidateCount, MoreRows(),
                     batchTally.Get(), reducedBest.Get());
             error = cudaGetLastError();
         } else {
@@ -11359,6 +11456,16 @@ struct CudaSearchExecutor::Impl {
             error = cudaMemcpy(
                     &bestSample, globalBestSample.Get(),
                     sizeof(bestSample), cudaMemcpyDeviceToHost);
+            if (error == cudaSuccess && MoreRowWords() != 0u) {
+                if (hostSummary.bestChanged) {
+                    error = cudaMemcpy(globalBestRows.Get(), MoreRows().Of(bestSample), globalBestRows.Bytes(), cudaMemcpyDeviceToDevice);
+                }
+                result.best.moreRows.resize(MoreRowWords());
+                if (error == cudaSuccess) {
+                    error = cudaMemcpy(result.best.moreRows.data(), globalBestRows.Get(), globalBestRows.Bytes(), cudaMemcpyDeviceToHost);
+                }
+                result.deviceToHostBytes += globalBestRows.Bytes();
+            }
             if (configuration.captureBestState) {
                 result.best.state = std::make_shared<CudaCandidateState>();
             }
@@ -11375,7 +11482,7 @@ struct CudaSearchExecutor::Impl {
                 return result;
             }
             if (bestSample.scriptedObjectiveCount >
-                CudaSearchMaximumScriptedObjectives) {
+                configuration.evaluator.scriptedObjectiveCount) {
                 result.status = CudaSearchStatus::DeviceFailure;
                 result.diagnostic =
                         "the GPU's best result is invalid (" +
@@ -11431,7 +11538,7 @@ struct CudaSearchExecutor::Impl {
             result.best.scriptedObjectiveCount =
                     bestSample.scriptedObjectiveCount;
             for (std::uint32_t i = 0u;
-                 i < bestSample.scriptedObjectiveCount; ++i) {
+                 i < scripted_lines::InSample(bestSample.scriptedObjectiveCount); ++i) {
                 result.best.objectiveScores[i] =
                         bestSample.objectiveScores[i];
                 result.best.metricValues[i] =
@@ -12268,6 +12375,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
              !impl->sliceRunningHost.Allocate(SlicedLaunch::kSlots)) ||
             !impl->cancellation.Allocate() ||
             !impl->globalBestSample.Allocate(1u) ||
+            !impl->globalBestRows.Allocate(impl->MoreRowWords()) ||
             !impl->globalBestState.Allocate(1u) ||
             !impl->globalBestInputs.Allocate(
                     preparedConfiguration.maximumEventCount) ||
@@ -12428,7 +12536,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             sample.scriptedObjectiveCount =
                     incumbent.scriptedObjectiveCount;
             for (std::uint32_t i = 0u;
-                 i < sample.scriptedObjectiveCount; ++i) {
+                 i < scripted_lines::InSample(sample.scriptedObjectiveCount); ++i) {
                 sample.objectiveScores[i] = incumbent.objectiveScores[i];
                 sample.metricValues[i] = incumbent.metricValues[i];
             }
@@ -12456,6 +12564,14 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                         impl->baselineInputs.Get(),
                         eventCount * sizeof(CudaSearchInputEvent),
                         cudaMemcpyDeviceToDevice);
+            }
+            if (error == cudaSuccess && impl->MoreRowWords() != 0u) {
+                if (preparedConfiguration.incumbentRows.size() != impl->MoreRowWords()) {
+                    if (diagnostic != nullptr) *diagnostic = "the incumbent has too few objectives";
+                    return {};
+                }
+                error = cudaMemcpy(impl->globalBestRows.Get(), preparedConfiguration.incumbentRows.data(),
+                                   impl->globalBestRows.Bytes(), cudaMemcpyHostToDevice);
             }
             impl->initialUploadBytes += sizeof(sample) +
                     sizeof(eventCount) + sizeof(incumbent.mutationCount) +

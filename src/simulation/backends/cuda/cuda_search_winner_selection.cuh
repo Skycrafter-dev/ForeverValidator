@@ -1,6 +1,8 @@
 #ifndef FOREVERVALIDATOR_CUDA_SEARCH_WINNER_SELECTION_CUH
 #define FOREVERVALIDATOR_CUDA_SEARCH_WINNER_SELECTION_CUH
 
+#include "simulation/backends/scripted_lines.h"
+
 #include <cstdint>
 
 #if defined(__CUDACC__)
@@ -28,28 +30,45 @@ struct DeviceSample {
     bool preciseFinish = false;
     std::uint32_t scriptedObjectiveCount = 0u;
     // (the first scriptedObjectiveCount: not cleared, as every judged tick of
-    // every attempt makes a sample)
+    // every attempt makes a sample; lines beyond them: scripted_lines.h)
     double objectiveScores[16];
     double metricValues[16];
 };
 
+// Where the attempts' rows of a Custom target's lines beyond the sample's own
+// lie (scripted_lines.h; null: it has none).
+struct MoreScriptedRows {
+    const std::uint64_t *attempts = nullptr;
+    const std::uint64_t *incumbent = nullptr;
+    std::uint32_t stride = 0u;
+    FOREVERVALIDATOR_WINNER_HD const std::uint64_t *Of(const DeviceSample &sample) const {
+        return attempts == nullptr ? nullptr
+                : sample.candidateSlot == InvalidCandidateSlot ? incumbent
+                : attempts + static_cast<std::size_t>(sample.candidateSlot) * stride;
+    }
+};
+
 FOREVERVALIDATOR_WINNER_HD inline bool StrictlyDominates(
         const DeviceSample &candidate,
-        const DeviceSample &incumbent) {
+        const DeviceSample &incumbent,
+        const std::uint64_t *candidateRows = nullptr,
+        const std::uint64_t *incumbentRows = nullptr) {
     if (!candidate.valid) return false;
     if (!incumbent.valid) return true;
     if (candidate.scriptedObjectiveCount == 0u ||
         candidate.scriptedObjectiveCount !=
                 incumbent.scriptedObjectiveCount) return false;
     bool better = false;
+    const std::uint32_t more = scripted_lines::More(candidate.scriptedObjectiveCount);
     for (std::uint32_t i = 0u;
-         i < candidate.scriptedObjectiveCount; ++i) {
+         i < scripted_lines::InSample(candidate.scriptedObjectiveCount); ++i) {
         if (candidate.objectiveScores[i] < incumbent.objectiveScores[i]) {
             return false;
         }
         better = better ||
                 candidate.objectiveScores[i] > incumbent.objectiveScores[i];
     }
+    if (more != 0u && !scripted_lines::NoWorse(candidateRows, incumbentRows, more, &better)) return false;
     return better;
 }
 

@@ -220,6 +220,8 @@ struct CudaSearchConditionInstruction {
     double z = 0.0;
 };
 
+// (of a Custom target's lines those that have a place of their own: more of
+// them lie elsewhere, scripted_lines.h, and only its instructions are limited)
 inline constexpr std::uint32_t CudaSearchMaximumScriptedObjectives = 16u;
 // (a drawn shape takes one a corner and a few)
 inline constexpr std::uint32_t CudaSearchMaximumScriptedInstructions = 2048u;
@@ -502,6 +504,7 @@ struct CudaSearchExecutorConfiguration {
     bool useLegacyMutationPipelineForTesting = false;
     bool captureBestState = true;
     std::optional<CudaSearchIncumbent> incumbent;
+    std::vector<std::uint64_t> incumbentRows;   // its lines beyond those in it (scripted_lines.h)
     // About how long one GPU launch may run (ms; 0: one launch runs every
     // candidate's whole timeline). Each launch runs the candidates on from
     // where they stopped until that long has passed, and the next resumes
@@ -565,6 +568,7 @@ struct CudaSearchBest {
     std::uint32_t scriptedObjectiveCount = 0u;
     double objectiveScores[CudaSearchMaximumScriptedObjectives]{};
     double metricValues[CudaSearchMaximumScriptedObjectives]{};
+    std::vector<std::uint64_t> moreRows;   // the lines beyond those (scripted_lines.h)
 };
 
 struct CudaSearchBatchExecution {

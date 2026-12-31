@@ -873,6 +873,8 @@ struct JobSet {
     std::size_t scriptedSeeds = 0u;
     Pinned hTemporalSeeds;   // TemporalSeeds: the next Submit's
     Grow dTemporalSeeds, dTemporalJobs;
+    Pinned hTemporalJobs;   // KeepHistories
+    std::size_t historyWords = 0u;   // ... of a job, to be copied by CopyBack
     std::size_t temporalSeeds = 0u;
     bool temporalOwnSeeds = false;
     bool temporalStaged = false;
@@ -940,6 +942,7 @@ struct SearchEngine::Dev {
     JobSet sets[kMaxSets];
     std::uint32_t temporalWords = 0u;      // SetTemporal
     bool scripted = false;                 // SetScripted
+    bool keepHistories = false;            // KeepHistories
     int used = 2;                          // SetSets
     LanesEntry lanes = nullptr;            // Init: LanesKernel, with or without the map's clips
     double timerPerMs = 1e6;               // GlobalTimer's rate
@@ -1229,6 +1232,9 @@ double LaunchMs() {
     }();
     return ms;
 }
+// So many launches of a batch are queued at once at most, a quarter of a second of them: a search that is stopped waits for
+// those that are queued, and a batch may need thousands.
+std::uint32_t MostQueued() { return LaunchMs() > 0.0 ? static_cast<std::uint32_t>(std::clamp(250.0 / LaunchMs(), 2.0, 64.0)) : 1u; }
 }  // namespace
 
 // Lanes per multiprocessor (compute unit) on a map with scripts; 0: as many as the memory holds.
@@ -1277,7 +1283,7 @@ bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *
 bool SearchEngine::Dev::Launch(JobSet &js, std::uint32_t launches, std::string *error) {
     LanesLaunch &l = js.launch;
     KernelStats *stats = static_cast<KernelStats *>(js.stats.ptr);
-    if (js.space.sliceTime == 0ull) launches = 1u;
+    launches = js.space.sliceTime == 0ull ? 1u : std::min(launches, MostQueued());
     for (std::uint32_t k = 0u; k < launches; ++k) {
         if (l.launched != 0u &&
             !Check(cudaMemsetAsync(&stats->slices, 0, offsetof(SliceWords, longest), js.stream), "slice", error)) return false;
@@ -1318,6 +1324,11 @@ static bool CopyStats(JobSet &js, std::string *error) {
 
 // Submit's results to the host, on the set's stream.
 static bool CopyBack(JobSet &js, const double *scripted, std::string *error) {
+    const std::size_t histories = sizeof(std::uint64_t) * js.historyWords * js.n;
+    if (histories != 0u &&
+        (!js.hTemporalJobs.Fit(histories, error) ||
+         !Check(cudaMemcpyAsync(js.hTemporalJobs.p, js.dTemporalJobs.b.ptr, histories, cudaMemcpyDeviceToHost, js.stream), "histories D2H", error)))
+        return false;
     return Check(cudaMemcpyAsync(js.hResults.p, js.dResults.b.ptr, sizeof(SearchResult) * js.n, cudaMemcpyDeviceToHost, js.stream),
                  "results D2H", error) &&
            CopyStats(js, error) &&
@@ -1398,7 +1409,9 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
                 if (!Check(cudaMemGetInfo(&free, &total), "Twin Stunts memory headroom", error) ||
                     !::forevervalidator::simulation::GpuAllocationFitsBudget(
                         (newJobs ? judgeBytes : 0u) + (newControls ? controlBytes : 0u), free, total)) {
-                    if (error && error->empty()) *error = "Twin GPU Stunts allocation exceeds device memory headroom";
+                    if (error && error->empty())
+                        *error = std::string(::forevervalidator::simulation::kGpuMemoryShortfall) + std::to_string(free >> 20u) + " MiB of the card's " + std::to_string(total >> 20u) +
+                                 " are free with approximate physics on it, fewer than what stays free for the desktop: a search for stunt points needs more, or exact physics";
                     return false;
                 }
                 if ((newJobs && !js.stuntJobs.Alloc(judgeBytes, error)) ||
@@ -1546,6 +1559,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
             config.scripted = static_cast<double *>(js.dScripted.b.ptr);
         }
         if (d.temporalWords != 0u && config.scoringCount == 0u && !StageTemporal(js, d.temporalWords, n, config, error)) return false;
+        js.historyWords = d.keepHistories && config.scoringCount == 0u ? d.temporalWords : 0u;
     }
     const std::uint32_t threads = BlockThreads();
     static const bool clocks = std::getenv("FOREVERVALIDATOR_TWIN_GPU_CLOCKS") != nullptr;
@@ -1590,15 +1604,25 @@ void SearchEngine::SetScripted() {
     if (dev_) dev_->scripted = true;
 }
 
-double *SearchEngine::ScriptedSeeds(int set, std::size_t rows, std::string *error) {
+double *SearchEngine::ScriptedSeeds(int set, std::size_t rows, std::string *error, std::size_t more) {
     JobSet &js = dev_->sets[set];
-    if (!js.hScriptedSeeds.Fit(sizeof(double) * kScriptedDoubles * std::max<std::size_t>(rows, 1u), error)) return nullptr;
+    if (!js.hScriptedSeeds.Fit(sizeof(double) * (kScriptedDoubles + more) * std::max<std::size_t>(rows, 1u), error)) return nullptr;
     js.scriptedSeeds = rows;
     return static_cast<double *>(js.hScriptedSeeds.p);
 }
 
 const double *SearchEngine::DeviceScripted(int set) const {
     return dev_->scripted ? static_cast<const double *>(dev_->sets[set].dScripted.b.ptr) : nullptr;
+}
+
+const std::uint64_t *SearchEngine::DeviceHistories(int set) const {
+    return static_cast<const std::uint64_t *>(dev_->sets[set].dTemporalJobs.b.ptr);
+}
+void SearchEngine::KeepHistories() {
+    if (dev_) dev_->keepHistories = true;
+}
+const std::uint64_t *SearchEngine::Histories(int set) const {
+    return static_cast<const std::uint64_t *>(dev_->sets[set].hTemporalJobs.p);
 }
 
 void SearchEngine::SetTemporal(std::uint32_t words) {
@@ -1728,12 +1752,16 @@ bool SearchEngine::WriteTables(const unsigned char *host, std::size_t offset, st
                  error);
 }
 
-const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::string *error) {
+const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::string *error, const std::function<bool()> *cancel) {
     *stats = SearchStats{};
     JobSet &js = dev_->sets[set];
     if (js.n == 0u) return nullptr;
     if (!Check(cudaStreamSynchronize(js.stream), "SearchKernel", error) || !dev_->Lives(js, error)) return nullptr;
     while (!dev_->Finished(js, stats)) {
+        if (cancel != nullptr && *cancel && (*cancel)()) {
+            stats->cancelled = true;
+            return nullptr;
+        }
         cudaEventRecord(js.e0, js.stream);
         if (!dev_->Launch(js, js.launch.launched, error)) return nullptr;
         cudaEventRecord(js.e1, js.stream);
@@ -1747,6 +1775,16 @@ const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::stri
     const SearchResult *out = static_cast<const SearchResult *>(js.hResults.p);
     for (std::size_t i = 0; i < js.n; ++i) stats->ticks += out[i].ticks;
     return out;
+}
+
+bool SearchEngine::Rest(std::string *error) {
+    for (int set = 0; set < dev_->used; ++set) {
+        JobSet &js = dev_->sets[set];
+        if (!Check(cudaStreamSynchronize(js.stream), "SearchLanesKernel", error) ||
+            (js.post != nullptr && !Check(cudaStreamSynchronize(js.post), "SearchLanesKernel outcomes", error)))
+            return false;
+    }
+    return true;
 }
 
 bool SearchEngine::ReserveJobs(std::size_t jobs, std::string *error) {

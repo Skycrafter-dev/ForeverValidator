@@ -349,12 +349,16 @@ public:
     bool All() {
         const std::vector<Line> values = ValueLines(), operations = OperationLines(late_, one_.stunts);
         if (engine_.twin) {
-            Lines(values);
-            Lines(operations);
+            for (const std::size_t together : kTogether) {
+                Lines(values, together);
+                Lines(operations, together);
+            }
         } else {
             for (const std::uint64_t id : {1u, 2u, 7u}) {
-                OnOneTick(values, id);
-                OnOneTick(operations, id);
+                for (const std::size_t together : kTogether) {
+                    OnOneTick(values, id, together);
+                    OnOneTick(operations, id, together);
+                }
             }
         }
         Rules(values);
@@ -421,11 +425,12 @@ private:
         if (++failed_ <= 20u) std::cout << "  " << engine_.name << ", " << one_.name << ": " << what << std::endl;
     }
 
-    // Sixteen lines to a target.
-    void Lines(const std::vector<Line> &lines) {
-        for (std::size_t first = 0u; first < lines.size(); first += 16u) {
+    // So many lines to a target: as many as an attempt's sample holds, and more.
+    static constexpr std::size_t kTogether[] = {16u, 29u};
+    void Lines(const std::vector<Line> &lines, std::size_t together) {
+        for (std::size_t first = 0u; first < lines.size(); first += together) {
             PhysicsSandboxCudaScriptedEvaluator target;
-            for (std::size_t i = first; i < std::min(first + 16u, lines.size()); ++i)
+            for (std::size_t i = first; i < std::min(first + together, lines.size()); ++i)
                 target.objectives.push_back({static_cast<Objective>(i % 3u), 1.5, lines[i].program});
             for (std::uint64_t id = 0u; id <= 3u; ++id) {
                 auto card = Plain(true), processor = Plain(false);
@@ -456,7 +461,7 @@ private:
     // there after the attempt's own inputs. (A target's reads of the latest
     // ticks begin with its window: they have no value on its first tick.
     // ForeverTAS's coverage test compares those.)
-    void OnOneTick(const std::vector<Line> &all, std::uint64_t id) {
+    void OnOneTick(const std::vector<Line> &all, std::uint64_t id, std::size_t together) {
         std::vector<Line> lines;
         for (const Line &line : all) {
             const Op first = line.program.front().opcode;
@@ -464,11 +469,11 @@ private:
         }
         const std::uint32_t at = one_.untilMs - 100u;
         std::optional<std::array<View, 2>> car;
-        for (std::size_t first = 0u; first < lines.size(); first += 16u) {
+        for (std::size_t first = 0u; first < lines.size(); first += together) {
             auto card = Plain(true);
             card.evaluationStartTimeMs = card.evaluationEndTimeMs = at;
             PhysicsSandboxCudaScriptedEvaluator target;
-            for (std::size_t i = first; i < std::min(first + 16u, lines.size()); ++i)
+            for (std::size_t i = first; i < std::min(first + together, lines.size()); ++i)
                 target.objectives.push_back({static_cast<Objective>(i % 3u), 1.5, lines[i].program});
             card.evaluator = target;
             const Batch got = Attempt(true, card, id);

@@ -1,5 +1,7 @@
 #include "simulation/backends/hip/hip_state_bridge.h"
 
+#include "simulation/backends/scripted_lines.h"
+
 #include <cstring>
 #include <memory>
 
@@ -132,6 +134,7 @@ HipSearchExecutorConfiguration ToHipConfiguration(
     result.launchTicksForTesting = source.launchTicksForTesting;
     if (source.incumbent) {
         result.incumbent = BitCopy<HipSearchIncumbent>(*source.incumbent);
+        result.incumbentRows = source.incumbentRows;
     }
     return result;
 }
@@ -169,12 +172,13 @@ CudaSearchBatchExecution ToCudaResult(
     result.best.scriptedObjectiveCount =
             source.best.scriptedObjectiveCount;
     for (std::uint32_t i = 0u;
-         i < source.best.scriptedObjectiveCount; ++i) {
+         i < scripted_lines::InSample(source.best.scriptedObjectiveCount); ++i) {
         result.best.objectiveScores[i] =
                 source.best.objectiveScores[i];
         result.best.metricValues[i] =
                 source.best.metricValues[i];
     }
+    result.best.moreRows = source.best.moreRows;
     if (source.best.state != nullptr) {
         result.best.state = std::make_shared<CudaCandidateState>();
         static_assert(sizeof(*result.best.state) == sizeof(*source.best.state));

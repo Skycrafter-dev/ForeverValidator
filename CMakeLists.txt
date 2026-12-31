@@ -996,7 +996,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core
         Threads::Threads)
     forevervalidator_configure_target(forevervalidator-search-cancel-tests)
-    foreach(engine cuda hip twin)
+    foreach(engine cuda hip twin twin-gpu)
         foreach(part RANGE 1 9)
             add_test(NAME forevervalidator-search-cancel-${engine}-${part}
                      COMMAND forevervalidator-search-cancel-tests
@@ -1206,7 +1206,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
     target_include_directories(forevervalidator-ordered-search-admission-tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME forevervalidator-ordered-search-admission
         COMMAND forevervalidator-ordered-search-admission-tests)
 

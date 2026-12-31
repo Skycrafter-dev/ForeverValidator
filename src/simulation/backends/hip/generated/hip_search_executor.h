@@ -220,6 +220,8 @@ struct HipSearchConditionInstruction {
     double z = 0.0;
 };
 
+// (of a Custom target's lines those that have a place of their own: more of
+// them lie elsewhere, scripted_lines.h, and only its instructions are limited)
 inline constexpr std::uint32_t HipSearchMaximumScriptedObjectives = 16u;
 // (a drawn shape takes one a corner and a few)
 inline constexpr std::uint32_t HipSearchMaximumScriptedInstructions = 2048u;
@@ -486,6 +488,7 @@ struct HipSearchExecutorConfiguration {
     bool useLegacyMutationPipelineForTesting = false;
     bool captureBestState = true;
     std::optional<HipSearchIncumbent> incumbent;
+    std::vector<std::uint64_t> incumbentRows;   // its lines beyond those in it (scripted_lines.h)
     // About how long one GPU launch may run (ms; 0: one launch runs every
     // candidate's whole timeline). Each launch runs the candidates on from
     // where they stopped until that long has passed, and the next resumes
@@ -549,6 +552,7 @@ struct HipSearchBest {
     std::uint32_t scriptedObjectiveCount = 0u;
     double objectiveScores[HipSearchMaximumScriptedObjectives]{};
     double metricValues[HipSearchMaximumScriptedObjectives]{};
+    std::vector<std::uint64_t> moreRows;   // the lines beyond those (scripted_lines.h)
 };
 
 struct HipSearchBatchExecution {
