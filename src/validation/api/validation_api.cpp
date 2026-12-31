@@ -6023,6 +6023,17 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
 
 PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         const PhysicsSandbox &source) noexcept {
+    if (source.impl_ && source.impl_->loaded &&
+        source.impl_->options.backend != SimulationBackend::OptimizedCpu) {
+        return PhysicsSandboxResult<PhysicsSandbox>::Failure(
+                SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
+                             "only optimized CPU sandboxes can be cloned"));
+    }
+    return ClonePhysicsSandbox(source, SimulationBackend::OptimizedCpu);
+}
+
+PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
+        const PhysicsSandbox &source, SimulationBackend backend) noexcept {
     try {
         if (!source.impl_ || !source.impl_->loaded ||
             !source.impl_->session) {
@@ -6030,14 +6041,28 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
                     SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
                                  "source sandbox is not loaded"));
         }
-        if (source.impl_->options.backend !=
-                SimulationBackend::OptimizedCpu) {
+        // (Vulkan and Twin simulate other parts of a map's race)
+        if (source.impl_->options.backend == SimulationBackend::Vulkan ||
+            backend == SimulationBackend::Vulkan ||
+            backend == SimulationBackend::Twin ||
+            !simulation::IsSimulationBackendSupported(backend)) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
-                                 "only optimized CPU sandboxes can be cloned"));
+                                 "the sandbox cannot be copied to this "
+                                 "backend"));
+        }
+        if ((backend == SimulationBackend::Cuda ||
+             backend == SimulationBackend::Hip) &&
+            !IsCudaSupportedRoute(source.impl_->route)) {
+            return PhysicsSandboxResult<PhysicsSandbox>::Failure(
+                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
+                                 "CUDA simulation scope is unsupported",
+                                 CudaScopeError(source.impl_->route,
+                                                source.impl_->identity,
+                                                backend)));
         }
         std::unique_ptr<ReplaySimulationSession> session =
-                source.impl_->session->ClonePrepared();
+                source.impl_->session->ClonePrepared(backend);
         if (!session) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
@@ -6052,6 +6077,7 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
                         source.impl_->validationState.mapFileProvider,
                         source.impl_->validationState.blockTextureCheck},
                 source.impl_->options);
+        impl->options.backend = backend;
         impl->requestedPrestartDurationMs =
                 source.impl_->requestedPrestartDurationMs;
         impl->session = std::move(session);
@@ -6079,6 +6105,11 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         if (!started) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     std::move(started).Error());
+        }
+        if (backend != SimulationBackend::OptimizedCpu ||
+            source.impl_->options.backend != backend) {
+            return PhysicsSandboxResult<PhysicsSandbox>::Success(
+                    std::move(clone));
         }
         PhysicsSandboxResult<PhysicsSandboxState> state =
                 source.CaptureState();

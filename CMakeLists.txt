@@ -993,6 +993,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         endforeach()
     endforeach()
 
+    add_executable(forevervalidator-map-copy-tests
+        tests/map_copy_tests.cpp)
+    target_link_libraries(forevervalidator-map-copy-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-map-copy-tests)
+    foreach(engine cuda hip)
+        add_test(NAME forevervalidator-map-copy-${engine}
+                 COMMAND forevervalidator-map-copy-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine})
+        set_tests_properties(forevervalidator-map-copy-${engine} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)
     target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE
