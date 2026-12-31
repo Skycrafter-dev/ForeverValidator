@@ -8336,7 +8336,6 @@ struct CudaSearchExecutor::Impl {
             std::memset(static_cast<void *>(&kinds.back()), 0, sizeof(nearlist::Kind));
             nearlist::Car &its = kinds.back().car, &usual = coreConstants->car;
             if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, its, &kinds.back().any)) return refuse("a car of the clips");
-            for (std::uint32_t i = 0u; i < 8u; ++i) if (its.shape[i].wheel != usual.shape[i].wheel || its.shape[i].material != usual.shape[i].material) return refuse("clips that put the wheels elsewhere among the car's shapes");
             farthest(its);
             usual.reach = std::max(usual.reach, its.reach); usual.flatness = std::max(usual.flatness, its.flatness);
         }

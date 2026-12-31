@@ -311,7 +311,9 @@ struct Lane {
         const std::uint32_t found = Contacts(scene, itsCar, memory, block, steps, has != 0u, left != 0u);
         if (left != 0u && found == nl::NoList) { left = 0u; has = 0u; }
         const bool answers = left != 0u && held == 0u;
-        nl::Touches touches{&block, memory.back + nl::WarpAt(), &itsCar, found};
+        const nl::Car *whose = &itsCar;   // (which of its shapes are wheels, and their materials: each of the clips' cars has them in an order of its own)
+        if constexpr (Kinds) if (memory.kinds != nullptr) whose = &memory.kinds[state.raceClips.setup].car;
+        nl::Touches touches{&block, memory.back + nl::WarpAt(), whose, found};
         touches.triggers = &triggers;
         __syncwarp();
 #if defined(CORE_CHECK_CONTACTS)
