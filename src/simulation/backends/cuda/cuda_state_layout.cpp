@@ -239,10 +239,6 @@ CudaStateConversionResult EncodeRace(
         CudaCheckpointSlotCapacity) {
         return CudaStateConversionResult::CheckpointOverflow;
     }
-    if (source.stuntEvents.size() >
-        std::size(stuntEvents.values)) {
-        return CudaStateConversionResult::StuntEventOverflow;
-    }
     destination.player = source.player.CaptureRuntimeClone();
     destination.checkpointSlotsPassed.count =
             static_cast<std::uint32_t>(
@@ -311,7 +307,8 @@ CudaStateConversionResult EncodeRace(
     stuntEvents.count =
             static_cast<std::uint32_t>(source.stuntEvents.size());
     for (std::size_t index = 0u;
-         index < source.stuntEvents.size(); ++index) {
+         index < std::min(source.stuntEvents.size(),
+                          std::size(stuntEvents.values)); ++index) {
         const ReplayStuntEvent &sourceEvent =
                 source.stuntEvents[index];
         ReplayStuntEvent &destinationEvent =
@@ -497,7 +494,9 @@ void DecodeRace(
     destination.stuntsScore = stunts.stuntsScore;
     destination.stuntEvents.assign(
             stuntEvents.values,
-            stuntEvents.values + stuntEvents.count);
+            stuntEvents.values +
+                    std::min<std::size_t>(stuntEvents.count,
+                                          std::size(stuntEvents.values)));
 }
 
 }  // namespace
@@ -523,10 +522,6 @@ CudaStateConversionResult DecodeCudaRaceState(
     if (source.checkpointSlotsPassed.count >
         CudaCheckpointSlotCapacity) {
         return CudaStateConversionResult::CheckpointOverflow;
-    }
-    if (source.stuntEvents.count >
-        std::size(source.stuntEvents.values)) {
-        return CudaStateConversionResult::StuntEventOverflow;
     }
     try {
         CTrackManiaRace::RuntimeClone result;
@@ -626,10 +621,6 @@ CudaStateConversionResult DecodeCudaCandidateState(
     if (source.race.checkpointSlotsPassed.count >
         CudaCheckpointSlotCapacity) {
         return CudaStateConversionResult::CheckpointOverflow;
-    }
-    if (source.stuntEvents.count >
-        std::size(source.stuntEvents.values)) {
-        return CudaStateConversionResult::StuntEventOverflow;
     }
     try {
         ReplaySimulationInstanceClone result;

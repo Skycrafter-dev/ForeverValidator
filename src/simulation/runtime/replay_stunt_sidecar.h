@@ -16,7 +16,6 @@ namespace forevervalidator::simulation::stunts {
 constexpr std::uint32_t kInputHistoryCapacity = 32u;
 constexpr std::uint32_t kPoseHistoryCapacity = 20u;
 constexpr std::uint32_t kFigureCount = 39u;
-constexpr std::uint32_t kEventCapacity = 2048u;
 
 struct ScoreLatch {
     bool present = false;
@@ -24,9 +23,8 @@ struct ScoreLatch {
 };
 
 // Only attached to Stunts candidates, never to the ordinary Twin physics
-// state. Score-only candidates don't copy a 2,048-entry event journal when
-// parking or branching: the scorer only appends, but overflow still fails
-// exactly as it does with a journal.
+// state. Score-only candidates don't copy the event journal when parking or
+// branching: the scorer only appends to it, so its length is all they keep.
 struct ScoreState {
     bool replayStuntsEnabled = false;
     bool replayStuntStateAvailable = false;
@@ -58,7 +56,6 @@ struct CountEvents {
     std::uint32_t count = 0u;
     FV_STUNT_SIDECAR_INLINE void Reset() { count = 0u; }
     FV_STUNT_SIDECAR_INLINE bool Append(const ReplayStuntEvent &) {
-        if (count >= kEventCapacity) return false;
         ++count;
         return true;
     }
@@ -82,7 +79,6 @@ template <class State>
 FV_STUNT_SIDECAR_INLINE bool Resume(CandidateSidecar &out, const State &source,
         std::uint32_t sourceEventCount, std::uint32_t nextTickMs, std::uint32_t periodMs) {
     if (!source.replayStuntsEnabled || periodMs == 0u || nextTickMs > UINT32_MAX - periodMs ||
-        sourceEventCount > kEventCapacity ||
         source.stuntInputHistorySize > kInputHistoryCapacity ||
         source.stuntLocationHistorySize > kPoseHistoryCapacity ||
         (source.replayStuntStateAvailable &&
