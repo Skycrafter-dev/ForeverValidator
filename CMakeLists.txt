@@ -984,13 +984,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-condition-values-tests)
     foreach(engine cuda hip)
-        foreach(part RANGE 1 5)
+        foreach(part RANGE 1 8)
             add_test(NAME forevervalidator-condition-values-${engine}-${part}
                      COMMAND forevervalidator-condition-values-tests
-                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/5)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/8)
             add_test(NAME forevervalidator-condition-values-${engine}-${part}-old-kernel
                      COMMAND forevervalidator-condition-values-tests
-                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/5)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/8)
             set_tests_properties(forevervalidator-condition-values-${engine}-${part}
                                  forevervalidator-condition-values-${engine}-${part}-old-kernel
                                  PROPERTIES SKIP_RETURN_CODE 77)

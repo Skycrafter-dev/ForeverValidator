@@ -2,7 +2,7 @@
 // the judge on the graphics card reads it, bit for bit: in a custom target, in
 // a condition, and in the readings of a new best: against the values in the
 // processor's car after the same drive.
-// <replays folder> [cuda|hip ...] [part=1/3]
+// <replays folder> [cuda|hip ...] [part=1/8]
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -42,6 +42,7 @@ struct Case {
     std::uint32_t fromMs;
     std::uint32_t untilMs;
     bool stunts;
+    int share = 0;   // (0: all of it; 1 to 4: a quarter, where all of it takes minutes)
 };
 
 constexpr Case Cases[] = {
@@ -50,7 +51,10 @@ constexpr Case Cases[] = {
         {"stunts", "stunts-late-finish.Replay.Gbx", 0u, 6000u, true},
         // (pitch past vertical, a checkpoint behind it; then the finish as well)
         {"upside down", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false},
-        {"finish", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false},
+        {"finish, 1", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 1},
+        {"finish, 2", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 2},
+        {"finish, 3", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 3},
+        {"finish, 4", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 4},
 };
 
 struct Engine {
@@ -353,15 +357,17 @@ public:
 
     bool All() {
         const std::vector<Line> values = ValueLines(), operations = OperationLines(late_, one_.stunts);
+        const auto mine = [&](int share) { return one_.share == 0 || one_.share == share; };
         for (const std::uint64_t id : {1u, 2u, 7u}) {
+            if (!mine(id == 7u ? 2 : 1)) continue;
             for (const std::size_t together : kTogether) {
                 OnOneTick(values, id, together);
                 OnOneTick(operations, id, together);
             }
         }
-        Rules(values);
-        Rules(operations);
-        Readings();
+        if (mine(3)) Rules(values);
+        if (mine(2)) Rules(operations);
+        if (mine(4)) Readings();
         std::cout << (failed_ == 0u ? "ok     " : "FAILED ") << engine_.name << ", " << one_.name << ": "
                   << values.size() << " values and " << operations.size() << " operations, " << compared_
                   << " results compared, " << failed_ << " differ" << std::endl;
