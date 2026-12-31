@@ -870,6 +870,8 @@ struct JobSet {
     Grow dScriptAt, dScriptInputs;
     std::size_t scriptAt = 0u, scriptInputs = 0u;
     DevBuffer stats;
+    const void *alive = nullptr;   // SearchEngine::Dev::alive
+    Pinned hAlive;                 // ... as the batch's end found it
     Pinned hStats;   // KernelStats (pinned: a copy to pageable memory would make Submit wait for the kernel)
     LaneSpace space; // the lane runner's lanes, rows and pool counter
     LanesLaunch launch;
@@ -916,6 +918,14 @@ struct SearchEngine::Dev {
     Targets targets[2];   // every SetTargets' alternately, as the start states
     int targetsAt = 0;
     DevBuffer stuntSeed;                      // SetStuntSeed (immutable in flight)
+    DevBuffer alive;                          // kAlive, written once: a card that its driver reset has lost it, and may still answer
+    static constexpr std::uint64_t kAlive = 0x5ee7a11ce0f7317eull;
+    bool Lives(const JobSet &js, std::string *error) const {   // the set's results on the host are the card's
+        std::uint64_t now = 0u;
+        std::memcpy(&now, js.hAlive.p, sizeof now);
+        if (now == kAlive) return true;
+        return *error = "the GPU's batch result is invalid (its memory is lost): its driver probably reset it", false;   // (ForeverTAS looks for these words)
+    }
     JobSet sets[kMaxSets];
     std::uint32_t temporalWords = 0u;      // SetTemporal
     bool scripted = false;                 // SetScripted
@@ -982,7 +992,7 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
           : model::OnlySetups(*clips) && !spheres ? LanesKernel<kMapSetups>(&d->lanes, error)
                                                   : LanesKernel<kMapAll>(&d->lanes, error)) ||
         !d->collision.Upload(view, shapes, error, world, spheres) ||
-        !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error))
+        !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error) || !d->alive.Put(&Dev::kAlive, sizeof Dev::kAlive, error))
         return false;
     {
         const CarPacks::Dev *car = d->car.dev();
@@ -1013,7 +1023,8 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
     int least = 0, greatest = 0;
     if (!Check(cudaDeviceGetStreamPriorityRange(&least, &greatest), "cudaDeviceGetStreamPriorityRange", error)) return false;
     for (JobSet &js : d->sets) {
-        if (!js.stats.Alloc(sizeof(KernelStats), error) || !js.hStats.Fit(sizeof(KernelStats), error) ||
+        js.alive = d->alive.ptr;
+        if (!js.stats.Alloc(sizeof(KernelStats), error) || !js.hStats.Fit(sizeof(KernelStats), error) || !js.hAlive.Fit(sizeof(std::uint64_t), error) ||
             !Check(cudaStreamCreateWithFlags(&js.stream, cudaStreamNonBlocking), "cudaStreamCreate", error) ||
             (post && !Check(cudaStreamCreateWithPriority(&js.post, cudaStreamNonBlocking, greatest), "cudaStreamCreate", error)) ||
             !Check(cudaEventCreate(&js.e0), "cudaEventCreate", error) || !Check(cudaEventCreate(&js.e1), "cudaEventCreate", error) ||
@@ -1188,15 +1199,11 @@ std::uint32_t BlockThreads() {   // FOREVERVALIDATOR_TWIN_GPU_BLOCK: threads per
 
 namespace {
 // The longest a launch of the lanes runs before it hands over to the batch's next one: every launch ends within a tick of it.
-// A display's watchdog resets the driver after 2 s (Windows; amdgpu since Linux 6.19). Each handover costs a few ms (lanes
-// that wait for the last one's tick): 100 ms cost up to 4% on an RX 9070 XT, 200 ms under 1%. AMD on Windows shows nothing new
-// during a launch: shorter there. FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS: another time, 0: a batch in one launch (checks,
-// measurement).
-#if defined(__HIPCC__) && defined(_WIN32)
-constexpr double kLaunchMs = 100.0;
-#else
-constexpr double kLaunchMs = 200.0;
-#endif
+// A display's watchdog resets the driver after 2 s (Windows; amdgpu since Linux 6.19), and what shares the card waits for a
+// launch's end. Each handover costs a little (lanes that wait for the last one's tick): launches of 30 ms cost 2% of a finish
+// search and nothing of a checkpoint's on an RTX 5060; on an RX 9070 XT, against 75 ms, 0-3%, and 4-7% of a finish search.
+// FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS: another time, 0: a batch in one launch (checks, measurement).
+constexpr double kLaunchMs = 30.0;
 double LaunchMs() {
     static const double ms = [] {
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS");
@@ -1285,11 +1292,17 @@ bool SearchEngine::Dev::Finished(JobSet &js, SearchStats *stats) {
     return true;
 }
 
+// A batch's stats, and whether the card still has its memory, to the host, on the set's stream.
+static bool CopyStats(JobSet &js, std::string *error) {
+    return Check(cudaMemcpyAsync(js.hStats.p, js.stats.ptr, sizeof(KernelStats), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error) &&
+           Check(cudaMemcpyAsync(js.hAlive.p, js.alive, sizeof(std::uint64_t), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error);
+}
+
 // Submit's results to the host, on the set's stream.
 static bool CopyBack(JobSet &js, const double *scripted, std::string *error) {
     return Check(cudaMemcpyAsync(js.hResults.p, js.dResults.b.ptr, sizeof(SearchResult) * js.n, cudaMemcpyDeviceToHost, js.stream),
                  "results D2H", error) &&
-           Check(cudaMemcpyAsync(js.hStats.p, js.stats.ptr, sizeof(KernelStats), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error) &&
+           CopyStats(js, error) &&
            (scripted == nullptr ||
             Check(cudaMemcpyAsync(js.hScripted.p, scripted, sizeof(double) * kScriptedDoubles * js.n, cudaMemcpyDeviceToHost, js.stream),
                   "scripted D2H", error));
@@ -1331,11 +1344,14 @@ std::size_t SearchEngine::MaximumStuntJobs(std::size_t ticksPerJob) const {
     return bytes / (sizeof(stunt_judge::CandidateSidecar) + ticksPerJob * sizeof(stunt_input::TickInputs));
 }
 
-// (a quarter of the memory that is free before the sets are made)
+// A quarter of the memory that is free before the sets are made, and no more than half of what is left of it without
+// the desktop's reserve (gpu_memory_budget.h) and Reserve's scratch: Reserve comes last and is refused inside that reserve.
 std::size_t SearchEngine::MaximumStuntSlots(int sets) const {
     std::size_t free = 0u, total = 0u;
     if (cudaMemGetInfo(&free, &total) != cudaSuccess) free = 0u;
-    return std::max<std::size_t>(std::max(free / 4u, kStuntScratchBudget) / static_cast<std::size_t>(std::max(sets, 1)) /
+    const std::size_t kept = std::max<std::size_t>(512u * 1024u * 1024u, total / 100u * 15u) + 2u * kStuntScratchBudget;
+    const std::size_t share = std::min(free / 4u, free > kept ? (free - kept) / 2u : 0u);
+    return std::max<std::size_t>(std::max(share, kStuntScratchBudget) / static_cast<std::size_t>(std::max(sets, 1)) /
                                          (sizeof(stunt_judge::CandidateSidecar) + sizeof(StuntPlace)), 1u);
 }
 
@@ -1681,12 +1697,13 @@ const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::stri
     *stats = SearchStats{};
     JobSet &js = dev_->sets[set];
     if (js.n == 0u) return nullptr;
-    if (!Check(cudaStreamSynchronize(js.stream), "SearchKernel", error)) return nullptr;
+    if (!Check(cudaStreamSynchronize(js.stream), "SearchKernel", error) || !dev_->Lives(js, error)) return nullptr;
     while (!dev_->Finished(js, stats)) {
         cudaEventRecord(js.e0, js.stream);
         if (!dev_->Launch(js, js.launch.launched, error)) return nullptr;
         cudaEventRecord(js.e1, js.stream);
-        if (!CopyBack(js, js.launch.config.scripted, error) || !Check(cudaStreamSynchronize(js.stream), "SearchKernel", error)) return nullptr;
+        if (!CopyBack(js, js.launch.config.scripted, error) || !Check(cudaStreamSynchronize(js.stream), "SearchKernel", error) ||
+            !dev_->Lives(js, error)) return nullptr;
     }
     stats->wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - js.submitted).count();
     const KernelStats &ks = *static_cast<const KernelStats *>(js.hStats.p);
@@ -1735,7 +1752,7 @@ static bool EndLanes(JobSet &js, std::string *error) {
     cudaEventRecord(js.e1, js.stream);
     return Check(cudaGetLastError(), "SearchLanesKernel launch", error) &&
            (js.post == nullptr || Check(cudaStreamWaitEvent(js.post, js.e1, 0), "cudaStreamWaitEvent", error)) &&
-           Check(cudaMemcpyAsync(js.hStats.p, js.stats.ptr, sizeof(KernelStats), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error);
+           CopyStats(js, error);
 }
 
 bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls,
@@ -1834,6 +1851,7 @@ bool SearchEngine::Wait(int set, SearchStats *stats, std::string *error) {
         (js.post != nullptr && !Check(cudaStreamSynchronize(js.post), "SearchLanesKernel outcomes", error)))
         return false;
     if (js.n == 0u) return true;
+    if (!dev_->Lives(js, error)) return false;
     stats->open = !dev_->Finished(js, stats);
     stats->wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - js.submitted).count();
     const KernelStats &ks = *static_cast<const KernelStats *>(js.hStats.p);

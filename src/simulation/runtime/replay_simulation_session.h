@@ -295,7 +295,8 @@ public:
                     std::uint64_t initialControlCursor,
                     std::string *diagnostic,
                     std::unique_ptr<forevervalidator::simulation::CudaSearchExecutor>
-                            previous = {}) const;
+                            previous = {},
+                    std::vector<ReplayControlTick> baselineTicks = {}) const;
 #if FOREVERVALIDATOR_HAS_HIP
     std::unique_ptr<forevervalidator::simulation::HipSearchExecutor>
             CreateHipSearchExecutor(
@@ -304,7 +305,8 @@ public:
                     std::uint64_t initialControlCursor,
                     std::string *diagnostic,
                     std::unique_ptr<forevervalidator::simulation::HipSearchExecutor>
-                            previous = {}) const;
+                            previous = {},
+                    std::vector<ReplayControlTick> baselineTicks = {}) const;
 #endif
     std::unique_ptr<forevervalidator::simulation::VulkanSearchExecutor>
             CreateVulkanSearchExecutor(

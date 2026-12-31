@@ -10,18 +10,22 @@ inline void MixCore(std::uint64_t (&hash)[2], const void *data, std::size_t byte
         hash[0] = (hash[0] ^ word) * 0xff51afd7ed558ccdull; hash[0] ^= hash[0] >> 32u; hash[1] = (hash[1] + word + 1u) * 0xd6e8feb86659fd93ull; hash[1] ^= hash[1] >> 29u;
     }
 }
-// The core's scene of a map (MakeScene): the last one is kept, a promoted best's session needs the same.
+// The core's scene of a map (MakeScene), and the map as the card has it: the last one is kept, a promoted best's session needs the same. The header tells them apart: it has a hash of all that the sections hold
+// (nothing moves in the core's maps). The whole of it back from the card and hashed anew was most of what a session's making took.
 struct CoreScene {
-    std::uint64_t hash[2] = {}; std::size_t words = 0u; nearlist::Built built; bool skewed = false;
-    static std::shared_ptr<const CoreScene> Of(const std::vector<std::uint64_t> &scene) {
+    HipPackedSceneHeader head{}; std::vector<std::uint64_t> scene; std::uint64_t hash[2] = {}; nearlist::Built built; bool skewed = false;
+    // copy(words): all of it from the card, false if that failed (none, then).
+    template <typename Copy>
+    static std::shared_ptr<const CoreScene> Of(const HipPackedSceneHeader &head, Copy &&copy) {
         static std::mutex mutex; static std::shared_ptr<const CoreScene> last;
-        std::uint64_t hash[2] = {}; MixCore(hash, scene.data(), scene.size() * sizeof(scene[0]));
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            if (last != nullptr && last->hash[0] == hash[0] && last->hash[1] == hash[1] && last->words == scene.size()) return last;
+            if (last != nullptr && std::memcmp(&last->head, &head, sizeof head) == 0) return last;
         }
         const auto made = std::make_shared<CoreScene>();
-        made->hash[0] = hash[0]; made->hash[1] = hash[1]; made->words = scene.size(); made->built = nearlist::MakeScene(scene.data(), &made->skewed);
+        made->head = head; made->scene.resize((head.totalSize + 7u) / 8u);
+        if (!copy(made->scene)) return nullptr;
+        MixCore(made->hash, made->scene.data(), made->scene.size() * sizeof(made->scene[0])); made->built = nearlist::MakeScene(made->scene.data(), &made->skewed);
         const std::lock_guard<std::mutex> lock(mutex);
         last = made;
         return made;
@@ -33,7 +37,7 @@ public:
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
     static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
-    // The most memory that a table may take on a card with so much free.
+    // The most memory that a table may take on a card with so much free. (Half of it and not an eighth: a table of a whole race, made anew three times in a batch and four times slower than none.)
     static std::size_t Limit(std::size_t available) { return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u); }
 
     // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
@@ -81,7 +85,7 @@ public:
         for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const float v = a == 0 ? at.x : a == 1 ? at.y : at.z; if (!(v > t.origin[a] + 20.0f && v < t.origin[a] + nearlist::BlockSize * static_cast<float>(t.size[a]) - 20.0f)) return false; }
         return true;
     }
-    // The blocks round such a run, before the first launch: those that it goes through itself, and 'Rings' more to its sides where the attempts have had time to leave it (one ring in two seconds).
+    // The blocks round such a run: before the first launch those that it goes through itself; the 'Rings' more to its sides, where the attempts have had time to leave it (one ring in two seconds), a part before every launch (Refill).
     // It may be thousands of blocks: the card is waited for after every fourth launch, some 28 ms of them, and 'cancelled' is asked then; true: that is all, the cars ask for the rest.
     template <typename Cancelled>
     bool Fill(const std::vector<GmVec3> &path, const Cancelled &cancelled) {
@@ -98,12 +102,12 @@ public:
     }
     // Another session has it now.
     bool Begin() {
-        pending.clear(); pendingAt = 0u; rest.clear(); restAt = 0u;
+        pending.clear(); pendingAt = 0u;
         for (Poll &poll : polls) poll.waits = false;
         Do(hipMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
         asked = renewals = launches = renewedAt = 0u; exhausted = false;
         behind = false;
-        if (full || again) Clear(); else Forget();   // (asked for by the last session, and nobody answered)
+        if (full || again) { rest.clear(); restAt = 0u; Clear(); } else Forget();   // (asked for by the last session, and nobody answered)
         return error == hipSuccess;
     }
 
@@ -255,7 +259,7 @@ private:
     void Renew(const std::vector<std::uint32_t> &now) {
         Clear();
         pending = now; pendingAt = 0u;
-        rest = RunPlaces(); restAt = 0u;
+        rest = RunPlaces(0.0f, 3.0f); restAt = 0u;
         Answer();
     }
     // What cars asked for: four fillings before a launch, some 28 ms of the card, and the rest before the next ones (thousands of cars that
@@ -275,13 +279,15 @@ private:
         Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     void FillRun() {
-        const std::vector<std::uint32_t> places = RunPlaces();
+        const std::vector<std::uint32_t> places = RunPlaces(0.0f, 0.0f);
         if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+        rest = RunPlaces(1.0f, 3.0f); restAt = 0u;   // (a part before every launch: the first batch need not wait for them)
     }
-    std::vector<std::uint32_t> RunPlaces() const {
+    std::vector<std::uint32_t> RunPlaces(float from, float to) const {
         std::vector<std::uint32_t> places;
         for (const float rings : {0.0f, 1.0f, 2.0f, 3.0f}) {   // (what is nearest first)
-            if (rings > static_cast<float>(Rings())) break;
+            if (rings < from) continue;
+            if (rings > std::min(to, static_cast<float>(Rings()))) break;
             for (std::size_t i = 0u; i < run.size(); ++i) if (rings == 0.0f || i > 32u * static_cast<std::size_t>(rings)) Round(run[i], rings, places);
         }
         return places;

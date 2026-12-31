@@ -313,6 +313,8 @@ bool EqualTimeStableLastWrite() {
             Same(events[2], {20, 3u, 1u, 0});
 }
 
+bool narrowReferences = false;   // (the sparse tests run with references of 32 and of 16 bits)
+
 bool SparseShiftedCursor() {
     constexpr std::uint32_t capacity = 8u;
     const HipSearchInputEvent baseline[]{
@@ -327,6 +329,7 @@ bool SparseShiftedCursor() {
     sparse_candidate_events::Storage storage{
             references, snapshotReferences, edits, scratch,
             1u, capacity};
+    storage.narrow = narrowReferences;
     sparse_candidate_events::Candidate candidate(
             baseline, 4u, storage, 0u);
     candidate.Initialize();
@@ -376,6 +379,7 @@ bool SparseSmoothRun() {
     sparse_candidate_events::Storage storage{
             references, snapshotReferences, edits, scratch,
             1u, capacity};
+    storage.narrow = narrowReferences;
     sparse_candidate_events::Candidate candidate(
             baseline, 5u, storage, 0u);
     candidate.Initialize();
@@ -418,6 +422,7 @@ bool SparseFusedInitialize() {
     sparse_candidate_events::Storage storage{
             references, snapshotReferences, edits, scratch,
             1u, capacity};
+    storage.narrow = narrowReferences;
     sparse_candidate_events::Candidate candidate(
             baseline, 4u, storage, 0u);
     candidate.BeginInitialize();
@@ -463,17 +468,21 @@ bool SparseInsertionBatch() {
     sparse_candidate_events::Storage sequentialStorage{
             sequentialReferences, sequentialSnapshotReferences,
             sequentialEdits, sequentialScratch, 1u, capacity};
+    sequentialStorage.narrow = narrowReferences;
     sparse_candidate_events::Candidate sequential(
             baseline, 11u, sequentialStorage, 0u);
     sequential.Initialize();
 
     std::uint32_t batchedReferences[capacity]{};
     std::uint32_t batchedSnapshotReferences[capacity]{};
-    HipSearchInputEvent batchedEdits[capacity]{};
-    HipSearchInputEvent batchedScratch[capacity]{};
+    // (as few places as its passes need: two for each of the five insertions, and the edit made before them)
+    constexpr std::uint32_t edits = 11u;
+    HipSearchInputEvent batchedEdits[edits]{};
+    HipSearchInputEvent batchedScratch[edits]{};
     sparse_candidate_events::Storage batchedStorage{
             batchedReferences, batchedSnapshotReferences,
-            batchedEdits, batchedScratch, 1u, capacity};
+            batchedEdits, batchedScratch, 1u, capacity, edits};
+    batchedStorage.narrow = narrowReferences;
     sparse_candidate_events::Candidate batched(
             baseline, 11u, batchedStorage, 0u);
     batched.Initialize();
@@ -602,6 +611,11 @@ int main() {
         !SparseSmoothRun() ||
         !SparseFusedInitialize() ||
         !SparseInsertionBatch()) {
+        return 1;
+    }
+    narrowReferences = true;
+    if (!SparseShiftedCursor() || !SparseSmoothRun() ||
+        !SparseFusedInitialize() || !SparseInsertionBatch()) {
         return 1;
     }
     std::cout << "HIP candidate event tests passed\n";

@@ -11,6 +11,12 @@
 
 namespace forevervalidator::simulation::cuda::finish {
 
+// Room for a car, empty.
+union KeptCar {
+    __device__ KeptCar() {}
+    CudaCandidatePhysicsState car;
+};
+
 struct Refinement {
     bool present = false;
     bool failed = false;
@@ -101,6 +107,7 @@ __device__ inline bool RefineTransition(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         const CudaCandidatePhysicsState &preSubstep,
+        CudaCandidatePhysicsState &probe,   // (for the tries: nothing of it is read)
         float fullDt,
         double substepStartNs,
         Scratch &scratch,
@@ -153,7 +160,7 @@ __device__ inline bool RefineTransition(
             }
             continue;
         }
-        CudaCandidatePhysicsState probe = preSubstep;
+        probe = preSubstep;
         if constexpr (Scripts::Runs) {
             scripts.candidate = &probe;
             scripts.TakeKept();
@@ -223,6 +230,7 @@ __device__ inline physics::Status StepAndRefine(
         const CudaControlTick &tick,
         Scratch &scratch,
         Refinement &output,
+        CudaCandidatePhysicsState &preSubstep,   // (for the car as a substep begins)
         std::uint64_t targetResolutionNs = 1u,
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
@@ -281,7 +289,7 @@ __device__ inline physics::Status StepAndRefine(
                     ? exact::Divide(
                               dt, exact::FromUnsignedInteger(substeps))
                     : remaining;
-            const CudaCandidatePhysicsState preSubstep = candidate;
+            preSubstep = candidate;
             if constexpr (Scripts::Runs) scripts.Keep();
             const bool wasFinished =
                     preSubstep.race.progress.raceCompleted;
@@ -312,7 +320,9 @@ __device__ inline physics::Status StepAndRefine(
                         CompactReplacements,
                         EightOrderedEllipsoids,
                         WarpCoherentAcceleration>(
-                        scene, configuration, preSubstep,
+                        // (the car goes no further: its place is free, and a
+                        // third state would be 4 KB more of every stack)
+                        scene, configuration, preSubstep, candidate,
                         substepDt, substepStartNs, scratch,
                         &output.estimate, targetResolutionNs,
                         incumbentUpperNs,

@@ -630,6 +630,10 @@ public:
     static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
     const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
 
+    // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
+    // a kernel that never gets further must not hold the search for ever.
+    std::uint32_t mostStalls = UINT32_MAX;
+
 private:
     static constexpr std::uint32_t kDepth = 2u;
     struct Slice {
@@ -692,8 +696,11 @@ private:
         if (error != hipSuccess) {
             return error;
         }
+        const std::uint32_t before = lastRunning_;
         lastRunning_ = runningHost_[slice.slot];
         const bool ranOut = lastRunning_ != 0u;
+        stalls_ = lastRunning_ == before ? stalls_ + 1u : 0u;
+        if (ranOut && stalls_ >= mostStalls) return hipErrorUnknown;
         if (!ranOut) {
             over_ = true;
         }
@@ -731,6 +738,7 @@ private:
     std::uint32_t queued_ = 0u;
     std::uint32_t launches_ = 0u;
     std::uint32_t lastRunning_ = 0u;
+    std::uint32_t stalls_ = 0u;
     double longest_ = 0.0;
     bool cancelled_ = false;
     bool over_ = false;
@@ -742,10 +750,11 @@ class LaunchMarks {
 public:
     void Begin() {
         count_ = 0u;
-        Mark(false);
+        Mark(0u);
     }
-    // launched: what lies between the mark before and this one is a launch
-    void Mark(bool launched = true) {
+    // launched: what lies between the mark before and this one is a launch,
+    // and of which kind (0: is none)
+    void Mark(std::uint32_t launched = 1u) {
         if (count_ == marks_.size()) marks_.push_back(std::make_unique<Event>());
         if (!marks_[count_]->Valid()) return;
         hipEventRecord(marks_[count_]->Get());
@@ -753,11 +762,12 @@ public:
         launched_[count_++] = launched;
     }
     // (the card has done them all)
-    double LongestMilliseconds() const {
+    double LongestMilliseconds(std::uint32_t kind = 0u) const {
         double longest = 0.0;
         for (std::size_t mark = 1u; mark < count_; ++mark) {
+            if (kind != 0u && launched_[mark] != kind) continue;
             float milliseconds = 0.0f;
-            if (launched_[mark] && hipEventElapsedTime(&milliseconds, marks_[mark - 1u]->Get(), marks_[mark]->Get()) == hipSuccess) {
+            if (launched_[mark] != 0u && hipEventElapsedTime(&milliseconds, marks_[mark - 1u]->Get(), marks_[mark]->Get()) == hipSuccess) {
                 longest = std::max(longest, static_cast<double>(milliseconds));
             }
         }
@@ -766,7 +776,7 @@ public:
 
 private:
     std::vector<std::unique_ptr<Event>> marks_;
-    std::vector<bool> launched_;
+    std::vector<std::uint32_t> launched_;
     std::size_t count_ = 0u;
 };
 
@@ -879,6 +889,18 @@ std::uint32_t CompactOutputEditCapacity(
                     configuration.baselineInputs.size(),
                     baselineEdits) +
                     insertedEdits));
+}
+
+// How many events the sparse candidates' passes can change at the most. (An insertion has two places while it is merged, with a hold or not.)
+std::uint32_t SparseEditCapacity(const HipSearchExecutorConfiguration &configuration) {
+    std::uint64_t edits = CompactOutputEditCapacity(configuration);
+    for (const HipSearchModifierConfiguration &modifier : configuration.modifiers) {
+        if (modifier.kind != HipSearchModifierKind::InputInsertion) continue;
+        for (const HipSearchChannel *channel : {&modifier.steering, &modifier.accelerate, &modifier.brake}) {
+            if (channel->enabled != 0u && channel->maximumHoldMs <= 0) edits += channel->maximumCount;
+        }
+    }
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(edits, 1u, configuration.maximumEventCount));
 }
 
 __device__ bool IsAnalog(const HipSearchInputEvent &event) {
@@ -4568,21 +4590,45 @@ __global__ void SelectWinnerKernel(
     }
 }
 
+constexpr std::uint32_t DominanceChunk = 256u;
+// One block looks for the next attempt that dominates the best so far, a
+// chunk at a time (one thread took 0.44 us an attempt, 115 ms for 262,144).
 __global__ void SelectScriptedWinnerKernel(
         const DeviceSample *samples,
         std::uint32_t candidateCount,
         DeviceBatchTally *tally,
         DeviceSample *winner) {
-    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    DeviceSample incumbent = samples[0];
-    for (std::uint32_t slot = candidateCount - tally->firstImprovingFromEnd;
-         slot < tally->lastImprovingSlot; ++slot) {
-        if (StrictlyDominates(samples[slot + 1u], incumbent)) {
-            incumbent = samples[slot + 1u];
-            ++tally->improvements;
+    __shared__ bool ahead[DominanceChunk];
+    const std::uint32_t lane = threadIdx.x;
+    if (tally->improvingCount == 0u) {
+        if (lane == 0u) *winner = samples[0];
+        return;
+    }
+    std::uint32_t best = 0u, changes = 0u;   // (the same in all threads)
+    const std::uint32_t end = tally->lastImprovingSlot;
+    for (std::uint32_t group =
+                 candidateCount - tally->firstImprovingFromEnd;
+         group < end; group += DominanceChunk) {
+        const std::uint32_t own = group + lane;
+        std::uint32_t from = 0u;
+        for (;;) {
+            __syncthreads();
+            ahead[lane] = lane >= from && own < end &&
+                    StrictlyDominates(samples[own + 1u], samples[best]);
+            __syncthreads();
+            std::uint32_t picked = from;
+            while (picked < DominanceChunk && !ahead[picked]) ++picked;
+            if (picked == DominanceChunk) break;
+            best = group + picked + 1u;
+            ++changes;
+            from = picked + 1u;
         }
     }
-    *winner = incumbent;
+    __syncthreads();
+    if (lane == 0u) {
+        *winner = samples[best];
+        tally->improvements = changes;
+    }
 }
 
 // Score all lanes against the frozen reference but publish only the first
@@ -4824,7 +4870,7 @@ __device__ __forceinline__ void GenerateSearchCandidate(
             eligibleIndices == nullptr
             ? nullptr
             : eligibleIndices +
-                      static_cast<std::uint64_t>(slot) * eventCapacity;
+                      static_cast<std::uint64_t>(sparseMutationPipeline ? worker : slot) * eventCapacity;
     DeviceMt19937 random(randomStateWords, worker, workers);
     std::uint32_t eventCount = baselineInputCount;
     sparse_events::Candidate sparseCandidate(
@@ -5545,17 +5591,42 @@ union SearchStateStorage {
     State value;
 };
 
-template <typename State, bool SimulateStunts>
-__device__ State LoadSearchState(
-        const HipCandidateState *branchState) {
-    if constexpr (SimulateStunts) {
-        return State{static_cast<const HipCandidatePhysicsState &>(
-                             *branchState),
-                     branchState->stunts,
-                     {branchState->stuntEvents.count}};
+// The lanes' cars, behind their mesh cells: on the stack one would be 4 KB of
+// every thread that the card can hold, whatever the batch (250 MB on an
+// RTX 5060). A map with scripts has them there: it is this kernel's alone.
+constexpr std::size_t StateScratchWords =
+        (sizeof(HipSearchStuntState) + 7u) / 8u * 2u;
+struct NoSearchStateStorage {};
+template <typename State, bool Scripted>
+using OwnStateStorage = std::conditional_t<
+        Scripted, SearchStateStorage<State>, NoSearchStateStorage>;
+template <typename State, bool Scripted>
+__device__ State &StateOf(OwnStateStorage<State, Scripted> &own,
+                          std::uint32_t *meshCellScratch,
+                          std::uint32_t scratchStride, std::uint32_t worker) {
+    if constexpr (Scripted) {
+        return own.value;
     } else {
-        return static_cast<const HipCandidatePhysicsState &>(
-                *branchState);
+        static_assert(sizeof(State) <= StateScratchWords * 4u &&
+                      alignof(State) <= 8u);
+        return *reinterpret_cast<State *>(
+                meshCellScratch +
+                static_cast<std::size_t>(scratchStride) *
+                        hip::collision::NearCellStorageWords +
+                worker * StateScratchWords);
+    }
+}
+
+// (into its place: a copy on the way is 4 KB more of every thread's stack, and the driver keeps a stack for all that the card can hold)
+template <typename State, bool SimulateStunts>
+__device__ void LoadSearchState(
+        State &state,
+        const HipCandidateState *branchState) {
+    static_cast<HipCandidatePhysicsState &>(state) =
+            static_cast<const HipCandidatePhysicsState &>(*branchState);
+    if constexpr (SimulateStunts) {
+        state.stunts = branchState->stunts;
+        state.stuntEvents = {branchState->stuntEvents.count};
     }
 }
 
@@ -5864,14 +5935,14 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         return false;
     }
 
-    SearchStateStorage<State> stateStorage;
-    State &state = stateStorage.value;
+    OwnStateStorage<State, Scripted> stateStorage;
+    State &state = StateOf<State, Scripted>(
+            stateStorage, meshCellScratch, scratchStride, worker);
     // (0: the branch itself)
     const std::uint32_t snapshot =
             resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
     if (!resumed && snapshot == 0u) {
-        new (&state) State(
-                LoadSearchState<State, SimulateStunts>(branchState));
+        LoadSearchState<State, SimulateStunts>(state, branchState);
         state.candidateId = static_cast<std::uint32_t>(candidateId);
     }
     const auto emptyScratch = [&]() {
@@ -6495,7 +6566,7 @@ __global__ void RefineSearchFinishTimesKernel(
         std::uint32_t eventCapacity,
         DeviceSample *candidateBestSamples,
         hip::finish::Refinement *finishRefinements,
-        const HipCandidatePhysicsState *finishCheckpointStates,
+        HipCandidatePhysicsState *finishCheckpointStates,
         const std::uint32_t *finishCheckpointTicks,
         const HipSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
@@ -6578,10 +6649,19 @@ __global__ void RefineSearchFinishTimesKernel(
     HipSearchInputEvent nextEvent{};
     bool hasNextEvent =
             eventCount != 0u && inputCursor.Next(&nextEvent);
-    State state =
-            LoadSearchState<State, SimulateStunts>(branchState);
+    OwnStateStorage<State, Scripted> stateStorage;
+    State &state = StateOf<State, Scripted>(
+            stateStorage, meshCellScratch, scratchStride, worker);
+    LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
+    // (a finish search has the records' place for it: read by then)
+    std::conditional_t<Scripted, hip::finish::KeptCar, NoSearchStateStorage>
+            ownKept;
+    HipCandidatePhysicsState &kept = [&]() -> HipCandidatePhysicsState & {
+        if constexpr (Scripted) return ownKept.car;
+        else return finishCheckpointStates[slot];
+    }();
     hip::collision::HipCollisionSearchScratch candidateScratch{
             0u,
             0u,
@@ -6763,6 +6843,7 @@ __global__ void RefineSearchFinishTimesKernel(
                         hip::race_scripts::CarConfiguration(
                                 configurationData, state, scripts),
                         state, tick, candidateScratch, refinement,
+                        kept,
                         1u,
                         incumbentUpperNs, scripts);
         if (answered(physicsStatus)) return;
@@ -7425,6 +7506,8 @@ struct HipSearchExecutor::Impl {
     std::uint32_t compactInputCount = 0u;
     std::uint32_t sharedEligibleCount = 0u;
     std::uint32_t editCapacity = 0u;
+    std::uint32_t sparseEditCapacity = 0u, madeAtOnce = sparse_events::MadeAtOnce;   // (sparse_events::Storage)
+    bool narrowReferences = false;
     std::uint32_t eraseCapacity = 0u;
     std::size_t editStorageBytes = 0u;
     std::uint32_t multiprocessorCount = 0u;
@@ -7507,6 +7590,7 @@ struct HipSearchExecutor::Impl {
     // By the batch that runs (whose around-walls corners may be missing).
     bool snapshotsFromThisBatch = false;
     std::uint32_t snapshotInterval = 0u;
+    std::uint32_t processorRecords = 0u;   // the first so many came from the processor (TakeBaselineStates)
     std::uint32_t lastStartTick = 0u;
     // How many candidates have scratch memory at once (ScratchLanes), and
     // CandidatePool's count and lists: the lanes twice, the order, the keys.
@@ -7543,6 +7627,11 @@ struct HipSearchExecutor::Impl {
     // for it: the scene as its contact search wants it, the triangles near
     // each block's cars, and the candidates it leaves to the present kernel.
     bool usesCore = false;
+    std::uint32_t coreScratchShare = FOREVERVALIDATOR_CORE_SCRATCH_SHARE;   // (ShareScratch)
+    std::unique_ptr<HipPackedStaticConfigurationHeader> coreLater;   // of a session that had no memory for the core
+    std::chrono::steady_clock::time_point coreTriedAt;
+    bool coreWaited = false;         // (Mend: it waited for that memory already)
+    bool batchBuffersLost = false;   // (ResizeBatchCapacity, inPlace)
     bool gearedDrive = false;   // every car's (force model 6)
     SimulationKernelMetrics coreKernelMetrics, coreTableMetrics;   // (the second: the kernel that asks the map table)
     std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
@@ -7565,7 +7654,7 @@ struct HipSearchExecutor::Impl {
     DeviceAllocation<nearlist::Ground> coreGround;
 #if FOREVERVALIDATOR_CORE_MAP
     // What the map table is made from, until the first launch has asked for one (CoreMapUse), and the one that it got.
-    struct CoreMapSource { std::vector<std::uint64_t> scene; std::shared_ptr<const CoreScene> made; CoreMapUse::Key key; };
+    struct CoreMapSource { std::shared_ptr<const CoreScene> made; CoreMapUse::Key key; };
     std::unique_ptr<CoreMapSource> coreMapSource;
     CoreMapUse coreMap;
     std::uint32_t coreLaunches = 0u;   // of the batch at hand
@@ -7583,14 +7672,32 @@ struct HipSearchExecutor::Impl {
                 coreKernelMetrics.activeBlocksPerMultiprocessor * multiprocessorCount));
     }
     std::uint32_t CoreTableBlocks(std::uint32_t blocks) const { return std::min(blocks, std::max(1u, coreTableMetrics.activeBlocksPerMultiprocessor * multiprocessorCount)); }
-    // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of.
-    static std::uint32_t CoreLanes(std::size_t candidates) {
-        return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
+    // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of (ShareCars).
+    std::uint32_t coreCars = FOREVERVALIDATOR_CORE_CARS;
+    std::uint32_t CoreLanes(std::size_t candidates) const {
+        return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, coreCars) / CoreBlockSize * CoreBlockSize);
     }
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
-    bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) const {
+    // The warps that a launch for so many has (coreNear: some 300 KB each).
+    std::size_t CoreWarps(std::size_t candidates) const {
+        const std::uint32_t warps = CoreLanes(candidates) / CoreBlockSize;
+        return std::max(static_cast<std::size_t>(CoreBlocks(warps)) * coreStep, static_cast<std::size_t>(CoreTableBlocks(warps)));
+    }
+    bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order, DeviceAllocation<nearlist::Back> &backs) const {
         const std::size_t lanes = CoreLanes(candidates);
+        // (as many as before: their memory stays)
+        if (CoreWarps(candidates) != coreNear.Count() && !backs.Allocate(CoreWarps(candidates))) return false;
         return cold.Allocate(lanes + 10u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + hip::carorder::ScratchWords + lanes / CoreBlockSize);
+    }
+    // Fewer cars at hand where theirs would take more than an eighth of the memory that may be taken, but never fewer than the card
+    // drives at once: a car's record is five times what an attempt needs besides, and the attempts that wait for a place cost little.
+    void ShareCars() {
+        static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_CARS");
+        coreCars = FOREVERVALIDATOR_CORE_CARS;
+        const std::uint32_t atOnce = std::max(CoreBlocks(UINT32_MAX) * coreStep, CoreTableBlocks(UINT32_MAX)) * CoreBlockSize;
+        const std::size_t room = MemoryRoom();
+        while (coreCars / 2u >= atOnce && std::uint64_t{coreCars} * (CoreRecordWords() + 4u) * sizeof(std::uint32_t) > room / 8u) coreCars /= 2u;
+        if (said != nullptr) coreCars = std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), CoreBlockSize) / CoreBlockSize * CoreBlockSize;   // (to measure)
     }
     // (with stunts, twice: as the record was saved, and as they are)
     std::size_t CoreRecordWords() const {
@@ -7624,12 +7731,13 @@ struct HipSearchExecutor::Impl {
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         HipPackedSceneHeader head{};
         if (hipMemcpy(&head, configuration.deviceScene, sizeof head, hipMemcpyDeviceToHost) != hipSuccess || head.movers.count != 0u) return refuse("moving blocks");
-        std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
-        if (hipMemcpy(scene.data(), configuration.deviceScene, head.totalSize, hipMemcpyDeviceToHost) != hipSuccess ||
-            hipMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, hipMemcpyDeviceToHost) != hipSuccess) return refuse("copying");
+        std::vector<std::uint64_t> car((packed.totalSize + 7u) / 8u);
+        if (hipMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, hipMemcpyDeviceToHost) != hipSuccess) return refuse("copying");
         std::size_t kept = packed.totalSize;
         CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
-        const std::shared_ptr<const CoreScene> made = CoreScene::Of(scene);
+        const std::shared_ptr<const CoreScene> made = CoreScene::Of(head, [&](std::vector<std::uint64_t> &words) { return hipMemcpy(words.data(), configuration.deviceScene, head.totalSize, hipMemcpyDeviceToHost) == hipSuccess; });
+        if (made == nullptr) return refuse("copying");
+        const std::vector<std::uint64_t> &scene = made->scene;
         const nearlist::Built &built = made->built;
         coreWide = coreWide || made->skewed;
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
@@ -7684,8 +7792,9 @@ struct HipSearchExecutor::Impl {
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
+        ShareCars();
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
-            !coreNear.Allocate(std::max(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep, static_cast<std::size_t>(CoreTableBlocks(UINT32_MAX)))) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
+            !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
             hipMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), hipMemcpyHostToDevice) != hipSuccess ||
             hipMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), hipMemcpyHostToDevice) != hipSuccess ||
             hipMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), hipMemcpyHostToDevice) != hipSuccess ||
@@ -7693,9 +7802,14 @@ struct HipSearchExecutor::Impl {
             (!drives.empty() && hipMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), hipMemcpyHostToDevice) != hipSuccess)) {
             static_cast<void>(hipGetLastError());
             coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            // (once more when there is more of it: Mend)
+            if (coreLater == nullptr) coreLater = std::make_unique<HipPackedStaticConfigurationHeader>(packed);
+            coreTriedAt = std::chrono::steady_clock::now();
             return refuse("memory");
         }
         usesCore = true;
+        coreLater.reset();
+        ShareScratch();
 #if FOREVERVALIDATOR_CORE_MAP
         if (!tabled) return;
         CoreMapUse::Key key;
@@ -7704,7 +7818,7 @@ struct HipSearchExecutor::Impl {
         std::uint64_t its[2] = {};
         MixCore(its, &coreConstants->car, sizeof coreConstants->car);
         key.car = its[0] ^ its[1];
-        coreMapSource.reset(new CoreMapSource{std::move(scene), made, key});
+        coreMapSource.reset(new CoreMapSource{made, key});
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -7725,7 +7839,7 @@ struct HipSearchExecutor::Impl {
             const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
             const auto began = std::chrono::steady_clock::now();
             const std::vector<GmVec3> path = BaselinePath();
-            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->scene.data(), source->made->built, coreConstants->car, path); });
+            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->made->scene.data(), source->made->built, coreConstants->car, path); });
             if (coreMap.Get() != nullptr && !coreMap.Get()->Fill(path, cancelled)) coreMap.Give(true);
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
                 std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);
@@ -7905,13 +8019,19 @@ struct HipSearchExecutor::Impl {
                 scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
-        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes();
+        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes() + (sparseMutationPipeline ? eligibleIndices.Bytes() : 0u);
         bytesPerMade = making / GenerationWorkers(configuration.maximumBatchSize) + 1u;
         bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
 
+    // (its mesh cells, and its car where that is not on the stack)
+    std::size_t MeshCellWords() const {
+        return hip::collision::NearCellStorageWords +
+                (Scripted() ? 0u : StateScratchWords);
+    }
+
     // The scratch memory of one lane; a lane alone holds a whole tile's.
-    static std::uint64_t LaneBytes(std::uint32_t shapes) {
+    std::uint64_t LaneBytes(std::uint32_t shapes) const {
         using namespace hip::collision;
         const std::uint64_t tiled =
                 static_cast<std::uint64_t>(sizeof(HipCollisionSearchTile)) *
@@ -7923,7 +8043,7 @@ struct HipSearchExecutor::Impl {
                 static_cast<std::uint64_t>(SurfaceHitCapacity) *
                         (sizeof(HipCollisionSurfaceHit) +
                          sizeof(HipCollisionMeshRange)) +
-                static_cast<std::uint64_t>(NearCellStorageWords) *
+                static_cast<std::uint64_t>(MeshCellWords()) *
                         sizeof(std::uint32_t) +
                 static_cast<std::uint64_t>(CollisionCapacity) *
                         sizeof(std::uint16_t);
@@ -8077,7 +8197,8 @@ struct HipSearchExecutor::Impl {
                 sparseScratchEdits.Get(),
                 candidateStride,
                 static_cast<std::uint32_t>(
-                        configuration.maximumEventCount)};
+                        configuration.maximumEventCount),
+                sparseEditCapacity, madeAtOnce, narrowReferences};
     }
 
     // The candidates' states carry stunts (HipSearchStuntState).
@@ -8103,6 +8224,16 @@ struct HipSearchExecutor::Impl {
                             multiprocessorCount);
     }
 
+    // The memory that may be taken now (gpu_memory_budget.h's reserve left alone); no limit where the card does not say.
+    static std::size_t MemoryRoom() {
+        std::size_t available = 0u, total = 0u;
+        if (hipMemGetInfo(&available, &total) != hipSuccess) return SIZE_MAX;
+        available = CardFreeMemory(available);
+        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
+        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
+        return available > kept ? available - kept : 0u;
+    }
+
     // The candidates of a batch that need scratch memory at once: a launch
     // has no more blocks than the GPU runs at once (CandidatePool).
     std::uint32_t ScratchLanes(std::uint32_t candidates) const {
@@ -8114,11 +8245,46 @@ struct HipSearchExecutor::Impl {
         std::uint32_t most = ResidentBlocks();
 #if FOREVERVALIDATOR_SEARCH_CORE
         // (the core has no use for it, and leaves few ticks to the present kernel. It is by far the most of a session's memory: 1.6 GB on a RTX 5060)
-        if (usesCore) most = std::max(1u, most / FOREVERVALIDATOR_CORE_SCRATCH_SHARE);
+        if (usesCore) most = std::max(1u, most / coreScratchShare);
 #endif
         return static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(blocks, most) *
                 SimulationBlockSize);
+    }
+
+#if FOREVERVALIDATOR_SEARCH_CORE
+    // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
+    // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts).
+    void ShareScratch() {
+        coreScratchShare = FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
+        const std::size_t room = MemoryRoom();
+        while (coreScratchShare < 16u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > room / 8u) coreScratchShare *= 2u;
+    }
+#endif
+
+    // What a session that ran short of memory lacks, once there is more: whether it can run. (Without the core a batch of whole races took
+    // 38 s in place of 0.4: worth up to 2 s of waiting for what others may only take for a moment, once.)
+    bool Mend(const std::function<bool()> &cancellationRequested) {
+        if (batchBuffersLost && !ResizeBatchCapacity(configuration.maximumBatchSize, nullptr)) return false;
+#if FOREVERVALIDATOR_SEARCH_CORE
+        if (coreLater != nullptr && (!coreWaited || std::chrono::steady_clock::now() - coreTriedAt >= std::chrono::seconds(2))) {
+            const HipPackedStaticConfigurationHeader packed = *coreLater;
+            int device = 0;
+            hipDeviceProp_t properties{};
+            for (std::uint32_t tries = coreWaited ? 1u : 9u; tries != 0u && !usesCore; --tries) {
+                if (hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&properties, device) == hipSuccess) PrepareCore(packed, properties);
+                if (usesCore || tries == 1u || (cancellationRequested && cancellationRequested())) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            coreWaited = !usesCore;
+            coreTriedAt = std::chrono::steady_clock::now();
+            if (usesCore) {
+                ahead.Drop();
+                UpdateResidentBytes();
+            }
+        }
+#endif
+        return true;
     }
 
     // How many times the GPU's fill of blocks a launch of so many is.
@@ -8365,7 +8531,16 @@ struct HipSearchExecutor::Impl {
         if (candidateCount > configuration.maximumBatchSize) {
             // (what runs ahead gives its memory back first)
             if (configuration.maximumBatchSize > askedBatchSize) static_cast<void>(ResizeBatchCapacity(askedBatchSize, nullptr));
-            if (!ResizeBatchCapacity(candidateCount, diagnostic)) return false;
+            bool grown = ResizeBatchCapacity(candidateCount, diagnostic);
+#if FOREVERVALIDATOR_CORE_MAP
+            if (!grown && coreMap.Get() != nullptr) {
+                // (the attempts come before the table of the map)
+                coreMap.Give(true);
+                grown = ResizeBatchCapacity(candidateCount, diagnostic);
+            }
+#endif
+            if (!grown && !batchBuffersLost) grown = ResizeBatchCapacity(candidateCount, diagnostic, true);
+            if (!grown) return false;
         } else if (diagnostic != nullptr) {
             diagnostic->clear();
         }
@@ -8377,7 +8552,7 @@ struct HipSearchExecutor::Impl {
     std::uint64_t BatchBytes(std::uint32_t candidateCount) const {
         std::uint64_t bytes = std::uint64_t{candidateCount} * bytesPerSlot + std::uint64_t{GenerationWorkers(candidateCount)} * bytesPerMade + std::uint64_t{ScratchLanes(candidateCount)} * LaneBytes(collisionShapeCount);
 #if FOREVERVALIDATOR_SEARCH_CORE
-        if (usesCore) bytes += CoreLanes(candidateCount) * (CoreRecordWords() + 4u) * sizeof(std::uint32_t);
+        if (usesCore) bytes += CoreLanes(candidateCount) * (CoreRecordWords() + 4u) * sizeof(std::uint32_t) + CoreWarps(candidateCount) * sizeof(nearlist::Back);
 #endif
         return bytes;
     }
@@ -8405,9 +8580,12 @@ struct HipSearchExecutor::Impl {
         return configuration.maximumBatchSize / candidateCount * candidateCount;
     }
 
+    // inPlace: where the new buffers do not fit beside the old ones, those go first (nothing in them outlasts a batch), and come again when the
+    // new ones do not fit then either.
     bool ResizeBatchCapacity(
             std::uint32_t candidateCount,
-            std::string *diagnostic) {
+            std::string *diagnostic,
+            bool inPlace = false) {
         ahead.Drop();
         const std::uint64_t eventSlots64 =
                 static_cast<std::uint64_t>(candidateCount) *
@@ -8447,7 +8625,7 @@ struct HipSearchExecutor::Impl {
                 surfaceHitSlots64;
         const std::uint64_t meshCellSlots64 =
                 static_cast<std::uint64_t>(lanes) *
-                hip::collision::NearCellStorageWords;
+                MeshCellWords();
         if (eventSlots64 >
                     std::numeric_limits<std::size_t>::max() ||
             compactValueSlots64 >
@@ -8548,10 +8726,12 @@ struct HipSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextPoolLanes, nextAheadFacts;
 #if FOREVERVALIDATOR_SEARCH_CORE
         DeviceAllocation<std::uint32_t> nextCoreCold, nextCoreRecords, nextCarOrder;
+        DeviceAllocation<nearlist::Back> nextCoreNear;
 #endif
         DeviceAllocation<std::uint32_t> nextScriptWords;
         DeviceAllocation<std::uint64_t> nextTemporalHistories;
-        if (!nextCandidateBestSamples.Allocate(winnerSlots) ||
+        const auto refused = [&]() -> bool {
+            return !nextCandidateBestSamples.Allocate(winnerSlots) ||
             !nextFinishRefinements.Allocate(
                     configuration.evaluator.kind ==
                                     HipSearchEvaluatorKind::FinishTime
@@ -8579,15 +8759,15 @@ struct HipSearchExecutor::Impl {
             !nextPassBaselineEvents.Allocate(
                     needsPassBaselineEvents ? eventSlots : 0u) ||
             !nextEligibleIndices.Allocate(
-                    needsEligibleIndices ? eventSlots : 0u) ||
+                    !needsEligibleIndices ? 0u : sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !nextSparseReferences.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? sparse_events::ReferenceWords(eventSlots, narrowReferences) : 0u) ||
             !nextSparseSnapshotReferences.Allocate(
-                    sparseMutationPipeline ? scratchSlots : 0u) ||
+                    sparseMutationPipeline ? sparse_events::ReferenceWords(scratchSlots, narrowReferences) : 0u) ||
             !nextSparseEdits.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? candidates * sparseEditCapacity : 0u) ||
             !nextSparseScratchEdits.Allocate(
-                    sparseMutationPipeline ? scratchSlots : 0u) ||
+                    sparseMutationPipeline ? static_cast<std::size_t>(GenerationWorkers(candidateCount)) * sparseEditCapacity : 0u) ||
             !nextEditBacking.Allocate(
                     editStorageAliasesTemporary
                             ? 0u : nextEditStorageBytes) ||
@@ -8610,7 +8790,7 @@ struct HipSearchExecutor::Impl {
             !nextMeshCellScratch.Allocate(meshCellSlots) ||
             !nextResponseOrderScratch.Allocate(collisionSlots) ||
 #if FOREVERVALIDATOR_SEARCH_CORE
-            (usesCore && !AllocateCoreCars(candidates, nextCoreCold, nextCoreRecords, nextCarOrder)) ||
+            (usesCore && !AllocateCoreCars(candidates, nextCoreCold, nextCoreRecords, nextCarOrder, nextCoreNear)) ||
 #endif
             !nextAheadFacts.Allocate(candidateCount > askedBatchSize ? candidates : 0u) ||
             !nextScriptWords.Allocate(ScriptWords(candidates)) ||
@@ -8618,7 +8798,53 @@ struct HipSearchExecutor::Impl {
             !nextSimulationResume.Allocate(
                     newLanes ? SimulationResumeSlots(lanesWanted) : 0u) ||
             !nextTemporalHistories.Allocate(candidates * TemporalStride()) ||
-            !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u)) {
+            !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u);
+        };
+        bool isShort = refused();
+        if (isShort && inPlace) {
+            const auto drop = [&] {
+                nextCandidateBestSamples.Reset(); nextFinishRefinements.Reset(); nextFinishCheckpointStates.Reset(); nextFinishCheckpointTicks.Reset();
+                nextRandomStateWords.Reset(); nextCandidateEvents.Reset(); nextCandidateInputValues.Reset(); nextTemporaryEvents.Reset();
+                nextPassBaselineEvents.Reset(); nextEligibleIndices.Reset(); nextSparseReferences.Reset(); nextSparseSnapshotReferences.Reset();
+                nextSparseEdits.Reset(); nextSparseScratchEdits.Reset(); nextEditBacking.Reset(); nextEventCounts.Reset(); nextMutationCounts.Reset();
+                nextStatuses.Reset(); nextActiveCandidates.Reset(); nextStartTicks.Reset(); nextAlikeWords.Reset(); nextDrivingCandidates.Reset();
+                nextLaneOrder.Reset(); nextStartKeys.Reset(); nextChunkBests.Reset(); nextCollisionScratch.Reset(); nextShapeCollisionScratch.Reset();
+                nextShapeWorldScratch.Reset(); nextMovingBoundsScratch.Reset(); nextSurfaceHitScratch.Reset(); nextMeshRangeScratch.Reset();
+                nextMeshCellScratch.Reset(); nextResponseOrderScratch.Reset(); nextSimulationResume.Reset(); nextPoolLanes.Reset();
+                nextAheadFacts.Reset(); nextScriptWords.Reset(); nextTemporalHistories.Reset();
+#if FOREVERVALIDATOR_SEARCH_CORE
+                nextCoreCold.Reset(); nextCoreRecords.Reset(); nextCarOrder.Reset(); nextCoreNear.Reset();
+#endif
+            };
+            drop();
+            static_cast<void>(hipGetLastError());
+            [[maybe_unused]] std::size_t before = 0u, total = 0u, gone = residentBytes;
+            static_cast<void>(hipMemGetInfo(&before, &total));
+            candidateBestSamples.Reset(); finishRefinements.Reset(); finishCheckpointStates.Reset(); finishCheckpointTicks.Reset();
+            randomStateWords.Reset(); candidateEvents.Reset(); candidateInputValues.Reset(); temporaryEvents.Reset(); passBaselineEvents.Reset();
+            eligibleIndices.Reset(); sparseReferences.Reset(); sparseSnapshotReferences.Reset(); sparseEdits.Reset(); sparseScratchEdits.Reset();
+            editBacking.Reset(); eventCounts.Reset(); mutationCounts.Reset(); statuses.Reset(); activeCandidates.Reset(); startTicks.Reset();
+            alikeWords.Reset(); drivingCandidates.Reset(); laneOrder.Reset(); startKeys.Reset(); chunkBests.Reset(); collisionScratch.Reset();
+            shapeCollisionScratch.Reset(); shapeWorldScratch.Reset(); movingBoundsScratch.Reset(); surfaceHitScratch.Reset();
+            meshRangeScratch.Reset(); meshCellScratch.Reset(); responseOrderScratch.Reset(); simulationResume.Reset(); poolLanes.Reset();
+            aheadFacts.Reset(); scriptWords.Reset(); temporalHistories.Reset();
+#if FOREVERVALIDATOR_SEARCH_CORE
+            coreCold.Reset(); coreRecords.Reset(); carOrder.Reset(); coreNear.Reset();
+#endif
+            scratchLanes = 0u;
+            batchBuffersLost = true;
+            UpdateResidentBytes();
+#if defined(__HIP_PLATFORM_AMD__)
+            // (what was freed is in the card's count a moment later)
+            gone -= std::min<std::size_t>(gone, residentBytes);
+            const auto from = std::chrono::steady_clock::now();
+            for (std::size_t now = 0u; hipMemGetInfo(&now, &total) == hipSuccess && CardFreeMemory(now) < before + gone / 10u * 9u && std::chrono::steady_clock::now() - from < std::chrono::milliseconds(250);) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+#endif
+            if (ResizeBatchCapacity(candidateCount, diagnostic)) return true;
+            static_cast<void>(ResizeBatchCapacity(configuration.maximumBatchSize, nullptr));   // (else at the next batch: Mend)
+            return false;
+        }
+        if (isShort) {
             static_cast<void>(hipGetLastError());
             if (diagnostic != nullptr) {
                 *diagnostic =
@@ -8677,12 +8903,14 @@ struct HipSearchExecutor::Impl {
         coreCold = std::move(nextCoreCold);
         coreRecords = std::move(nextCoreRecords);
         carOrder = std::move(nextCarOrder);
+        if (nextCoreNear.Count() != 0u) coreNear = std::move(nextCoreNear);
 #endif
         aheadFacts = std::move(nextAheadFacts);
         scriptWords = std::move(nextScriptWords);
         temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
         scratchLanes = lanesWanted;
+        batchBuffersLost = false;
         UpdateResidentBytes();
         if (diagnostic != nullptr) {
             diagnostic->clear();
@@ -8786,23 +9014,53 @@ struct HipSearchExecutor::Impl {
     }
 
     // How many candidates are made at a time.
-    static std::uint32_t GenerationWorkers(std::uint32_t candidates) {
-        return sparse_events::ScratchStride(candidates);
+    std::uint32_t GenerationWorkers(std::uint32_t candidates) const {
+        return sparse_events::ScratchStride(candidates, madeAtOnce);
+    }
+    // Fewer at once where what they are made with (4 lists of the events at the most, and the random numbers) would take more than a
+    // sixteenth of the memory that may be taken: a whole race's took 250 MB.
+    void ShareMaking(std::uint64_t events) {
+        madeAtOnce = sparse_events::MadeAtOnce;
+        const std::uint64_t each = events * (narrowReferences ? 6u : 8u) + 624u * sizeof(std::uint32_t);
+        for (const std::size_t room = MemoryRoom(); madeAtOnce > 2048u && madeAtOnce * each > room / 16u;) madeAtOnce /= 2u;
+        static const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_MAKES");
+        if (said != nullptr) madeAtOnce = 1u << std::min<unsigned long>(std::strtoul(said, nullptr, 10), 14u);   // (to measure)
     }
 
     // How many candidates a launch goes through that makes their inputs, reads
-    // them or puts them in order: none is to hold the card for long.
-    std::uint32_t InputsAtOnce() const {
-        std::uint32_t count = std::max<std::uint32_t>(sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
-        while (count > 2048u && count > 600u * multiprocessorCount) count /= 2u;
-        return count;
+    // them, puts them in order (InputPieces), or refines their finish
+    // (FinishPieces): none is to hold the card for long. What a batch took is
+    // measured, and the next one's launches are as large as that allows.
+    enum Pieces : std::uint32_t { InputPieces = 1u, FinishPieces = 2u };
+    std::array<std::uint32_t, 3> piecesHalved{};   // by kind: so often
+    std::uint32_t InputsAtOnce(Pieces kind = InputPieces) const {
+        constexpr std::uint32_t Least = 1024u;
+        static_assert(Least % GenerationBlockSize == 0u);
+        std::uint32_t count = std::max<std::uint32_t>(kind == InputPieces ? madeAtOnce : sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
+        // (each pass, or changed segment, costs its own time: ten took 90 ms on an RTX 5060 for 16,384)
+        const std::uint64_t passes = kind == FinishPieces ? 5u : std::max<std::size_t>(configuration.modifiers.size(), configuration.changedSegmentCount);
+        const std::uint64_t fits = std::uint64_t{1500u} * multiprocessorCount / std::max<std::uint64_t>(passes, 3u);
+        while (count > 2048u && count > fits) count /= 2u;
+        return std::max(std::min(count, Least), count >> std::min(piecesHalved[kind], 31u));
+    }
+    // After a batch, when the card has done it.
+    void MeasurePieces() {
+        if (!Sliced()) return;
+        for (const Pieces kind : {InputPieces, FinishPieces}) {
+            const double longest = inputLaunches.LongestMilliseconds(kind);
+            if (longest > 1.2 * configuration.launchMilliseconds) {
+                if (InputsAtOnce(kind) > 1024u) ++piecesHalved[kind];
+            } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds && piecesHalved[kind] != 0u) {
+                --piecesHalved[kind];
+            }
+        }
     }
     template <typename Launch>
-    void ForInputs(std::uint32_t candidateCount, const Launch &launch) {
-        const std::uint32_t atOnce = InputsAtOnce();
+    void ForInputs(std::uint32_t candidateCount, const Launch &launch, Pieces kind = InputPieces) {
+        const std::uint32_t atOnce = InputsAtOnce(kind);
         for (std::uint32_t first = 0u; first < candidateCount; first += std::min(atOnce, candidateCount - first)) {
             launch(first, (std::min(atOnce, candidateCount - first) - 1u) / GenerationBlockSize + 1u);
-            inputLaunches.Mark();
+            inputLaunches.Mark(kind);
         }
     }
 
@@ -9382,8 +9640,93 @@ struct HipSearchExecutor::Impl {
             snapshotRunning.Reset();
             return false;
         }
+        processorRecords = 0u;
         UpdateResidentBytes();
         return true;
+    }
+
+    // The first of the snapshots from the processor (baselineStates): those
+    // that hold nothing but the car's state, because no tick up to there is
+    // judged, or only for the target's event, which comes later. What else a
+    // record has is the candidate's own and made when it begins. The last two
+    // are left to RecordSnapshots.
+    void TakeBaselineStates(
+            const std::function<bool(const std::vector<std::uint32_t> &,
+                                     std::vector<HipCandidateState> *)> &states) {
+        processorRecords = 0u;
+        static const bool wanted = [] {
+            const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PROCESSOR_SNAPSHOTS");
+            return said == nullptr || std::atoi(said) != 0;
+        }();
+        if (!wanted || !states || Scripted() ||
+            configuration.evaluator.conditionWindowCount != 0u ||
+            !ReserveSnapshots()) {
+            return;
+        }
+        const std::uint32_t records = lastStartTick / snapshotInterval + 1u;
+        const bool event =
+                configuration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ||
+                configuration.evaluator.kind == HipSearchEvaluatorKind::CheckpointEvent;
+        std::int64_t until = configuration.evaluationStartTimeMs;
+        if (event && configuration.incumbent) {
+            until = std::max(until, static_cast<std::int64_t>(configuration.incumbent->timeMs) -
+                                            static_cast<std::int64_t>(configuration.tickDurationMs));
+        } else if (configuration.evaluator.kind == HipSearchEvaluatorKind::FinishTime) {
+            // (a search's first baseline: the states themselves say how long the race goes on, below)
+            until = std::numeric_limits<std::int64_t>::max();
+        }
+        const auto timeAfter = [&](std::uint32_t ticks) {
+            return configuration.branchTimeMs +
+                    static_cast<std::int64_t>(ticks) * configuration.tickDurationMs;
+        };
+        std::vector<std::uint32_t> after;
+        for (std::uint32_t record = 1u; record + 1u < records &&
+             timeAfter(record * snapshotInterval) < until; ++record) {
+            after.push_back(record * snapshotInterval);
+        }
+        std::vector<HipCandidateState> found;
+        if (after.size() < 2u || !states(after, &found)) return;
+        std::size_t count = 0u;
+        while (count < std::min(found.size(), after.size()) &&
+               !found[count].race.progress.raceCompleted &&
+               !found[count].race.progress.raceGivenUp) {
+            ++count;
+        }
+        if (count == 0u) return;
+        const std::size_t recordWords = SimulationRecordWords();
+        std::vector<std::uint32_t> words(count * recordWords, 0u);
+        for (std::size_t index = 0u; index < count; ++index) {
+            std::uint32_t *const record = words.data() + index * recordWords;
+            std::uint32_t at = 1u;   // (TransferSimulationLoop's order)
+            const auto put = [&](const auto &value) {
+                std::memcpy(record + at, &value, sizeof(value));
+                at += ResumeWords<std::decay_t<decltype(value)>>();
+            };
+            put(after[index]);
+            put(static_cast<const HipCandidatePhysicsState &>(found[index]));
+            at += ResumeWords<CandidateInputCursor>() + ResumeWords<HipSearchInputEvent>() +
+                    ResumeWords<DeviceControlState>();
+            put(DeviceSample{});
+            put(experimental::VelocityHold{});
+            const std::int64_t judged =
+                    (timeAfter(after[index]) - configuration.evaluationStartTimeMs) /
+                            configuration.tickDurationMs + 1;
+            put(timeAfter(after[index]) < configuration.evaluationStartTimeMs
+                        ? 0u : static_cast<std::uint32_t>(
+                                       std::min<std::int64_t>(judged, after[index])));
+            put((configuration.evaluator.conditionWindowsMetBefore & 0xffffu) << 8u);
+            if (SimulatesStunts()) {
+                put(found[index].stunts);
+                put(found[index].stuntEvents.count);
+            }
+        }
+        if (hipMemcpy(snapshotWords.Get() + recordWords, words.data(),
+                       words.size() * sizeof(words[0]),
+                       hipMemcpyHostToDevice) != hipSuccess) {
+            static_cast<void>(hipGetLastError());
+            return;
+        }
+        processorRecords = static_cast<std::uint32_t>(count);
     }
 
     // Runs the baseline in slices of the snapshots' interval that each leave
@@ -9397,11 +9740,22 @@ struct HipSearchExecutor::Impl {
         limits.ticks = snapshotInterval;
         hipError_t error = hipMemsetAsync(
                 snapshotRunning.Get(), 0, snapshotRunning.Bytes());
-        for (std::uint32_t record = 1u;
+        const std::uint32_t first = processorRecords + 1u;
+        if (first != 1u && error == hipSuccess) {
+            // The run goes on from the last one that the processor made, as
+            // a candidate that begins there.
+            error = hipMemsetAsync(snapshotRunning.Get() + 1u, 1,
+                                    processorRecords * sizeof(std::uint32_t));
+            if (error == hipSuccess) error = hipMemsetAsync(startTicks.Get(), 0x7f, sizeof(std::uint32_t));
+            if (error == hipSuccess) error = hipMemsetAsync(laneOrder.Get(), 0, sizeof(std::uint32_t));
+            launch.snapshots = Snapshots();
+            launch.snapshots.count = first;
+        }
+        for (std::uint32_t record = first;
              record <= records && error == hipSuccess; ++record) {
             launch.resumeWords =
                     snapshotWords.Get() + (record % records) * recordWords;
-            if (record != 1u) {
+            if (record != first) {
                 error = hipMemcpyAsync(
                         launch.resumeWords,
                         snapshotWords.Get() + (record - 1u) * recordWords,
@@ -9409,9 +9763,10 @@ struct HipSearchExecutor::Impl {
                         hipMemcpyDeviceToDevice);
             }
             if (error == hipSuccess && record != records) {
-                error = LaunchSimulation(launch, record != 1u, limits,
+                error = LaunchSimulation(launch, record != first, limits,
                                          snapshotRunning.Get() + record);
             }
+            launch.snapshots = BaselineSnapshots{};
         }
         return error;
     }
@@ -9474,6 +9829,14 @@ struct HipSearchExecutor::Impl {
     HipSearchBatchExecution RunBatch(
             std::uint64_t firstCandidateId, std::uint32_t candidateCount,
             const std::function<bool()> &cancellationRequested) {
+        if ((batchBuffersLost || coreLater != nullptr) && !Mend(cancellationRequested)) {
+            HipSearchBatchExecution result;
+            result.status = HipSearchStatus::CapacityExceeded;
+            result.firstCandidateId = firstCandidateId;
+            result.candidateCount = candidateCount;
+            result.diagnostic = "HIP search device allocation failed: the batch's buffers have no room any more";
+            return result;
+        }
         if (candidateCount == 0u || candidateCount > askedBatchSize || !RunsAhead()) {
             ahead.Drop();
             return ExecuteFilled(firstCandidateId, candidateCount, false, cancellationRequested, candidateCount);
@@ -9705,6 +10068,11 @@ struct HipSearchExecutor::Impl {
         result.residentDeviceBytes = AskedBytes();
         result.bytesPerCandidate = bytesPerCandidate;
         result.bytesPerLane = LaneBytes(collisionShapeCount);
+        const std::uint64_t held = BatchBytes(configuration.maximumBatchSize), fixed = residentBytes > held ? residentBytes - held : 0u;
+        for (std::size_t k = 0u; k < result.sessionBytes.size(); ++k) result.sessionBytes[k] = fixed + BatchBytes(1u << k);
+#if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
+        if (coreMap.Get() != nullptr) result.releasableBytes = coreMap.Get()->Bytes();
+#endif
         result.lanes = ScratchLanes(askedBatchSize);
         result.mostLanes = ScratchLanes(UINT32_MAX);
 
@@ -9712,6 +10080,7 @@ struct HipSearchExecutor::Impl {
                 &simulationKernelMetrics;
         result.evaluationCurrentTimeSeconds = currentTimeSeconds;
         SlicedLaunch simulationSlices;
+        simulationSlices.mostStalls = 4u * timelineTickCount + 1000u;
         // The batch's answer where nothing in it improves on the best, from
         // the slots' facts alone: nothing runs for it.
         const auto unchanged = [&]() {
@@ -9843,7 +10212,7 @@ struct HipSearchExecutor::Impl {
             return result;
         }
         hipEventRecord(simulationFinished.Get());
-        inputLaunches.Mark(false);
+        inputLaunches.Mark(0u);
 #if FOREVERVALIDATOR_SEARCH_CORE
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
@@ -9936,10 +10305,10 @@ struct HipSearchExecutor::Impl {
                         cancellation.Get(),
                         slotCount,
                         first,
-                        first + std::min(InputsAtOnce(), slotCount - first),
+                        first + std::min(InputsAtOnce(FinishPieces), slotCount - first),
                         poolTaken.Get(),
                         ScriptLaunch());
-                });
+                }, FinishPieces);
             };
             const auto launchForShapes = [&](auto withScripts) {
                 if (eightOrderedEllipsoids) {
@@ -10022,6 +10391,7 @@ struct HipSearchExecutor::Impl {
                     hipEventElapsedTime(&milliseconds, simulationFinished.Get(), finishRefined.Get());
                     result.finishRefinementKernelMilliseconds = milliseconds;
                     simulationSlices.Finish();
+                    MeasurePieces();
                     result.simulationLaunches = simulationSlices.Launches();
                     result.longestLaunchMilliseconds = std::max(inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds());
                     return result;
@@ -10049,7 +10419,7 @@ struct HipSearchExecutor::Impl {
             error = hipGetLastError();
         } else if (configuration.evaluator.kind ==
             HipSearchEvaluatorKind::Scripted) {
-            SelectScriptedWinnerKernel<<<1u, 1u>>>(
+            SelectScriptedWinnerKernel<<<1u, DominanceChunk>>>(
                     candidateBestSamples.Get() + firstSlot, candidateCount,
                     batchTally.Get(), reducedBest.Get());
             error = hipGetLastError();
@@ -10072,6 +10442,7 @@ struct HipSearchExecutor::Impl {
         }
         hipEventRecord(winnerReduced.Get());
         SlicedLaunch captureSlices;
+        captureSlices.mostStalls = 4u * timelineTickCount + 1000u;
         if (configuration.captureBestState || !configuration.scoringReadFields.empty()) {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
@@ -10249,6 +10620,7 @@ struct HipSearchExecutor::Impl {
         result.finalizationKernelMilliseconds = milliseconds;
         simulationSlices.Finish();
         captureSlices.Finish();
+        if (fresh) MeasurePieces();
         result.simulationLaunches =
                 Sliced() ? simulationSlices.Launches() : 1u;
         result.longestLaunchMilliseconds = std::max(
@@ -10917,6 +11289,13 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                 ? CompactOutputEditCapacity(
                           preparedConfiguration)
                 : 0u;
+        // (what the passes can change at the most; each edit is one event's)
+        impl->sparseEditCapacity = impl->sparseMutationPipeline
+                ? SparseEditCapacity(preparedConfiguration)
+                : 0u;
+        impl->narrowReferences = impl->sparseMutationPipeline &&
+                sparse_events::NarrowFits(preparedConfiguration.maximumEventCount, impl->sparseEditCapacity);
+        impl->ShareMaking(preparedConfiguration.maximumEventCount);
         impl->eraseCapacity = impl->compactEditPipeline
                 ? static_cast<std::uint32_t>(
                           preparedConfiguration.baselineInputs.size())
@@ -11054,7 +11433,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         }
         const std::size_t eventSlots =
                 static_cast<std::size_t>(candidateEvents);
-        const std::size_t scratchSlots = static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
+        const std::size_t scratchSlots = static_cast<std::size_t>(impl->GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
         const std::size_t winnerSampleSlots =
                 static_cast<std::size_t>(winnerSampleCount);
         // (the counts above are those of a lane for every candidate)
@@ -11088,7 +11467,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                 lanes * hip::collision::SurfaceHitCapacity;
         const std::size_t meshRangeSlots = surfaceHitSlots;
         const std::size_t meshCellSlots =
-                lanes * hip::collision::NearCellStorageWords;
+                lanes * impl->MeshCellWords();
         const std::size_t compactValueSlots =
                 impl->compactRandomSteeringPipeline
                 ? candidates * impl->compactInputCount
@@ -11169,17 +11548,17 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->passBaselineEvents.Allocate(
                     impl->needsPassBaselineEvents ? eventSlots : 0u) ||
             !impl->eligibleIndices.Allocate(
-                    impl->needsEligibleIndices ? eventSlots : 0u) ||
+                    !impl->needsEligibleIndices ? 0u : impl->sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !impl->sharedEligibleIndices.Allocate(
                     sharedEligibleIndices.size()) ||
             !impl->sparseReferences.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? sparse_events::ReferenceWords(eventSlots, impl->narrowReferences) : 0u) ||
             !impl->sparseSnapshotReferences.Allocate(
-                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
+                    impl->sparseMutationPipeline ? sparse_events::ReferenceWords(scratchSlots, impl->narrowReferences) : 0u) ||
             !impl->sparseEdits.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? candidates * impl->sparseEditCapacity : 0u) ||
             !impl->sparseScratchEdits.Allocate(
-                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
+                    impl->sparseMutationPipeline ? static_cast<std::size_t>(impl->GenerationWorkers(preparedConfiguration.maximumBatchSize)) * impl->sparseEditCapacity : 0u) ||
             !impl->editBacking.Allocate(
                     impl->editStorageAliasesTemporary
                             ? 0u
@@ -11422,6 +11801,8 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         }
 
         impl->lastStartTick = impl->LastStartTick();
+        impl->TakeBaselineStates(preparedConfiguration.baselineStates);
+        impl->configuration.baselineStates = nullptr;
         impl->UpdateResidentBytes();
         if (diagnostic != nullptr) {
             diagnostic->clear();

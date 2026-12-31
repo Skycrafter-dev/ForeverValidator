@@ -3,6 +3,7 @@
 #ifndef FOREVERVALIDATOR_HIP_SEARCH_EXECUTOR_H
 #define FOREVERVALIDATOR_HIP_SEARCH_EXECUTOR_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -425,6 +426,12 @@ struct HipSearchExecutorConfiguration {
     double launchMilliseconds = 0.0;
     // For tests: every launch runs the candidates this many ticks instead.
     std::uint32_t launchTicksForTesting = 0u;
+    // The baseline's states after so many ticks from the branch (rising),
+    // driven by the processor: a card takes a hundred times as long for one
+    // car. Fewer than asked for: the rest is not known. False, or not set:
+    // none. Only called while the executor is made.
+    std::function<bool(const std::vector<std::uint32_t> &,
+                       std::vector<HipCandidateState> *)> baselineStates;
     bool orderedAdmission = false;
     // Approximate physics: 0, or a new baseline comes only before a candidate
     // whose ID is a multiple of this.
@@ -529,6 +536,13 @@ struct HipSearchBatchExecution {
     // but no more than mostLanes (those the GPU runs at once).
     std::uint64_t bytesPerCandidate = 0u;
     std::uint64_t bytesPerLane = 0u;
+    // Device memory beside the session's own (a table of the map) that it gives
+    // up when its batch grows and finds too little.
+    std::uint64_t releasableBytes = 0u;
+    // What the session holds on the card with a capacity of 1, 2, 4 ...
+    // candidates (0: not told). It grows in place: only the difference is
+    // needed, where both do not fit.
+    std::array<std::uint64_t, 24> sessionBytes{};
     std::uint32_t lanes = 0u;
     std::uint32_t mostLanes = 0u;
 };

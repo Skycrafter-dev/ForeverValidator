@@ -1146,6 +1146,13 @@ struct PhysicsSandboxCudaSearchMetrics {
     // candidates (in whole blocks), but no more than mostLanes.
     std::uint64_t bytesPerCandidate = 0u;
     std::uint64_t bytesPerLane = 0u;
+    // Device memory beside the session's own (a table of the map) that it gives
+    // up when its batch grows and finds too little.
+    std::uint64_t releasableBytes = 0u;
+    // What the session holds on the card with a capacity of 1, 2, 4 ...
+    // candidates (0: not told). It grows in place: only the difference is
+    // needed, where both do not fit.
+    std::array<std::uint64_t, 24> sessionBytes{};
     std::uint32_t lanes = 0u;
     std::uint32_t mostLanes = 0u;
     // Twin CPU search only (zero on GPU backends): thread-summed host time
