@@ -4181,7 +4181,7 @@ struct CheckpointProgressBefore {
 
 __device__ __forceinline__ bool ConfiguredSlotPassed(const CudaSearchEvaluatorConfiguration &evaluator, const CudaCheckpointSlots &passed) {
     return (evaluator.kind == CudaSearchEvaluatorKind::CheckpointEvent || evaluator.kind == CudaSearchEvaluatorKind::Distance) && evaluator.values[3] >= 0.0 &&
-           SlotPassed(passed, static_cast<std::uint32_t>(evaluator.values[3]));
+           distance_target::SlotPassed(passed, static_cast<std::uint32_t>(evaluator.values[3]));
 }
 
 __device__ std::uint32_t CheckpointSlotOfBlock(
@@ -4268,14 +4268,14 @@ __device__ bool CheckpointEventAccepted(
         count = countA;
         // (a lap that ended has passed them all)
         passed = !before.slot && slot < required &&
-                (finishes != 0u || SlotPassed(state.race.checkpointSlotsPassed, slot));
+                (finishes != 0u || distance_target::SlotPassed(state.race.checkpointSlotsPassed, slot));
     } else if (countB != 0u && lap == lapA + 1u && ordinal < countB) {
         index = static_cast<std::uint64_t>(before.events) + countA + 2u +
                 ordinal;
         lastCheckpoint = ordinal + 1u == countB;
         place = ordinal;
         count = countB;
-        passed = slot < required && SlotPassed(state.race.checkpointSlotsPassed, slot);
+        passed = slot < required && distance_target::SlotPassed(state.race.checkpointSlotsPassed, slot);
     } else {
         return false;
     }
