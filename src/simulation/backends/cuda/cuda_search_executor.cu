@@ -9644,6 +9644,9 @@ struct CudaSearchExecutor::Impl {
         if (event && configuration.incumbent) {
             until = std::max(until, static_cast<std::int64_t>(configuration.incumbent->timeMs) -
                                             static_cast<std::int64_t>(configuration.tickDurationMs));
+        } else if (configuration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime) {
+            // (a search's first baseline: the states themselves say how long the race goes on, below)
+            until = std::numeric_limits<std::int64_t>::max();
         }
         const auto timeAfter = [&](std::uint32_t ticks) {
             return configuration.branchTimeMs +
