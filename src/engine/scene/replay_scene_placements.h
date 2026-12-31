@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <variant>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -216,9 +217,13 @@ private:
     std::vector<ReplaySceneBlockPlacement> dedicatedCollisionPlacements_;
     std::vector<ReplayScenePylonPlacement> pylonPlacements_;
     std::vector<ReplaySceneInstallation> installationStream_;
-    // Every mobil that ever came in. One that never did needs no look through
-    // the stream, which has tens of thousands of entries on a large map.
-    std::unordered_set<const CSceneMobil *> knownMobils_;
+    void AppendToStream(ReplaySceneInstallation installation,
+                        const std::unordered_set<const CSceneMobil *> &mobils);
+
+    // Where in the stream each mobil came in, first to last: the stream has
+    // tens of thousands of entries on a large map.
+    std::unordered_map<const CSceneMobil *, std::vector<std::size_t>>
+            installationsOfMobil_;
     std::vector<ReplaySceneLogicalStartPlacement>
             retainedLogicalStartPlacements_;
     ReplaySceneInstallationOrdinal nextInstallationOrdinal_ = 0u;
