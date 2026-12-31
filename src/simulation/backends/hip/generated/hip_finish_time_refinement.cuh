@@ -13,6 +13,12 @@
 
 namespace forevervalidator::simulation::hip::finish {
 
+// Room for a car, empty.
+union KeptCar {
+    __device__ KeptCar() {}
+    HipCandidatePhysicsState car;
+};
+
 struct Refinement {
     bool present = false;
     bool failed = false;
@@ -226,6 +232,7 @@ __device__ inline physics::Status StepAndRefine(
         const HipControlTick &tick,
         Scratch &scratch,
         Refinement &output,
+        HipCandidatePhysicsState &preSubstep,   // (for the car as a substep begins)
         std::uint64_t targetResolutionNs = 1u,
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
@@ -284,7 +291,7 @@ __device__ inline physics::Status StepAndRefine(
                     ? exact::Divide(
                               dt, exact::FromUnsignedInteger(substeps))
                     : remaining;
-            const HipCandidatePhysicsState preSubstep = candidate;
+            preSubstep = candidate;
             if constexpr (Scripts::Runs) scripts.Keep();
             const bool wasFinished =
                     preSubstep.race.progress.raceCompleted;

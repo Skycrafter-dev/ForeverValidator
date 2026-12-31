@@ -220,6 +220,7 @@ __global__ void RefineFinishTimesKernel(
             static_cast<const CudaPackedStaticConfigurationHeader *>(
                     configurationData);
     CudaCandidateState &state = states[candidate];
+    cuda::finish::KeptCar kept;
     const DeviceTimelineDescriptor descriptor = descriptors[candidate];
     auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
             static_cast<CudaCandidatePhysicsState &>(state),
@@ -260,7 +261,8 @@ __global__ void RefineFinishTimesKernel(
                 scene,
                 cuda::race_scripts::CarConfiguration(
                         configuration, state, scripts),
-                state, tick, scratch[candidate], outputs[candidate], 1u,
+                state, tick, scratch[candidate], outputs[candidate],
+                kept.car, 1u,
                 ~std::uint64_t{0}, scripts);
         if (status != cuda::physics::Status::Success) {
             outputs[candidate].failed = true;

@@ -8,7 +8,6 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
-#include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/search_angle.h>
@@ -73,7 +72,6 @@
 #if !defined(FOREVERVALIDATOR_CORE_CARS)
 #define FOREVERVALIDATOR_CORE_CARS (1u << 17u)
 #endif
-#include "simulation/backends/hip/generated/core/core_way.h"
 #include "simulation/backends/hip/generated/core/hip_core_kernel.h"
 #include "simulation/backends/hip/generated/core/hip_core_tick.cuh"
 #if !defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS) && !defined(FOREVERVALIDATOR_HIP_CORE_KERNEL)
@@ -627,8 +625,9 @@ public:
     double LongestMilliseconds() const { return longest_; }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
-    // Asked with each slice that is over, in their order: its slot, whether it ran to its time limit, its milliseconds.
-    std::function<void(std::uint32_t, bool, double)> measured;
+    // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
+    // a kernel that never gets further must not hold the search for ever.
+    std::uint32_t mostStalls = UINT32_MAX;
     // For measurements (FOREVERVALIDATOR_CORE_SAYS=2): each slice's milliseconds, and how many attempts it left.
     static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
     const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
@@ -695,8 +694,11 @@ private:
         if (error != hipSuccess) {
             return error;
         }
+        const std::uint32_t before = lastRunning_;
         lastRunning_ = runningHost_[slice.slot];
         const bool ranOut = lastRunning_ != 0u;
+        stalls_ = lastRunning_ == before ? stalls_ + 1u : 0u;
+        if (ranOut && stalls_ >= mostStalls) return hipErrorUnknown;
         if (!ranOut) {
             over_ = true;
         }
@@ -712,7 +714,6 @@ private:
                                  slice.finished.Get()) == hipSuccess) {
             longest_ = std::max(longest_, static_cast<double>(milliseconds));
             if (Traces()) trace_.push_back({milliseconds, lastRunning_});
-            if (measured) measured(slice.slot, timed, milliseconds);
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
@@ -735,6 +736,7 @@ private:
     std::uint32_t queued_ = 0u;
     std::uint32_t launches_ = 0u;
     std::uint32_t lastRunning_ = 0u;
+    std::uint32_t stalls_ = 0u;
     double longest_ = 0.0;
     bool cancelled_ = false;
     bool over_ = false;
@@ -3707,60 +3709,6 @@ __device__ DeviceSample EvaluateState(
     return result;
 }
 
-// What an attempt keeps of the Gates target from tick to tick lies where the
-// held velocity's window does (no search has both): gate_entry::State, then
-// the car's rotation before the tick (x y z w).
-static_assert(sizeof(experimental::gate_entry::State) == 16u &&
-              sizeof(experimental::VelocityHold::scores) >= 32u);
-
-// Before every tick's step.
-__device__ __forceinline__ void KeepRotationForGates(
-        const GmQuat &rotation, experimental::VelocityHold &kept) {
-    const float before[4] = {rotation.x, rotation.y, rotation.z, rotation.w};
-    memcpy(kept.scores + 2, before, sizeof before);
-}
-
-// The Gates target on a tick that the conditions accept; *over: no later tick
-// can give a better sample.
-__device__ __noinline__ DeviceSample EvaluateGates(
-        const HipSearchEvaluatorConfiguration &evaluator,
-        const HipCandidatePhysicsState &state,
-        const GmVec3 &previousPosition,
-        const GmVec3 &previousVelocity,
-        double previousTimeMs,
-        double currentTimeMs,
-        bool raceCompleted,
-        experimental::VelocityHold &kept,
-        bool *over) {
-    namespace gates = experimental::gate_entry;
-    const gates::Settings settings{
-            reinterpret_cast<const gates::Gate *>(evaluator.customVolumeVertices),
-            evaluator.customVolumeVertexCount,
-            (evaluator.optionFlags & 1u) != 0u,
-            evaluator.values[0], evaluator.values[1]};
-    gates::Car before{previousTimeMs,
-                      previousPosition.x, previousPosition.y, previousPosition.z,
-                      {previousVelocity.x, previousVelocity.y, previousVelocity.z}};
-    memcpy(before.rotation, kept.scores + 2, sizeof before.rotation);
-    const auto &body = state.body.current;
-    gates::Car here{currentTimeMs,
-                    body.position.x, body.position.y, body.position.z,
-                    {body.linearSpeed.x, body.linearSpeed.y, body.linearSpeed.z},
-                    {body.rotationQuat.x, body.rotationQuat.y,
-                     body.rotationQuat.z, body.rotationQuat.w}};
-    for (std::uint32_t wheel = 0u; wheel < hip::facts::WheelCount(state.vehicle) && wheel < 4u; ++wheel) {
-        here.wheels += state.vehicle.wheels.values[wheel].realTime.contactPresent ? 1u : 0u;
-    }
-    gates::State progress;
-    memcpy(&progress, kept.scores, sizeof progress);
-    DeviceSample result;
-    result.valid = gates::Observe(settings, before, here, raceCompleted,
-                                  progress, result.score, result.timeMs);
-    memcpy(kept.scores, &progress, sizeof progress);
-    *over = progress.complete != 0u;
-    return result;
-}
-
 // The baseline's tick loop (TransferSimulationLoop's record) every
 // `interval` ticks from the branch, one after the other: a candidate begins
 // at the last one before its first change. And the slot each lane runs:
@@ -3916,10 +3864,6 @@ __device__ double LastImprovingTimeMs(
     case HipSearchEvaluatorKind::Distance:
         // (from 1e12 on: the target not reached)
         return incumbent.score < 1e12 ? incumbent.score : INFINITY;
-    case HipSearchEvaluatorKind::GateEntry:
-        // (above: the last gate not passed)
-        return incumbent.score < experimental::gate_entry::kMissScoreBase
-                ? incumbent.timeMs : INFINITY;
     case HipSearchEvaluatorKind::VolumeEntry:
     case HipSearchEvaluatorKind::CustomVolumeEntry:
         // (the tick after may enter at the very time this one ended)
@@ -5577,6 +5521,32 @@ union SearchStateStorage {
     State value;
 };
 
+// The lanes' cars, behind their mesh cells: on the stack one would be 4 KB of
+// every thread that the card can hold, whatever the batch (250 MB on an
+// RTX 5060). A map with scripts has them there: it is this kernel's alone.
+constexpr std::size_t StateScratchWords =
+        (sizeof(HipSearchStuntState) + 7u) / 8u * 2u;
+struct NoSearchStateStorage {};
+template <typename State, bool Scripted>
+using OwnStateStorage = std::conditional_t<
+        Scripted, SearchStateStorage<State>, NoSearchStateStorage>;
+template <typename State, bool Scripted>
+__device__ State &StateOf(OwnStateStorage<State, Scripted> &own,
+                          std::uint32_t *meshCellScratch,
+                          std::uint32_t scratchStride, std::uint32_t worker) {
+    if constexpr (Scripted) {
+        return own.value;
+    } else {
+        static_assert(sizeof(State) <= StateScratchWords * 4u &&
+                      alignof(State) <= 8u);
+        return *reinterpret_cast<State *>(
+                meshCellScratch +
+                static_cast<std::size_t>(scratchStride) *
+                        hip::collision::NearCellStorageWords +
+                worker * StateScratchWords);
+    }
+}
+
 // (into its place: a copy on the way is 4 KB more of every thread's stack, and the driver keeps a stack for all that the card can hold)
 template <typename State, bool SimulateStunts>
 __device__ void LoadSearchState(
@@ -5895,8 +5865,9 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         return false;
     }
 
-    SearchStateStorage<State> stateStorage;
-    State &state = stateStorage.value;
+    OwnStateStorage<State, Scripted> stateStorage;
+    State &state = StateOf<State, Scripted>(
+            stateStorage, meshCellScratch, scratchStride, worker);
     // (0: the branch itself)
     const std::uint32_t snapshot =
             resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
@@ -6065,9 +6036,6 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         }
         const GmVec3 previousPosition = state.body.current.position;
         const GmVec3 previousVelocity = state.body.current.linearSpeed;
-        if (configuredEvaluator.kind == HipSearchEvaluatorKind::GateEntry) {
-            KeepRotationForGates(state.body.current.rotationQuat, velocityHold);
-        }
         // the values the programs read as this tick's previous one
         double previousValues[HipSearchMaximumPreviousValues];
         ReadPreviousValues(configuredEvaluator, state, previousValues);
@@ -6344,15 +6312,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         if constexpr (SimulateStunts) {
             stuntsScore = state.stunts.stuntsScore;
         }
-        DeviceSample sample =
-                configuredEvaluator.kind == HipSearchEvaluatorKind::GateEntry
-                ? EvaluateGates(
-                          configuredEvaluator, state, previousPosition, previousVelocity,
-                          static_cast<double>(publicTime - tickDurationMs),
-                          static_cast<double>(publicTime),
-                          state.race.progress.raceCompleted, velocityHold,
-                          &evaluatorReported)
-                : EvaluateState(
+        DeviceSample sample = EvaluateState(
                 configuredEvaluator, state, previousPosition, previousVelocity,
                 static_cast<double>(publicTime - tickDurationMs),
                 static_cast<double>(publicTime),
@@ -6380,8 +6340,6 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         ++evaluationIndex;
         if (evaluatorReported &&
             (configuredEvaluator.kind ==
-                     HipSearchEvaluatorKind::GateEntry ||
-             configuredEvaluator.kind ==
                      HipSearchEvaluatorKind::VolumeEntry ||
              configuredEvaluator.kind ==
                      HipSearchEvaluatorKind::CustomVolumeEntry ||
@@ -6525,7 +6483,7 @@ __global__ void RefineSearchFinishTimesKernel(
         std::uint32_t eventCapacity,
         DeviceSample *candidateBestSamples,
         hip::finish::Refinement *finishRefinements,
-        const HipCandidatePhysicsState *finishCheckpointStates,
+        HipCandidatePhysicsState *finishCheckpointStates,
         const std::uint32_t *finishCheckpointTicks,
         const HipSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
@@ -6608,11 +6566,19 @@ __global__ void RefineSearchFinishTimesKernel(
     HipSearchInputEvent nextEvent{};
     bool hasNextEvent =
             eventCount != 0u && inputCursor.Next(&nextEvent);
-    SearchStateStorage<State> stateStorage;
-    State &state = stateStorage.value;
+    OwnStateStorage<State, Scripted> stateStorage;
+    State &state = StateOf<State, Scripted>(
+            stateStorage, meshCellScratch, scratchStride, worker);
     LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
+    // (a finish search has the records' place for it: read by then)
+    std::conditional_t<Scripted, hip::finish::KeptCar, NoSearchStateStorage>
+            ownKept;
+    HipCandidatePhysicsState &kept = [&]() -> HipCandidatePhysicsState & {
+        if constexpr (Scripted) return ownKept.car;
+        else return finishCheckpointStates[slot];
+    }();
     hip::collision::HipCollisionSearchScratch candidateScratch{
             0u,
             0u,
@@ -6794,6 +6760,7 @@ __global__ void RefineSearchFinishTimesKernel(
                         hip::race_scripts::CarConfiguration(
                                 configurationData, state, scripts),
                         state, tick, candidateScratch, refinement,
+                        kept,
                         1u,
                         incumbentUpperNs, scripts);
         if (answered(physicsStatus)) return;
@@ -7607,20 +7574,6 @@ struct HipSearchExecutor::Impl {
     std::unique_ptr<CoreMapSource> coreMapSource;
     CoreMapUse coreMap;
     std::uint32_t coreLaunches = 0u;   // of the batch at hand
-    // Lists or table, by what the launches have driven in their time (core/core_way.h): a slot of each slice, and what the batch had driven when the last one was over.
-    std::shared_ptr<hip::CoreWay> coreWay;
-    PinnedWords coreDriven;
-    struct CoreSlice { bool byTable = false, first = false; };
-    std::array<CoreSlice, SlicedLaunch::kSlots> coreSlices{};
-    std::uint32_t coreDrivenBefore = 0u;
-    // (for tests, which want the table from the first launch on)
-    static bool AlwaysByTable() { static const bool always = std::getenv("FOREVERVALIDATOR_CORE_MAP_ALWAYS") != nullptr || std::getenv("FOREVERVALIDATOR_CORE_MAP_LEAST") != nullptr; return always; }
-    void CoreSliceOver(std::uint32_t slot, bool whole, double milliseconds) {
-        if (coreWay == nullptr) return;
-        const std::uint32_t before = coreSlices[slot].first ? 0u : coreDrivenBefore, now = coreDriven.Get()[slot];
-        coreDrivenBefore = now;
-        coreWay->Over(coreSlices[slot].byTable, whole, now > before ? now - before : 0u, milliseconds);
-    }
 #endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
@@ -7677,7 +7630,7 @@ struct HipSearchExecutor::Impl {
         }
         coreScripted = Scripted();
         const bool judged = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
-                programs.kind == HipSearchEvaluatorKind::Scripted || programs.kind == HipSearchEvaluatorKind::GateEntry || TemporalWords() != 0u;
+                programs.kind == HipSearchEvaluatorKind::Scripted || TemporalWords() != 0u;
         coreRich = judged || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u || packed.blockClock != HipBlockClock::Still;
         coreWide = coreRich || !eightOrderedEllipsoids || !gearedDrive;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
@@ -7770,9 +7723,6 @@ struct HipSearchExecutor::Impl {
         MixCore(its, &coreConstants->car, sizeof coreConstants->car);
         key.car = its[0] ^ its[1];
         coreMapSource.reset(new CoreMapSource{made, key});
-        if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
-        coreWay = hip::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u), key.scene[0], key.scene[1], key.car,
-                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}});
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -7786,11 +7736,11 @@ struct HipSearchExecutor::Impl {
         }
         return path;
     }
-    // The table is made or taken over before a batch, when the session's own memory is all there: before the first slice is measured, whose launch it would lengthen otherwise.
+    // The table is made or taken over at a session's first batch, when its own memory is all there: before the first slice is measured, whose launch it would lengthen otherwise.
     template <typename Cancelled>
     void MakeCoreMap(const Cancelled &cancelled) {
-        if (coreMapSource != nullptr && coreMap.Get() == nullptr && (coreWay == nullptr || coreWay->WantsTable())) {
-            const CoreMapSource *const source = coreMapSource.get();
+        if (coreMapSource != nullptr) {
+            const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
             const auto began = std::chrono::steady_clock::now();
             const std::vector<GmVec3> path = BaselinePath();
             coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->made->scene.data(), source->made->built, coreConstants->car, path); });
@@ -7798,12 +7748,11 @@ struct HipSearchExecutor::Impl {
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
                 std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);
             }
-            if (coreWay == nullptr) coreMapSource.reset();   // (asked for once)
-            else if (coreMap.Get() == nullptr) coreWay->Without();
         }
     }
     // The table for a launch, with the blocks that cars have asked for.
     void PrepareCoreMap(nearlist::MapTable &to) {
+        MakeCoreMap([] { return false; });   // (made already)
         if (coreMap.Get() == nullptr) return;
         if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(hipGetLastError()); return; }
         to = coreMap.Get()->Table();
@@ -7979,8 +7928,14 @@ struct HipSearchExecutor::Impl {
         bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
 
+    // (its mesh cells, and its car where that is not on the stack)
+    std::size_t MeshCellWords() const {
+        return hip::collision::NearCellStorageWords +
+                (Scripted() ? 0u : StateScratchWords);
+    }
+
     // The scratch memory of one lane; a lane alone holds a whole tile's.
-    static std::uint64_t LaneBytes(std::uint32_t shapes) {
+    std::uint64_t LaneBytes(std::uint32_t shapes) const {
         using namespace hip::collision;
         const std::uint64_t tiled =
                 static_cast<std::uint64_t>(sizeof(HipCollisionSearchTile)) *
@@ -7992,7 +7947,7 @@ struct HipSearchExecutor::Impl {
                 static_cast<std::uint64_t>(SurfaceHitCapacity) *
                         (sizeof(HipCollisionSurfaceHit) +
                          sizeof(HipCollisionMeshRange)) +
-                static_cast<std::uint64_t>(NearCellStorageWords) *
+                static_cast<std::uint64_t>(MeshCellWords()) *
                         sizeof(std::uint32_t) +
                 static_cast<std::uint64_t>(CollisionCapacity) *
                         sizeof(std::uint16_t);
@@ -8568,7 +8523,7 @@ struct HipSearchExecutor::Impl {
                 surfaceHitSlots64;
         const std::uint64_t meshCellSlots64 =
                 static_cast<std::uint64_t>(lanes) *
-                hip::collision::NearCellStorageWords;
+                MeshCellWords();
         if (eventSlots64 >
                     std::numeric_limits<std::size_t>::max() ||
             compactValueSlots64 >
@@ -9206,14 +9161,7 @@ struct HipSearchExecutor::Impl {
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
 #if FOREVERVALIDATOR_CORE_MAP
-        if (coreWay != nullptr && !resumed) coreWay->Begin();
-        // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
-        coreLaunches = resumed ? coreLaunches + 1u : 0u;
-        const bool wantsTable = coreMap.Get() != nullptr && (coreWay != nullptr ? coreWay->Next() : coreLaunches % 16u != 15u);
-        if (wantsTable) {
-            PrepareCoreMap(a.map);
-            if (coreWay != nullptr && a.map.bricks == nullptr) coreWay->Without();
-        }
+        PrepareCoreMap(a.map);
 #endif
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
@@ -9274,8 +9222,10 @@ struct HipSearchExecutor::Impl {
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
 #if FOREVERVALIDATOR_CORE_MAP
-        // (the launch after one that asked for many blocks goes by the lists: so many cars wait for them)
-        const bool byTable = a.map.bricks != nullptr && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
+        // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
+        coreLaunches = resumed ? coreLaunches + 1u : 0u;
+        // (and the one after a launch that asked for many blocks: so many cars wait for them)
+        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
 #else
         const bool byTable = false;
 #endif
@@ -9325,7 +9275,7 @@ struct HipSearchExecutor::Impl {
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(HipCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.more, a.candidateCount,
                     std::max(std::min(blocks * blockWarps, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes(),
-                    byTable && !CoreByPlace() ? coreSubsteps : 0.0f, 2u + offsetof(HipCandidatePhysicsState, body.current.linearSpeed) / 4u, 2u + offsetof(HipCandidatePhysicsState, body.current.angularSpeed) / 4u);
+                    a.map.bricks != nullptr && !CoreByPlace() ? coreSubsteps : 0.0f, 2u + offsetof(HipCandidatePhysicsState, body.current.linearSpeed) / 4u, 2u + offsetof(HipCandidatePhysicsState, body.current.angularSpeed) / 4u);
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
@@ -9352,13 +9302,7 @@ struct HipSearchExecutor::Impl {
         }
         if (error != hipSuccess) return error;
 #if FOREVERVALIDATOR_CORE_MAP
-        if (byTable) coreMap.Get()->Ask();
-        if (coreWay != nullptr) {
-            const std::uint32_t slot = static_cast<std::uint32_t>(running - sliceRunning.Get());
-            coreSlices[slot] = {byTable, !resumed};
-            error = hipMemcpyAsync(coreDriven.Get() + slot, a.whys + CoreDrove, sizeof(std::uint32_t), hipMemcpyDeviceToHost);
-            if (error != hipSuccess) return error;
-        }
+        if (coreMap.Get() != nullptr) coreMap.Get()->Ask();
 #endif
         launch.resumeWords = a.resumeWords;
         launch.pool.resumeStride = a.lanes;
@@ -10022,6 +9966,7 @@ struct HipSearchExecutor::Impl {
                 &simulationKernelMetrics;
         result.evaluationCurrentTimeSeconds = currentTimeSeconds;
         SlicedLaunch simulationSlices;
+        simulationSlices.mostStalls = 4u * timelineTickCount + 1000u;
         // The batch's answer where nothing in it improves on the best, from
         // the slots' facts alone: nothing runs for it.
         const auto unchanged = [&]() {
@@ -10135,13 +10080,7 @@ struct HipSearchExecutor::Impl {
         if (usesCore && pooled) simulationMostScale = 1.0;
 #endif
 #if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
-        if (usesCore && pooled) {
-            MakeCoreMap(cancelRequested);
-            if (coreWay != nullptr) {
-                if (coreMap.Get() != nullptr && !coreWay->WantsTable()) { hipDeviceSynchronize(); coreMap.Give(); }   // (another session may have it, or its memory)
-                simulationSlices.measured = [this](std::uint32_t slot, bool whole, double milliseconds) { CoreSliceOver(slot, whole, milliseconds); };
-            }
-        }
+        if (usesCore && pooled) MakeCoreMap(cancelRequested);
 #endif
         const hipError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
@@ -10173,7 +10112,6 @@ struct HipSearchExecutor::Impl {
                     std::fprintf(stderr, "\n");
                 }
 #if FOREVERVALIDATOR_CORE_MAP
-                if (coreWay != nullptr) std::fprintf(stderr, "the way to the contacts: %s, at the last decision the table was %.2f times as fast\n", coreWay->Name(), coreWay->Gain());
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
                     std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card), made anew %u times%s\n",
@@ -10390,6 +10328,7 @@ struct HipSearchExecutor::Impl {
         }
         hipEventRecord(winnerReduced.Get());
         SlicedLaunch captureSlices;
+        captureSlices.mostStalls = 4u * timelineTickCount + 1000u;
         if (configuration.captureBestState || !configuration.scoringReadFields.empty()) {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
@@ -11411,7 +11350,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                 lanes * hip::collision::SurfaceHitCapacity;
         const std::size_t meshRangeSlots = surfaceHitSlots;
         const std::size_t meshCellSlots =
-                lanes * hip::collision::NearCellStorageWords;
+                lanes * impl->MeshCellWords();
         const std::size_t compactValueSlots =
                 impl->compactRandomSteeringPipeline
                 ? candidates * impl->compactInputCount

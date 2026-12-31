@@ -143,20 +143,21 @@ __device__ __forceinline__ void CopyQuads(const std::uint32_t *from, std::uint32
 // (of a state's quads about half are wanted)
 constexpr std::uint32_t QuadsTogether = 2u * LoadsTogether;
 constexpr bool LoadedWith(std::uint32_t first, std::uint32_t quad) { return quad >= first && quad < first + QuadsTogether; }
+// What is under way goes through one 'quads' for all of a state: with one for every part they were 3 KB of the stack, which the driver
+// keeps for all threads that the card can hold (NVIDIA's compiler gives every local its own place).
+using CoreLoads = uint4[QuadsTogether];
 // Of a record the quads that are a car's own.
 template <std::uint32_t First>
-__device__ __forceinline__ void CopyOwnQuads(const std::uint32_t *from, std::uint32_t *to) {
-    uint4 quads[QuadsTogether];
+__device__ __forceinline__ void CopyOwnQuads(const std::uint32_t *from, std::uint32_t *to, CoreLoads &quads) {
 #define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) quads[(index) % QuadsTogether] = reinterpret_cast<const uint4 *>(from)[index];
 #include "simulation/backends/hip/generated/core/hip_core_words.inc"
 #define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = quads[(index) % QuadsTogether];
 #include "simulation/backends/hip/generated/core/hip_core_words.inc"
-    if constexpr (First + QuadsTogether < CoreStateQuads) CopyOwnQuads<First + QuadsTogether>(from, to);
+    if constexpr (First + QuadsTogether < CoreStateQuads) CopyOwnQuads<First + QuadsTogether>(from, to, quads);
 }
 // The members in the quads First, First + 1, ...
 template <std::uint32_t First>
-__device__ __forceinline__ void LoadCoreQuads(const std::uint32_t *its, const std::uint32_t *rest, HipCandidatePhysicsState &s) {
-    uint4 quads[QuadsTogether];
+__device__ __forceinline__ void LoadCoreQuads(const std::uint32_t *its, const std::uint32_t *rest, HipCandidatePhysicsState &s, CoreLoads &quads) {
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
 #define CORE_QUAD(index) if constexpr (LoadedWith(First, index)) quads[(index) % QuadsTogether] = reinterpret_cast<const uint4 *>(its)[index];
 #else
@@ -179,7 +180,7 @@ __device__ __forceinline__ void LoadCoreQuads(const std::uint32_t *its, const st
 #define CORE_NEED(offset, member) if constexpr (LoadedWith(First, (8u + offset) / 16u)) load(s.member, offset);
 #endif
 #include "simulation/backends/hip/generated/core/hip_core_words.inc"
-    if constexpr (First + QuadsTogether < CoreStateQuads) LoadCoreQuads<First + QuadsTogether>(its, rest, s);
+    if constexpr (First + QuadsTogether < CoreStateQuads) LoadCoreQuads<First + QuadsTogether>(its, rest, s, quads);
 }
 template <bool Saving>
 __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, HipCandidatePhysicsState &s, const std::uint32_t *rest = nullptr) {
@@ -219,7 +220,8 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, HipCandidatePh
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
         CoreFill(&s, sizeof s);
 #endif
-        LoadCoreQuads<0u>(its, rest, s);
+        CoreLoads quads;
+        LoadCoreQuads<0u>(its, rest, s, quads);
     }
 }
 
@@ -503,7 +505,7 @@ __device__ __noinline__ void GoOnFromFork(const CoreArguments a, std::uint32_t *
 
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
-__device__ __noinline__ bool BeginCoreCandidate(const CoreArguments a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
+__device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
     if (!ValidPackedInputs(a.scene, Constants().any.configuration) || a.branchState->schemaVersion != HipCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != hip::facts::WheelCount(a.branchState->vehicle)) {
         a.statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
@@ -536,7 +538,8 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments a, std::uint
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads there what is not the car's own shall be seen)
         CoreFill(to, 16u * CoreStateQuads);
 #endif
-        CopyOwnQuads<0u>(there, to);
+        CoreLoads quads;
+        CopyOwnQuads<0u>(there, to, quads);
     }
     to[1] = tickIndex;
     to[2u + offsetof(HipCandidatePhysicsState, candidateId) / 4u] = static_cast<std::uint32_t>(candidateId);
@@ -769,6 +772,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         return now(a.taken) < a.candidateCount || (HasForks(a) && now(a.more + 1u) < now(a.more));
     };
     // The batch's next attempt, into this lane's record.
+    const CoreArguments passed = a;   // (once on the stack, not once for every call)
     const auto take = [&]() -> bool {
         while (!empty) {   // (one that begins with another's record has its lane)
             std::uint32_t next = *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? atomicAdd(a.taken, 1u) : UINT32_MAX;
@@ -778,7 +782,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 if (next == UINT32_MAX) { empty = true; break; }
             }
             slot = alone ? WrittenBy(a.alone + next) : a.snapshots.count == 0u ? next : a.snapshots.order[next];
-            if ((!alone && HasForks(a) && a.parents[slot] != UINT32_MAX) || !a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot, lastImprovingTimeMs)) continue;
+            if ((!alone && HasForks(a) && a.parents[slot] != UINT32_MAX) || !a.activeCandidates[slot] || !BeginCoreCandidate(passed, lane, slot, lastImprovingTimeMs)) continue;
             a.who[lane] = slot;
             a.resumeWords[lane] = ResumePaused;
             return true;
@@ -857,7 +861,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             if (progress == ResumeOver && HasKeptLane(a, a.who[lane])) { GiveLane(a, lane); car.waits = true; }   // (its run ended in the present kernel)
             if (progress == ResumeLater) car.waits = true;   // (it is kept for one that begins with another's record)
         }
-        if (__any_sync(Everyone, *reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u)) {   // (the warp as one: the host writes the word at any time)
+        if (HipCoreAny(Everyone, *reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u)) {   // (the warp as one: the host writes the word at any time)
             // (what each had found so far)
             slot = a.who[lane];
             for (bool one = waited || paused || take(); one; one = take()) {
