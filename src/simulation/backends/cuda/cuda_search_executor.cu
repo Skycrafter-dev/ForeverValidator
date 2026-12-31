@@ -7650,8 +7650,8 @@ struct CudaSearchExecutor::Impl {
 
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
-    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
-    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
+    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, coreJudged = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
     const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : CudaCoreTableSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
@@ -7686,6 +7686,10 @@ struct CudaSearchExecutor::Impl {
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
+        // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read the tick before: it does not write back all that they may ask for.)
+        coreJudged = coreRich && !coreScripted && !SimulatesStunts() && !clips && packed.blockClock == CudaBlockClock::Still && eightOrderedEllipsoids && gearedDrive && !made->skewed && kept <= CoreConstants::Room &&
+                programs.previousValueCount == 0u && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && CudaCoreJudgedSearchKernel() != nullptr;
+        if (coreJudged) coreRich = coreWide = false;
         if (coreScripted) {   // (the contacts' materials are the core's own table)
             const auto *numbers = reinterpret_cast<const CudaScriptTuning *>(reinterpret_cast<const char *>(car.data()) + packed.scripts.tunings.offset);
             for (std::uint32_t i = 0u; i < packed.scripts.tunings.count; ++i) {
@@ -7728,10 +7732,10 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        const bool tabled = properties.major >= 8 && !coreScripted && !coreJudged && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
-        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : coreJudged ? "plain judged" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
@@ -9326,13 +9330,14 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreRich ? 1 : coreWide ? 3 : 0);
+            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
                 error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreWide ? SetCudaCoreCarsTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreJudged ? SetCudaCoreJudgedConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreRich ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreWide ? SetCudaCoreCarsConstants(coreConstants.get(), sizeof(CoreConstants))
                                  : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));

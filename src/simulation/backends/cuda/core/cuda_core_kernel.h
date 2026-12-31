@@ -13,6 +13,7 @@ const void *CudaCoreTableSearchKernel();   // for a launch with a map table (nea
 const void *CudaCoreCarsTableSearchKernel();   // the same for other cars
 const void *CudaCoreClipsTableSearchKernel();   // and with race clips
 const void *CudaCoreWideSearchKernel();   // with conditions and programs, any car
+const void *CudaCoreJudgedSearchKernel();   // with conditions and programs, for what the plain one drives
 const void *CudaCoreCarsSearchKernel();   // any car, but nothing else of the wide one
 const void *CudaCoreClipsSearchKernel();   // race clips whose cars have room in the constants, but nothing else of the wide one
 const void *CudaCoreScriptSearchKernel();   // the same for a map with scripts
@@ -22,6 +23,7 @@ cudaError_t SetCudaCoreTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreCarsTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreClipsTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreWideConstants(const void *constants, std::size_t bytes);
+cudaError_t SetCudaCoreJudgedConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreCarsConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreClipsConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreScriptConstants(const void *constants, std::size_t bytes);
