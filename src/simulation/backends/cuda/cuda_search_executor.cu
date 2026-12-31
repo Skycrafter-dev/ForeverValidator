@@ -2872,6 +2872,49 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         }
         pairCount = 0u;
     };
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    // Of the pairs that floats cannot tell apart, those that twice as long
+    // numbers can: far away floats leave dozens, and this mostly one or two.
+    const auto refinePairs = [&] {
+        if (pairCount < 2u) return;
+        const metric::FineQuat fineRotation{metric::FineOf(rotation.x), metric::FineOf(rotation.y),
+                                             metric::FineOf(rotation.z), metric::FineOf(rotation.w)};
+        metric::Fine atLeast[MostPairs];
+        metric::Fine atMost{most, 0.0f};
+        for (std::uint32_t s = 0u; s < shapes; ++s) {
+            std::uint32_t next = 0u;
+            while (next < pairCount && pairs[next].shape != s) ++next;
+            if (next == pairCount) continue;
+            metric::FineShape fine;
+            if (car.wheels[s] >= 0) {
+                const auto &local = state.vehicle.wheels.values[car.wheels[s]].currentPose;
+                fine = metric::FineWheelShape(fineRotation, asVec(local.translation), asVec(local.rotation.basisX),
+                                              asVec(local.rotation.basisY), asVec(local.rotation.basisZ), radiiOf(s));
+            } else {
+                const double *shape = car.shapes[s];
+                fine = metric::FineBodyShape(fineRotation, centerOf(s), {shape[3], shape[4], shape[5], shape[6]}, radiiOf(s));
+            }
+            for (; next < pairCount; ++next) {
+                const Pair &pair = pairs[next];
+                if (pair.shape != s) continue;
+                const TriggerPlace place = PlaceTrigger(evaluator, pair.trigger, state.raceClips.blockClockMs);
+                metric::FineVec corners[3];
+                for (int c = 0; c < 3; ++c) corners[c] = metric::FineOf(place.Corner(pair.triangle, c) - position);
+                const metric::FineDistance found = metric::MeasureFinely(fine, corners[0], corners[1], corners[2]);
+                atLeast[next] = found.isBehind ? metric::Fine{FLT_MAX, 0.0f} : found.metres + metric::Fine{-found.error, 0.0f};
+                const metric::Fine highest = found.metres + metric::Fine{found.error, 0.0f};
+                if (found.isInFront && highest < atMost) atMost = highest;
+            }
+        }
+        std::uint32_t kept = 0u;
+        for (std::uint32_t k = 0u; k < pairCount; ++k) {
+            if (!(atMost < atLeast[k])) pairs[kept++] = pairs[k];
+        }
+        pairCount = kept;
+        most = atMost.high;   // (isFar allows for the rounding, and so does what follows)
+        if (atMost.low > 0.0f) most += fabsf(most) * 1.2e-7f;
+    };
+#endif
     // How near a box comes to the car's place, and whether a shape of the car
     // may be as near to what is in it as what is known already.
     float carReach = 0.0f;
@@ -2991,7 +3034,10 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                 if (found.isBehind || least > most) continue;
                 if (found.isInFront && found.metres + found.error < most) most = found.metres + found.error;
                 if (pairCount == MostPairs) keepNearPairs();
-                if (pairCount == MostPairs) measurePairs();
+                if (pairCount == MostPairs) {
+                    refinePairs();
+                    if (pairCount > MostPairs / 2u) measurePairs();
+                }
                 pairs[pairCount++] = {least, i, first + t, s};
 #endif
             }
@@ -2999,6 +3045,9 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         if (lacksWheel) break;
     }
     keepNearPairs();
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    refinePairs();
+#endif
     measurePairs();
     // The public expression measures clearance: touching and penetration both
     // mean zero, not a negative depth.

@@ -49,7 +49,8 @@ void CheckRough() {
                 static_cast<float>(axis.z * sine), static_cast<float>(std::cos(half))};
     };
     unsigned long long measured = 0u, touching = 0u, behind = 0u, unsure = 0u, lines = 0u;
-    double closestCall = 0.0;
+    unsigned long long measuredFinely = 0u;
+    double closestCall = 0.0, closestFineCall = 0.0, fineErrors = 0.0, roughErrors = 0.0;
     for (unsigned number = 0u; number < 1500000u; ++number) {
         const auto grid = [&](double value) { return random() % 2u == 0u ? std::round(value / 8.0) * 8.0 : value; };
         const Vec position{static_cast<float>(uniform(0, 8000)), static_cast<float>(uniform(0, 300)),
@@ -84,14 +85,38 @@ void CheckRough() {
         const auto nearly = distance::MeasureRoughly(rough, distance::Rough(corners[0] - position),
                                                      distance::Rough(corners[1] - position),
                                                      distance::Rough(corners[2] - position));
+        const bool looksFinely = number % 8u < 2u;
+        distance::FineDistance finely{};
+        if (looksFinely) {
+            const auto at = [](float value) { return distance::Fine{value, 0.0f}; };
+            const distance::FineQuat rotation{at(car.x), at(car.y), at(car.z), at(car.w)};
+            const auto shape = wheel ? distance::FineWheelShape(rotation, center, x, y, z, radii)
+                                     : distance::FineBodyShape(rotation, center, {local.x, local.y, local.z, local.w}, radii);
+            const auto from = distance::FineOf(position);
+            finely = distance::MeasureFinely(shape, distance::FineOf(corners[0]) - from, distance::FineOf(corners[1]) - from,
+                                             distance::FineOf(corners[2]) - from);
+        }
         // (no number: a triangle without an area, which nobody counts)
         if (exactly == DBL_MAX || std::isnan(exactly)) {
             Check(!nearly.isInFront, "a triangle that does not count was taken for one in front");
+            Check(!finely.isInFront, "a triangle that does not count was taken for one in front (finely)");
             ++behind;
             continue;
         }
         Check(!nearly.isBehind, "a triangle in front of the shape was left out");
         if (!nearly.isInFront) ++unsure;
+        if (looksFinely) {
+            Check(!finely.isBehind, "a triangle in front of the shape was left out (finely)");
+            if (finely.error != FLT_MAX) {
+                const double off = std::abs((static_cast<double>(finely.metres.high) - exactly) + finely.metres.low) / finely.error;
+                if (!(off <= 1.0)) std::cerr << number << ": " << finely.metres.high << " for " << exactly << ", said " << finely.error << ", " << off << " of it\n";
+                Check(off <= 1.0 || (exactly <= 0.0 && finely.metres.high <= finely.error), "a distance was farther off than it said (finely)");
+                if (off > closestFineCall && exactly > 0.0) closestFineCall = off;
+                ++measuredFinely;
+                fineErrors += finely.error;
+                roughErrors += nearly.error;
+            }
+        }
         if (exactly <= 0.0) {
             Check(nearly.metres - nearly.error <= 0.0, "a touch was taken for a gap");
             ++touching;
@@ -109,7 +134,9 @@ void CheckRough() {
     }
     Check(measured > 300000u && touching > 10000u && behind > 300000u, "the cases were not all kinds");
     std::cout << "rough distances: " << measured << " gaps, " << touching << " touches, " << behind << " from behind, "
-              << lines << " without a width, " << unsure << " unsure of their side; the farthest off was " << closestCall << " of what it said\n";
+              << lines << " without a width, " << unsure << " unsure of their side; the farthest off was " << closestCall << " of what it said\n"
+              << "fine distances: " << measuredFinely << ", the farthest off was " << closestFineCall << " of what it said, "
+              << fineErrors / static_cast<double>(measuredFinely) << " m on average, not " << roughErrors / static_cast<double>(measuredFinely) << "\n";
 }
 
 }  // namespace

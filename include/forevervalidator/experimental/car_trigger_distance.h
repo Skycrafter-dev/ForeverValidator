@@ -384,6 +384,181 @@ FV_TRIGGER_DISTANCE_HD inline RoughDistance MeasureRoughly(
     return result;
 }
 
+// The same once more in twice as long numbers (a float and what it leaves over),
+// for the pairs that MeasureRoughly cannot tell apart: far away it is some
+// centimetres off, and a card for games makes a dozen steps with these in the time
+// of one with doubles.
+struct Fine {
+    float high = 0.0f, low = 0.0f;
+};
+FV_TRIGGER_DISTANCE_HD inline float FineProduct(float a, float b) {   // (never made one step with what follows it)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+    return __fmul_rn(a, b);
+#else
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    return a * b;
+#endif
+}
+FV_TRIGGER_DISTANCE_HD inline Fine FineOf(double a) {
+    const float high = static_cast<float>(a);
+    return {high, static_cast<float>(a - static_cast<double>(high))};
+}
+FV_TRIGGER_DISTANCE_HD inline Fine Whole(float larger, float smaller) {
+    const float sum = larger + smaller;
+    return {sum, smaller - (sum - larger)};
+}
+FV_TRIGGER_DISTANCE_HD inline Fine operator-(Fine a) { return {-a.high, -a.low}; }
+FV_TRIGGER_DISTANCE_HD inline Fine operator+(Fine a, Fine b) {
+    const auto add = [](float l, float r) -> Fine {
+        const float sum = l + r, part = sum - l;
+        return {sum, (l - (sum - part)) + (r - part)};
+    };
+    const Fine highs = add(a.high, b.high), lows = add(a.low, b.low);
+    const Fine once = Whole(highs.high, highs.low + lows.high);
+    return Whole(once.high, once.low + lows.low);
+}
+FV_TRIGGER_DISTANCE_HD inline Fine operator-(Fine a, Fine b) { return a + -b; }
+FV_TRIGGER_DISTANCE_HD inline Fine operator*(Fine a, Fine b) {
+    const float product = FineProduct(a.high, b.high);
+    const float rest = fmaf(a.high, b.high, -product);
+    return Whole(product, rest + (FineProduct(a.high, b.low) + FineProduct(a.low, b.high)));
+}
+FV_TRIGGER_DISTANCE_HD inline Fine operator/(Fine a, Fine b) {
+    const float first = a.high / b.high;
+    const Fine left = a - b * Fine{first, 0.0f};
+    const float second = left.high / b.high;
+    const Fine least = left - b * Fine{second, 0.0f};
+    const Fine sum = Whole(first, second);
+    return Whole(sum.high, sum.low + least.high / b.high);
+}
+FV_TRIGGER_DISTANCE_HD inline bool operator<(Fine a, Fine b) { return a.high < b.high || (a.high == b.high && a.low < b.low); }
+FV_TRIGGER_DISTANCE_HD inline Fine Root(Fine a) {
+    if (!(a.high > 0.0f)) return {};
+    const float root = sqrtf(a.high);
+    const Fine left = a - Fine{root, 0.0f} * Fine{root, 0.0f};
+    const Fine once = Whole(root, left.high / (2.0f * root));
+    const Fine rest = a - once * once;
+    return once + Fine{rest.high / (2.0f * root), 0.0f};
+}
+struct FineVec {
+    Fine x, y, z;
+};
+FV_TRIGGER_DISTANCE_HD inline FineVec FineOf(Vec a) { return {FineOf(a.x), FineOf(a.y), FineOf(a.z)}; }
+FV_TRIGGER_DISTANCE_HD inline FineVec operator+(FineVec a, FineVec b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+FV_TRIGGER_DISTANCE_HD inline FineVec operator-(FineVec a, FineVec b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+FV_TRIGGER_DISTANCE_HD inline FineVec operator*(FineVec a, Fine s) { return {a.x * s, a.y * s, a.z * s}; }
+FV_TRIGGER_DISTANCE_HD inline Fine Dot(FineVec a, FineVec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+FV_TRIGGER_DISTANCE_HD inline FineVec Cross(FineVec a, FineVec b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+struct FineQuat {
+    Fine x, y, z, w;
+};
+FV_TRIGGER_DISTANCE_HD inline FineQuat Multiply(FineQuat a, FineQuat b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+FV_TRIGGER_DISTANCE_HD inline FineVec Rotate(FineQuat q, FineVec v) {
+    const FineVec axis{q.x, q.y, q.z};
+    const FineVec half = Cross(axis, v), t = half + half;
+    return v + t * q.w + Cross(axis, t);
+}
+struct FineShape {   // BodyPose's and WheelPose's, from the car's place
+    FineVec center;
+    FineVec axes[3];   // each over its radius
+    FineVec radii;
+    float longest;
+};
+// axes: the shape's own on the car, of a shape that turns with the body the columns of its turn.
+FV_TRIGGER_DISTANCE_HD inline FineShape MakeFineShape(FineVec center, FineVec axisX, FineVec axisY, FineVec axisZ, Vec radii) {
+    FineShape shape{center, {}, FineOf(radii), 0.0f};
+    shape.axes[0] = axisX * (Fine{1.0f, 0.0f} / shape.radii.x);
+    shape.axes[1] = axisY * (Fine{1.0f, 0.0f} / shape.radii.y);
+    shape.axes[2] = axisZ * (Fine{1.0f, 0.0f} / shape.radii.z);
+    const float longest = shape.radii.x.high > shape.radii.y.high ? shape.radii.x.high : shape.radii.y.high;
+    shape.longest = longest > shape.radii.z.high ? longest : shape.radii.z.high;
+    return shape;
+}
+FV_TRIGGER_DISTANCE_HD inline FineShape FineBodyShape(FineQuat rotation, Vec localCenter, Quat localRotation, Vec radii) {
+    const FineQuat world = Multiply(rotation, {FineOf(localRotation.x), FineOf(localRotation.y), FineOf(localRotation.z), FineOf(localRotation.w)});
+    const Fine one{1.0f, 0.0f};
+    return MakeFineShape(Rotate(rotation, FineOf(localCenter)), Rotate(world, {one, {}, {}}), Rotate(world, {{}, one, {}}),
+                         Rotate(world, {{}, {}, one}), radii);
+}
+FV_TRIGGER_DISTANCE_HD inline FineShape FineWheelShape(FineQuat rotation, Vec localCenter, Vec axisX, Vec axisY, Vec axisZ, Vec radii) {
+    return MakeFineShape(Rotate(rotation, FineOf(localCenter)), Rotate(rotation, FineOf(axisX)), Rotate(rotation, FineOf(axisY)),
+                         Rotate(rotation, FineOf(axisZ)), radii);
+}
+struct FineDistance {
+    Fine metres;
+    float error;
+    bool isBehind, isInFront;
+};
+// MeasureRoughly, a quarter of a million times closer: each of its steps rounds by 2^-44 at the most.
+FV_TRIGGER_DISTANCE_HD inline FineDistance MeasureFinely(const FineShape &shape, FineVec cornerA, FineVec cornerB, FineVec cornerC) {
+    constexpr float Finer = 1.0f / 262144.0f;
+    const auto into = [&](FineVec corner) {
+        const FineVec from = corner - shape.center;
+        return FineVec{Dot(shape.axes[0], from), Dot(shape.axes[1], from), Dot(shape.axes[2], from)};
+    };
+    const FineVec a = into(cornerA), b = into(cornerB), c = into(cornerC);
+    const FineVec ab = b - a, bc = c - b, ca = a - c;
+    const Fine abSquare = Dot(ab, ab), bcSquare = Dot(bc, bc), caSquare = Dot(ca, ca);
+    float reach = Dot(a, a).high;
+    const float bSquare = Dot(b, b).high, cSquare = Dot(c, c).high;
+    reach = reach > bSquare ? reach : bSquare;
+    reach = sqrtf(reach > cSquare ? reach : cSquare) + 16.0f;
+
+    FineDistance result{};
+    const FineVec normal = Cross(ca, ab);
+    const Fine side = Dot(a, normal);
+    const float abLength = sqrtf(abSquare.high), caLength = sqrtf(caSquare.high);
+    const float sideError = Finer * 2.0e-6f * reach * (abLength * caLength + reach * (abLength + caLength));
+    result.isBehind = side.high > sideError;
+    result.isInFront = side.high < -sideError;
+    if (result.isBehind) return result;
+    const Fine normalSquare = Dot(normal, normal);
+    const float longestSquare = abSquare.high + bcSquare.high + caSquare.high;
+    const float along = Finer * 8.0e-7f * reach * reach * sqrtf(longestSquare / normalSquare.high);
+    const float size = sqrtf(longestSquare);
+    result.error = 1.0e-7f + shape.longest * (Finer * 3.0e-5f * reach + (along < size ? along : size));
+    if (!(normalSquare.high > 1.0e-10f * reach * reach * longestSquare)) {
+        result.isInFront = result.isBehind = false;
+        result.error = FLT_MAX;
+        return result;
+    }
+
+    FineVec closest = a;
+    Fine least{FLT_MAX, 0.0f};
+    const auto look = [&](FineVec from, FineVec edge, Fine edgeSquare) {
+        const Fine part = edgeSquare.high > 0.0f ? -Dot(from, edge) / edgeSquare : Fine{};
+        const bool isWithin = part.high > 0.0f && part < Fine{1.0f, 0.0f};
+        const FineVec point = isWithin ? from + edge * part : part.high > 0.0f ? from + edge : from;
+        Fine square = Dot(point, point);
+        if (isWithin) square = square - Fine{square.high * (Finer * 6.0e-7f), 0.0f};
+        if (square < least) {
+            closest = point;
+            least = square;
+        }
+    };
+    look(a, ab, abSquare);
+    look(b, bc, bcSquare);
+    look(c, ca, caSquare);
+    const FineVec foot = normal * (side / normalSquare);
+    if (Dot(Cross(ab, foot - a), normal).high >= 0.0f && Dot(Cross(bc, foot - b), normal).high >= 0.0f &&
+        Dot(Cross(ca, foot - c), normal).high >= 0.0f) {
+        closest = foot;
+    }
+    const Fine length = Root(Dot(closest, closest));
+    const Fine share = length.high > 1.0e-6f ? Fine{1.0f, 0.0f} - Fine{1.0f, 0.0f} / length : Fine{-1.0f, 0.0f};
+    const FineVec gap{closest.x * share * shape.radii.x, closest.y * share * shape.radii.y, closest.z * share * shape.radii.z};
+    const Fine metres = Root(Dot(gap, gap));
+    result.metres = length.high > 1.0f ? metres : -metres;
+    return result;
+}
+
 }  // namespace forevervalidator::experimental::car_trigger_distance
 
 #undef FV_TRIGGER_DISTANCE_HD
