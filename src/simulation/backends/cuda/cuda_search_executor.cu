@@ -2808,9 +2808,11 @@ __device__ inline ShapesOfCar CarShapes(
 // Matches the CPU ConditionProgram's current-state collision distance.
 // Unlike the ordinary Distance target, this uses neither a coarse far-field
 // value nor a route proxy. Moving wheels are the native judge's current poses.
+// Of a distance of more than `matters` nobody asks how much more it is: any
+// larger number may be the answer.
 __device__ __noinline__ double CarTriggerDistanceAtState(
         const CudaSearchEvaluatorConfiguration &evaluator,
-        const CudaCandidatePhysicsState &state, double selector) {
+        const CudaCandidatePhysicsState &state, double selector, double matters = DBL_MAX) {
     namespace metric = ::forevervalidator::experimental::car_trigger_distance;
     const auto asVec = [](const GmVec3 &value) -> metric::Vec { return {value.x, value.y, value.z}; };
     const auto asRough = [](const GmVec3 &value) -> metric::RoughVec { return {value.x, value.y, value.z}; };
@@ -2878,8 +2880,18 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         std::uint32_t trigger, triangle, shape;
     } pairs[MostPairs];
     std::uint32_t pairCount = 0u;
-    float most = FLT_MAX;   // the nearest is no farther than this
+    float most = FLT_MAX;   // the nearest is no farther than this, or than what matters
     double best = DBL_MAX;
+    // Whether a triangle has a distance (none has where the car is behind all
+    // of them): from then on only what matters is looked for.
+    bool measurable = false;
+    const auto limit = [&] {
+        measurable = true;
+        if (lacksWheel || !(matters < static_cast<double>(FLT_MAX))) return;
+        float least = static_cast<float>(matters);
+        least += fabsf(least) * 1.2e-7f + 1.0e-30f;
+        if (least < most) most = least;
+    };
     const auto keepNearPairs = [&] {
         std::uint32_t kept = 0u;
         for (std::uint32_t k = 0u; k < pairCount; ++k) {
@@ -3018,7 +3030,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         for (std::uint32_t s = 0u; s < shapes; ++s) {
             const metric::Pose pose = poseOf(s);
             const double radius = fmax(fmax(pose.radii.x, pose.radii.y), pose.radii.z);
-            if (place.BoxDistance(pose.center.x, pose.center.y, pose.center.z) - radius >= best) continue;
+            const double atLeast = place.BoxDistance(pose.center.x, pose.center.y, pose.center.z) - radius;
+            if (atLeast >= best || (best < DBL_MAX && !lacksWheel && (matters < 0.0 || atLeast > matters))) continue;
             for (std::uint32_t t = first; t < first + count; ++t) {
                 const double distance = metric::Measure(pose, place.Corner(t, 0), place.Corner(t, 1), place.Corner(t, 2));
                 if (distance < best) best = distance;
@@ -3027,6 +3040,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         }
         if (best < static_cast<double>(most)) most = static_cast<float>(best);
         if (lacksWheel) return DBL_MAX;
+        if (best < DBL_MAX) limit();
         firstTurn = 1u;
     }
 #endif
@@ -3090,12 +3104,19 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                 const double distance = metric::Measure(poses[s], place.Corner(first + t, 0), place.Corner(first + t, 1), place.Corner(first + t, 2));
                 if (distance < best) best = distance;
                 if (best < static_cast<double>(most)) most = static_cast<float>(best);   // (isFar allows for the rounding)
+                if (!measurable && distance < DBL_MAX) limit();
+                if (measurable && matters < 0.0 && !lacksWheel) return 0.0;
                 continue;
 #else
                 const metric::RoughDistance found = metric::MeasureRoughly(rough[s], a, b, c);
                 const float least = found.metres - found.error;
                 if (found.isBehind || least > most) continue;
                 if (found.isInFront && found.metres + found.error < most) most = found.metres + found.error;
+                if (!measurable && found.isInFront) {
+                    limit();
+                    if (matters < 0.0 && !lacksWheel) return 0.0;
+                    if (least > most) continue;
+                }
                 if (pairCount == MostPairs) keepNearPairs();
                 if (pairCount == MostPairs) {
                     refinePairs();
@@ -3115,7 +3136,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     // The public expression measures clearance: touching and penetration both
     // mean zero, not a negative depth.
     if (best <= 0.0) return 0.0;
-    return lacksWheel ? DBL_MAX : best;
+    if (lacksWheel) return DBL_MAX;
+    return best == DBL_MAX && measurable && matters < static_cast<double>(FLT_MAX) ? matters + 1.0 : best;
 }
 
 struct DeviceExpressionResult {
@@ -3179,7 +3201,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         const double *previous,
         const CudaSearchEvaluatorConfiguration *geometry,
         std::int64_t stuntPoints = -1,
-        const experimental::TemporalHistory *history = nullptr) {
+        const experimental::TemporalHistory *history = nullptr,
+        double known = DBL_MAX) {   // of a distance alone: a larger one than this changes nothing
     if (instructionCount == 0u) {
         return {1.0, true};
     }
@@ -3207,7 +3230,14 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         }
         if (instruction.opcode == CudaSearchConditionOpcode::CarTriggerDistance) {
             if (size >= 32u || geometry == nullptr) return {};
-            const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x);
+            // (compared with a number right away: how much more it is than that matters to nobody)
+            double matters = known;
+            if (index + 2u < instructionCount && instructions[index + 1u].opcode == CudaSearchConditionOpcode::Constant &&
+                (instructions[index + 2u].opcode == CudaSearchConditionOpcode::Less || instructions[index + 2u].opcode == CudaSearchConditionOpcode::LessOrEqual ||
+                 instructions[index + 2u].opcode == CudaSearchConditionOpcode::Greater || instructions[index + 2u].opcode == CudaSearchConditionOpcode::GreaterOrEqual)) {
+                matters = instructions[index + 1u].x;
+            }
+            const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x, matters);
             if (distance == DBL_MAX || !isfinite(distance)) return {};
             stack[size++] = {distance};
             continue;
@@ -3517,7 +3547,8 @@ __device__ bool UpdateScriptedSample(
                 objective.instructionCount, state, iterationCount,
                 lastImprovementTimeSeconds,
                 lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
-                previous, &evaluator, stuntPoints, history);
+                previous, &evaluator, stuntPoints, history,
+                sample->valid && objective.kind == 0u && objective.instructionCount == 1u ? -sample->objectiveScores[i] : DBL_MAX);
         values[i] = expression.value;
         if (!expression.valid || !isfinite(values[i])) return false;
         scores[i] = objective.kind == 0u
