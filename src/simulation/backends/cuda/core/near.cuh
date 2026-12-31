@@ -244,33 +244,9 @@ __device__ __forceinline__ void WriteRecord(Record *to, const Record &from) {
     for (std::uint32_t k = 0u; k < 4u; ++k) reinterpret_cast<uint4 *>(to)[k] = w[k];
 }
 
-// The boxes of a car's shapes in the world, for lists of one substep (MakeLists, 'close'); while lists are made they are where the contacts are otherwise.
-struct alignas(16) ShapeBox { float center[3], pad, half[3], pad2; };
-constexpr float CloseRoom = 0.03f;   // (meters, as round the car's own box: only the box tests' rounding, a triangle's own errors have their room where it is placed)
-__device__ __forceinline__ ShapeBox *ShapeBoxes(Back *back, std::uint32_t site) { return reinterpret_cast<ShapeBox *>(back->touch) + 8u * site; }
-static_assert(sizeof(ShapeBox) * 8u * 32u <= sizeof(Back::touch));
-__device__ __forceinline__ void WriteShapeBoxes(const Hot &hot, const GmIso4 &pose, const float (&wheelY)[4], ShapeBox *to) {
-    const GmMat3 &r = pose.rotation;
-#pragma unroll 1
-    for (std::uint32_t h = 0u; h < 8u; ++h) {
-        const float x = hot.x[h], y = h < 4u ? wheelY[h & 3u] : hot.y[h], z = hot.z[h];
-        const auto half = [&](float nx, float ny, float nz) {
-            const float (&s)[4] = hot.support[h & 3u];
-            const float square = h < 4u ? nx * nx * hot.wheel[0] + (ny * ny + nz * nz) * hot.wheel[1] : nx * nx * s[0] + ny * ny * s[1] + nz * nz * s[2] + ny * nz * s[3];
-            return sqrtf(fmaxf(square, 0.0f)) + CloseRoom;
-        };
-        const ShapeBox box = {{r.basisX.x * x + r.basisY.x * y + r.basisZ.x * z + pose.translation.x, r.basisX.y * x + r.basisY.y * y + r.basisZ.y * z + pose.translation.y, r.basisX.z * x + r.basisY.z * y + r.basisZ.z * z + pose.translation.z}, 0.0f,
-                              {half(r.basisX.x, r.basisY.x, r.basisZ.x), half(r.basisX.y, r.basisY.y, r.basisZ.y), half(r.basisX.z, r.basisY.z, r.basisZ.z)}, 0.0f};
-        uint4 w[2];
-        __builtin_memcpy(w, &box, sizeof w);
-        reinterpret_cast<uint4 *>(to + h)[0] = w[0]; reinterpret_cast<uint4 *>(to + h)[1] = w[1];
-    }
-}
-
 // New lists for all cars of the warp that are still driving.
-// close: a list for each car alone and for where it is now, of the triangles that its shapes' own boxes meet. Where the triangles lie so close that the usual lists have no room (more than a hundred round a car).
 __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packed, const Node *nodes, std::uint32_t root, float reach, float flatness, Block &b, Back *back, bool alive, const GmVec3 &lower,
-                                       const GmVec3 &upper, Mine &mine, bool close, const Hot &hot, const GmIso4 &pose, const float (&wheelY)[4]) {
+                                       const GmVec3 &upper, Mine &mine) {
     const std::uint32_t lane = WarpLane();
     const auto *places = cd::SceneSection<CudaSceneSurfacePlace>(packed, packed->surfacePlaces);
     const auto *pieces = reinterpret_cast<const Piece *>(nodes);
@@ -285,11 +261,6 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     SyncWarp();
     std::uint32_t left = __ballot_sync(0xffffffffu, good), members = 0u, site = 0u, sites = 0u;
     const GmVec3 center = cd::Scale(cd::Add(lower, upper), 0.5f);
-    if (close) {
-        if (good) { members = 1u << lane; site = __popc(left & (members - 1u)); WriteShapeBoxes(hot, pose, wheelY, ShapeBoxes(back, site)); }
-        sites = __popc(left);
-        left = 0u;
-    }
     while (left != 0u) {
         const std::uint32_t leader = cd::LowestBit(left);
         const GmVec3 there = {0.5f * (boxes[0][leader] + boxes[3][leader]), 0.5f * (boxes[1][leader] + boxes[4][leader]), 0.5f * (boxes[2][leader] + boxes[5][leader])};
@@ -360,22 +331,6 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                     stack[0][slot] = at << 3u | k;
                     stack[1][slot] = where;
                 }
-            }
-            if (close && (leaf | inner) != 0u) {
-                const GmIso4 toLocal = places[surface != NoSurface ? surface : 0u].worldToLocal;
-                std::uint32_t meets = 0u;
-#pragma unroll 1
-                for (std::uint32_t h = 0u; h < 8u; ++h) {
-                    const ShapeBox its = ReadBack(ShapeBoxes(back, where >> SiteShift) + h);
-                    GmBoxAligned of = {{its.center[0], its.center[1], its.center[2]}, {its.half[0], its.half[1], its.half[2]}};
-                    if (surface != NoSurface) of = cd::TransformBox(of, toLocal);
-                    cd::ExpandBoundsForRounding(of);
-                    const GmVec3 lo = cd::Subtract(of.center, of.halfExtents), hi = cd::Add(of.center, of.halfExtents);
-#pragma unroll
-                    for (std::uint32_t k = 0u; k < 8u; ++k)
-                        meets |= (node.lowX[k] <= hi.x) & (node.highX[k] >= lo.x) & (node.lowY[k] <= hi.y) & (node.highY[k] >= lo.y) & (node.lowZ[k] <= hi.z) & (node.highZ[k] >= lo.z) ? 1u << k : 0u;
-                }
-                leaf &= meets; inner &= meets;
             }
             if (leaf != 0u) {
                 atomicAdd(&b.count[where >> SiteShift], static_cast<std::uint32_t>(__popc(leaf)));
