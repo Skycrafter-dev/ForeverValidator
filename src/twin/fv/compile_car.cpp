@@ -40,10 +40,6 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     if (number > cfg.otherCars.size()) { *diag = "no such car"; return false; }
     const CudaHostStaticConfiguration &made = number == 0u ? cfg : cfg.otherCars[number - 1u];
     const auto &dp = original ? cfg.dynaParameters : cfg.carSetups[setup].dynaParameters;
-    if (t.handlingModel != 5u && original) {
-        *diag = "handling model is not GearedDrive (5)";
-        return false;
-    }
     TakeTuning(t, k);
     // (the game gives the body its limit once, as the car comes to the race: OnEnterScene)
     k.bodyMaxAngularSpeed = AngularSpeedLimit((original ? t : cfg.carSetups[0].tuning).contactResponse.pointImpulseAngularSpeedMax);

@@ -181,6 +181,34 @@ void TestAcceptedCheckpointJournal() {
     CHECK(ev.journalCount == 64u && ev.cpAccepted == 64u && s.acceptedEvents == 64u && s.raceCompleted,
           "same-tick transitions lost (journal %u)", ev.journalCount);
 
+    // More checkpoints, on a map without clips, moving blocks and scripts: up to 223 and the finish.
+    MapFixture more(223u, 2u);
+    more.map.moreSlots = true;
+    CHECK(TwRaceMapValid(more.map), "223-checkpoint map rejected");
+    MapFixture tooMany(224u, 1u);
+    tooMany.map.moreSlots = true;
+    CHECK(!TwRaceMapValid(tooMany.map), "224-checkpoint map accepted");
+    s = RaceState();
+    std::memset(&s.raceClips, 0, sizeof s.raceClips);
+    for (std::uint32_t lap = 1u; lap <= 2u; ++lap) {
+        for (std::uint32_t i = 223u; i-- > 0u;) {
+            CHECK(Contact(more.map, s, i) == 1u && Contact(more.map, s, i) == 0u && s.lapCpCount == 223u - i, "checkpoint %u of 223", i);
+            CHECK(Contact(more.map, s, more.Finish()) == (i == 0u ? 1u : 0u), "finish after %u of 223 checkpoints", 223u - i);
+        }
+        CHECK(s.laps == lap && (s.raceCompleted != 0u) == (lap == 2u), "lap %u of a map with 223 checkpoints", lap);
+    }
+
+    // ... with the car of another environment 159, and what its clips' state says stays.
+    MapFixture other(159u, 2u);
+    other.map.moreSlots = true;
+    s = RaceState();
+    std::memset(&s.raceClips, 0, sizeof s.raceClips);
+    s.raceClips.raceStarted = 1u;
+    for (std::uint32_t i = 159u; i-- > 0u;) CHECK(Contact(other.map, s, i) == 1u && Contact(other.map, s, i) == 0u, "checkpoint %u of 159", i);
+    CHECK(s.raceClips.setup == 0u && s.raceClips.lastClip == 0u && s.raceClips.waited == 0u && s.raceClips.blockTicks == 0u, "the setup with 159 checkpoints");
+    CHECK(Contact(other.map, s, other.Finish()) == 1u && s.laps == 1u && s.raceClips.raceStarted == 1u && s.raceClips.setup == 0u, "a lap of 159 checkpoints");
+    CHECK(Contact(other.map, s, 100u) == 1u && s.lapCpCount == 1u, "checkpoint 100 in the second lap");
+
     // Shortcut finish bypasses the slot test but is journaled.
     MapFixture sc(0u, 1u);
     sc.map.shortcutMode = true;

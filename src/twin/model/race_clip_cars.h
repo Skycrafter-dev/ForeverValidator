@@ -309,10 +309,13 @@ TW_HD inline void StartRaceClips(const TwinRaceClips &clips, TwinState &s, const
 // setup back before the game resets it, older ones after that: the first step still has the force scale of the car before then.
 TW_HD inline void ResetClipsAtRespawn(const TwinRaceClips &clips, TwinState &s) {
     const std::uint16_t before = s.raceClips.setup;
-    RaceClipProgress progress = ProgressOf(clips, s.raceClips);
-    ResetRaceClips(clips.tables, progress);
-    if (clips.afterRespawn != nullptr) progress.setup = clips.afterRespawn[before];
-    SetProgress(clips, s.raceClips, progress);
+    // (nothing to reset with one setup and no clips; race::TwRaceMap::moreSlots may be there)
+    if (clips.clipCount != 0u || clips.groupCount != 0u || clips.carCount > 1u || clips.scriptByteCount != 0u) {
+        RaceClipProgress progress = ProgressOf(clips, s.raceClips);
+        ResetRaceClips(clips.tables, progress);
+        if (clips.afterRespawn != nullptr) progress.setup = clips.afterRespawn[before];
+        SetProgress(clips, s.raceClips, progress);
+    }
     s.magnetPull = 0u;
     if (clips.resetsBeforeRespawn != 0u) {
         for (int w = 0; w < 4; ++w) s.absorb[w] = clips.cars[s.raceClips.setup].restAbsorb;

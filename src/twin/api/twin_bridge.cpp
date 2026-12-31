@@ -435,25 +435,26 @@ PhysicsSandboxResult<std::unique_ptr<TwinBridge>> CreateTwinBridge(const Physics
             return R::Failure(BridgeError("the sandbox must run on optimized_cpu (FV's exact CPU physics)"));
         auto view = loaded.ReadState();
         if (!view) return R::Failure(std::move(view).Error());
-        const bool stunts = view.Value().playMode == PlayMode::Stunts &&
-                view.Value().mapEnvironment == MapEnvironment::Stadium &&
-                view.Value().vehicleModel == VehicleModel::StadiumCar &&
-                view.Value().stuntsScore.has_value();
+        const bool stunts = view.Value().playMode == PlayMode::Stunts && view.Value().stuntsScore.has_value();
+        const bool stadium = view.Value().mapEnvironment == MapEnvironment::Stadium &&
+                view.Value().vehicleModel == VehicleModel::StadiumCar;
         auto clone = ClonePhysicsSandbox(loaded);
         if (!clone) return R::Failure(std::move(clone).Error());
         std::shared_ptr<const TwinWorld> world;
-        if (stunts) {
-            // Compile the actual Stunts map's physical model for search
-            // verification only. Standalone replay validation and the
+        if (stunts || !stadium) {
+            // Compile the physical model of a Stunts map or of another
+            // environment or car for search verification only. Standalone replay validation and the
             // generic Twin timeline keep their existing scope guards.
             std::string diagnostic;
             tw::fv::TwinWorldLabel label;
             auto map = loaded.ReadMapName();
             if (!map) return R::Failure(std::move(map).Error());
             label.mapName = std::move(map).Value();
+            label.mapEnvironment = view.Value().mapEnvironment;
+            label.vehicleModel = view.Value().vehicleModel;
             world = tw::fv::BuildTwinWorldFromSandbox(loaded, TwinPolicy::FvSubsteps,
                     TwinCollision::Noise, label, &diagnostic);
-            if (!world) return R::Failure(BridgeError("Stunts world: " + diagnostic));
+            if (!world) return R::Failure(BridgeError(diagnostic));
         } else {
             auto compiled = CompileTwinWorld(loaded);
             if (!compiled) return R::Failure(std::move(compiled).Error());

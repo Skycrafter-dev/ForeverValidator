@@ -4539,6 +4539,19 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                             evaluator.eventIndex >> 32u);
                 } else if constexpr (std::is_same_v<
                                              T,
+                                             PhysicsSandboxCudaGateEntryEvaluator>) {
+                    static_assert(sizeof(result.customVolumeVertices) >=
+                                          gate_entry::kMaximumGates * sizeof(gate_entry::Gate),
+                                  "the gates fit where a custom volume's corners are");
+                    result.kind = simulation::CudaSearchEvaluatorKind::GateEntry;
+                    result.optionFlags = evaluator.soft ? 1u : 0u;
+                    result.values[0] = evaluator.yawWeight;
+                    result.values[1] = evaluator.speedWeight;
+                    result.customVolumeVertexCount = static_cast<std::uint32_t>(evaluator.gates.size());
+                    std::memcpy(result.customVolumeVertices, evaluator.gates.data(),
+                                evaluator.gates.size() * sizeof(gate_entry::Gate));
+                } else if constexpr (std::is_same_v<
+                                             T,
                                              PhysicsSandboxCudaStuntPointsEvaluator>) {
                     result.kind =
                             simulation::CudaSearchEvaluatorKind::StuntPoints;
@@ -6963,6 +6976,25 @@ PromotePhysicsSandboxCudaSearchSession(
                         PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                     "scripted GPU incumbent objective count differs"));
+            }
+        }
+        if (const auto *gates = std::get_if<PhysicsSandboxCudaGateEntryEvaluator>(
+                    &configuration.evaluator)) {
+            if (useVulkan) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "the Gates target (gate-entry) does not run on Vulkan"));
+            }
+            bool finite = std::isfinite(gates->yawWeight) && std::isfinite(gates->speedWeight);
+            for (const gate_entry::Gate &gate : gates->gates) {
+                double numbers[gate_entry::kGateDoubles];
+                std::memcpy(numbers, &gate, sizeof numbers);
+                for (const double number : numbers) finite &= std::isfinite(number);
+            }
+            if (gates->gates.empty() || gates->gates.size() > gate_entry::kMaximumGates || !finite) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "a Gates target needs 1 to 32 gates of finite numbers"));
             }
         }
         if (const auto *velocity = std::get_if<PhysicsSandboxCudaVelocityEvaluator>(

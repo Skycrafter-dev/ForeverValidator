@@ -73,7 +73,10 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         return false;
     }
     RaceClipCars cars;
-    if (!CompileRaceClipCars(*cfg, !scene->movers.empty() || scripts != nullptr, &cars, &why)) {
+    // The forces look at how a car handles (CarForceConsts::older) only on a map with setups, which a map of another
+    // environment then is, with one.
+    const bool other = out->car.older != tw::model::kGeared;
+    if (!CompileRaceClipCars(*cfg, other || !scene->movers.empty() || scripts != nullptr, &cars, &why)) {
         if (diag) *diag = "twin car: " + why;
         return false;
     }
@@ -194,6 +197,16 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
     if (!tw::race::TwRaceMapValid(out->race)) {
         if (diag) *diag = "twin race map: limits exceeded (TwRaceMapValid)";
         return false;
+    }
+    if (out->race.moreSlots && (!out->clipCars.empty() || out->clips.blocks != nullptr || scripts != nullptr)) {
+        const bool oneSetup = out->clips.carCount == 1u && out->clips.clipCount == 0u && out->clips.groupCount == 0u &&
+                              out->clips.blocks == nullptr && scripts == nullptr;   // (a car of another environment)
+        const std::uint32_t most = oneSetup ? tw::race::kMaxSlotsWithSetup : tw::race::kMaxSlots;
+        if (out->race.requiredCps + 1u > most) {
+            if (diag) *diag = "twin race map: more than " + std::to_string(most - 1u) + " checkpoints on a map with " +
+                              (oneSetup ? "a car of another environment" : "clips, moving blocks or scripts");
+            return false;
+        }
     }
     out->spawnIsos.resize(out->view.spawns.size());
     for (std::size_t i = 0; i < out->view.spawns.size(); ++i)

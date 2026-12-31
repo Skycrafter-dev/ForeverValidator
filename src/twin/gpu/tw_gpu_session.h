@@ -51,6 +51,24 @@ struct ScriptRun {
     const ScriptInput *inputs = nullptr;
 };
 
+// Stunts maps whose jobs were made on the device (DeviceGeneration::Stunts): what of the ticks' inputs every job shares, and each
+// slot's changes of a key, from which its jobs' tw::stunts::TickInputs come tick by tick.
+struct StuntChange {
+    std::uint32_t at;       // the tick * 8 + the place in TickInputs::inputLastChangeTimeMs; ~0: the slot's last
+    std::uint32_t timeMs;
+};
+struct StuntPlace {
+    std::uint32_t lastMs[6];
+    std::uint32_t next;     // the first change its job has not come to
+};
+struct StuntRun {
+    const ::tw::stunts::TickInputs *ticks = nullptr;   // tickCount
+    const StuntChange *changes = nullptr;              // a slot's from slot * stride; null: the jobs' inputs are stuntControls
+    StuntPlace *places = nullptr;                      // set by SubmitJobs: one per job
+    std::uint32_t tickCount = 0u, stride = 0u;
+    std::uint32_t startMs[6] = {};
+};
+
 // The twin search session (src/twin/fv/twin_search_executor.cpp) on the device: a batch's candidates one per thread,
 // each from its start state (the branch or a baseline snapshot) over its controls from its first changed tick, the
 // session's per-tick judge after every tick (TickJudge::OnTick: FV's CUDA EvaluateState and the finish refinement)
@@ -88,6 +106,8 @@ struct JudgeConfig {                 // per batch
     const void *evaluator = nullptr;   // set by Submit
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
+    const double *scriptedSeeds = nullptr;   // set by SubmitJobs: the objectives after each tick of the shared prefix, which a job
+                                       // that starts at tick k > 0 goes on from (k - 1's); null: each job was given its own
     const ::tw::model::TwinRaceClips *clips = nullptr;   // set by Submit: the map's on the device, null without
     ScriptRun scripts;                 // set by Submit
     // Native Stunts: seed and metadata for this submission, one mutable
@@ -95,6 +115,7 @@ struct JudgeConfig {                 // per batch
     const ::forevervalidator::simulation::stunts::CandidateSidecar *stuntSeed = nullptr;
     ::forevervalidator::simulation::stunts::CandidateSidecar *stuntJobs = nullptr;
     const ::tw::stunts::TickInputs *stuntControls = nullptr;
+    StuntRun stunts;
     // Programs that read the latest ticks: every job's experimental::TemporalHistory in temporalWords words, and the
     // baseline's after each tick of the shared prefix, which a job that starts at tick k > 0 goes on from (k - 1's), or
     // (temporalOwnSeeds) one per job.
@@ -218,6 +239,11 @@ public:
     bool WriteTables(const unsigned char *host, std::size_t offset, std::size_t bytes, std::string *error);
     // Scripted targets: the jobs' objectives (kScriptedDoubles each) before the set's next Submit, after its Collect.
     double *Scripted(int set, std::size_t n, std::string *error);
+    // ... and for jobs built on the device (once, before ReserveJobs: SetScripted): the host memory of the next SubmitJobs'
+    // objectives after each of the shared prefix's `rows` ticks, and where that batch's jobs leave theirs.
+    void SetScripted();
+    double *ScriptedSeeds(int set, std::size_t rows, std::string *error);
+    const double *DeviceScripted(int set) const;
     // Programs that read the latest ticks (once, before Reserve): the words of a job's history.
     void SetTemporal(std::uint32_t words);
     // The host memory of the next Submit's seeds: `rows` histories (JudgeConfig::temporalSeeds), one per tick of the
@@ -239,9 +265,11 @@ public:
     // it instead of the set's lane kernel's end.
     void MarkPost(int set);
     std::size_t SetBytes() const;   // one set's lane rows and results (after ReserveJobs)
-    // heard: on a map with scripts, inputsAt (beside the controls) and inputs, on the device.
+    // How many jobs a set may have at once on a Stunts map (their points take 4 KB each), with this many sets.
+    std::size_t MaximumStuntSlots(int sets) const;
+    // heard: on a map with scripts, inputsAt (beside the controls) and inputs, on the device. stunts: on a Stunts map.
     bool SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls, const std::uint32_t *count,
-                    std::size_t maxJobs, std::string *error, int after = -1, const ScriptRun &heard = {});
+                    std::size_t maxJobs, std::string *error, int after = -1, const ScriptRun &heard = {}, const StuntRun &stunts = {});
     const SearchResult *DeviceResults(int set) const;
     bool Wait(int set, SearchStats *stats, std::string *error);   // the set's stream done; its lanes' stats
     // A launch of the lanes ends after about 200 ms (AMD on Windows: 100), whatever the jobs' ticks: a batch takes as many
