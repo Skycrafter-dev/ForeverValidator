@@ -28,6 +28,8 @@ public:
     // both have seen the same places).
     static constexpr std::uint32_t WarmLaunches = 24u, Plenty = 32u;
     static constexpr double Hopeless = 0.85;
+    // The next trial comes no sooner than so many times what this one lost against the lists.
+    static constexpr double Patience = 60.0;
 
     // A launch by the table that takes so long (its cars waited for a table that is made anew) ends the trial, or the table's time: the screen would stand still.
     static constexpr double TooLong = 100.0;
@@ -70,10 +72,14 @@ public:
         if (!(milliseconds > 0.0)) return;
         spent_ += milliseconds;
         if (phase_ == Phase::Lists) {
-            if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = 0u; warm_ = false; Forget(); }
+            if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = 0u; warm_ = false; trial_ = trialTicks_ = listed_ = listedTicks_ = 0.0; Forget(); }
             return;
         }
         if (!whole || !(ticks > 0.0)) return;
+        if (phase_ == Phase::Trying) {
+            trial_ += milliseconds; trialTicks_ += ticks;
+            if (!byTable) { listed_ += milliseconds; listedTicks_ += ticks; }
+        }
         if (byTable && milliseconds > TooLong) { ToLists(); return; }
         const std::uint32_t way = byTable ? 1u : 0u;
         ticks_[way] += ticks; milliseconds_[way] += milliseconds; ++launches_[way];
@@ -122,8 +128,9 @@ private:
         else ToLists();
     }
     void ToLists() {
+        const double lost = phase_ == Phase::Trying && listedTicks_ > 0.0 ? trial_ - trialTicks_ * listed_ / listedTicks_ : 0.0;
         phase_ = Phase::Lists;
-        next_ = spent_ + wait_;
+        next_ = spent_ + std::max(wait_, Patience * lost);
         wait_ = std::min(2.0 * wait_, Longest);
         gain_ = Rate(0u) > 0.0 ? Rate(1u) / Rate(0u) : 0.0;
         Forget();
@@ -133,6 +140,7 @@ private:
     Phase phase_ = Phase::Lists;
     double spent_ = 0.0, next_, wait_ = Again, gain_ = 0.0;
     double ticks_[2] = {}, milliseconds_[2] = {};
+    double trial_ = 0.0, trialTicks_ = 0.0, listed_ = 0.0, listedTicks_ = 0.0;   // (milliseconds and ticks of the trial at hand: all, and by the lists)
     bool warm_ = false;   // (of the trial at hand)
     std::uint32_t launches_[2] = {}, batch_ = 0u, index_ = 0u, trialBatches_ = 0u, checked_ = 0u;
 };
