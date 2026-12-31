@@ -982,6 +982,22 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         set_tests_properties(forevervalidator-search-race-clips-twin-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(forevervalidator-search-cancel-tests
+        tests/search_cancel_tests.cpp)
+    target_link_libraries(forevervalidator-search-cancel-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core
+        Threads::Threads)
+    forevervalidator_configure_target(forevervalidator-search-cancel-tests)
+    foreach(engine cuda hip twin)
+        foreach(part RANGE 1 9)
+            add_test(NAME forevervalidator-search-cancel-${engine}-${part}
+                     COMMAND forevervalidator-search-cancel-tests
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/9)
+            set_tests_properties(forevervalidator-search-cancel-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+    endforeach()
+
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)
     target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE

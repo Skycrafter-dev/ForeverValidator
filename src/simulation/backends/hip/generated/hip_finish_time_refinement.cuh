@@ -103,6 +103,7 @@ __device__ inline bool RefineTransition(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         const HipCandidatePhysicsState &preSubstep,
+        HipCandidatePhysicsState &probe,   // (for the tries: nothing of it is read)
         float fullDt,
         double substepStartNs,
         Scratch &scratch,
@@ -155,7 +156,7 @@ __device__ inline bool RefineTransition(
             }
             continue;
         }
-        HipCandidatePhysicsState probe = preSubstep;
+        probe = preSubstep;
         if constexpr (Scripts::Runs) {
             scripts.candidate = &probe;
             scripts.TakeKept();
@@ -314,7 +315,9 @@ __device__ inline physics::Status StepAndRefine(
                         CompactReplacements,
                         EightOrderedEllipsoids,
                         WarpCoherentAcceleration>(
-                        scene, configuration, preSubstep,
+                        // (the car goes no further: its place is free, and a
+                        // third state would be 4 KB more of every stack)
+                        scene, configuration, preSubstep, candidate,
                         substepDt, substepStartNs, scratch,
                         &output.estimate, targetResolutionNs,
                         incumbentUpperNs,

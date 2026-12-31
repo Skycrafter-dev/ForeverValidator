@@ -886,6 +886,18 @@ std::uint32_t CompactOutputEditCapacity(
                     insertedEdits));
 }
 
+// How many events the sparse candidates' passes can change at the most. (An insertion has two places while it is merged, with a hold or not.)
+std::uint32_t SparseEditCapacity(const HipSearchExecutorConfiguration &configuration) {
+    std::uint64_t edits = CompactOutputEditCapacity(configuration);
+    for (const HipSearchModifierConfiguration &modifier : configuration.modifiers) {
+        if (modifier.kind != HipSearchModifierKind::InputInsertion) continue;
+        for (const HipSearchChannel *channel : {&modifier.steering, &modifier.accelerate, &modifier.brake}) {
+            if (channel->enabled != 0u && channel->maximumHoldMs <= 0) edits += channel->maximumCount;
+        }
+    }
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(edits, 1u, configuration.maximumEventCount));
+}
+
 __device__ bool IsAnalog(const HipSearchInputEvent &event) {
     return event.valueKind == 2u;
 }
@@ -4785,7 +4797,7 @@ __device__ __forceinline__ void GenerateSearchCandidate(
             eligibleIndices == nullptr
             ? nullptr
             : eligibleIndices +
-                      static_cast<std::uint64_t>(slot) * eventCapacity;
+                      static_cast<std::uint64_t>(sparseMutationPipeline ? worker : slot) * eventCapacity;
     DeviceMt19937 random(randomStateWords, worker, workers);
     std::uint32_t eventCount = baselineInputCount;
     sparse_events::Candidate sparseCandidate(
@@ -5506,17 +5518,16 @@ union SearchStateStorage {
     State value;
 };
 
+// (into its place: a copy on the way is 4 KB more of every thread's stack, and the driver keeps a stack for all that the card can hold)
 template <typename State, bool SimulateStunts>
-__device__ State LoadSearchState(
+__device__ void LoadSearchState(
+        State &state,
         const HipCandidateState *branchState) {
+    static_cast<HipCandidatePhysicsState &>(state) =
+            static_cast<const HipCandidatePhysicsState &>(*branchState);
     if constexpr (SimulateStunts) {
-        return State{static_cast<const HipCandidatePhysicsState &>(
-                             *branchState),
-                     branchState->stunts,
-                     {branchState->stuntEvents.count}};
-    } else {
-        return static_cast<const HipCandidatePhysicsState &>(
-                *branchState);
+        state.stunts = branchState->stunts;
+        state.stuntEvents = {branchState->stuntEvents.count};
     }
 }
 
@@ -5831,8 +5842,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     const std::uint32_t snapshot =
             resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
     if (!resumed && snapshot == 0u) {
-        new (&state) State(
-                LoadSearchState<State, SimulateStunts>(branchState));
+        LoadSearchState<State, SimulateStunts>(state, branchState);
         state.candidateId = static_cast<std::uint32_t>(candidateId);
     }
     const auto emptyScratch = [&]() {
@@ -6526,8 +6536,9 @@ __global__ void RefineSearchFinishTimesKernel(
     HipSearchInputEvent nextEvent{};
     bool hasNextEvent =
             eventCount != 0u && inputCursor.Next(&nextEvent);
-    State state =
-            LoadSearchState<State, SimulateStunts>(branchState);
+    SearchStateStorage<State> stateStorage;
+    State &state = stateStorage.value;
+    LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
     hip::collision::HipCollisionSearchScratch candidateScratch{
@@ -7373,6 +7384,7 @@ struct HipSearchExecutor::Impl {
     std::uint32_t compactInputCount = 0u;
     std::uint32_t sharedEligibleCount = 0u;
     std::uint32_t editCapacity = 0u;
+    std::uint32_t sparseEditCapacity = 0u;   // (sparse_events::Storage)
     std::uint32_t eraseCapacity = 0u;
     std::size_t editStorageBytes = 0u;
     std::uint32_t multiprocessorCount = 0u;
@@ -7890,7 +7902,7 @@ struct HipSearchExecutor::Impl {
                 scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
-        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes();
+        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes() + (sparseMutationPipeline ? eligibleIndices.Bytes() : 0u);
         bytesPerMade = making / GenerationWorkers(configuration.maximumBatchSize) + 1u;
         bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
@@ -8062,7 +8074,8 @@ struct HipSearchExecutor::Impl {
                 sparseScratchEdits.Get(),
                 candidateStride,
                 static_cast<std::uint32_t>(
-                        configuration.maximumEventCount)};
+                        configuration.maximumEventCount),
+                sparseEditCapacity};
     }
 
     // The candidates' states carry stunts (HipSearchStuntState).
@@ -8617,15 +8630,15 @@ struct HipSearchExecutor::Impl {
             !nextPassBaselineEvents.Allocate(
                     needsPassBaselineEvents ? eventSlots : 0u) ||
             !nextEligibleIndices.Allocate(
-                    needsEligibleIndices ? eventSlots : 0u) ||
+                    !needsEligibleIndices ? 0u : sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !nextSparseReferences.Allocate(
                     sparseMutationPipeline ? eventSlots : 0u) ||
             !nextSparseSnapshotReferences.Allocate(
                     sparseMutationPipeline ? scratchSlots : 0u) ||
             !nextSparseEdits.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? candidates * sparseEditCapacity : 0u) ||
             !nextSparseScratchEdits.Allocate(
-                    sparseMutationPipeline ? scratchSlots : 0u) ||
+                    sparseMutationPipeline ? static_cast<std::size_t>(GenerationWorkers(candidateCount)) * sparseEditCapacity : 0u) ||
             !nextEditBacking.Allocate(
                     editStorageAliasesTemporary
                             ? 0u : nextEditStorageBytes) ||
@@ -11151,6 +11164,10 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                 ? CompactOutputEditCapacity(
                           preparedConfiguration)
                 : 0u;
+        // (what the passes can change at the most; each edit is one event's)
+        impl->sparseEditCapacity = impl->sparseMutationPipeline
+                ? SparseEditCapacity(preparedConfiguration)
+                : 0u;
         impl->eraseCapacity = impl->compactEditPipeline
                 ? static_cast<std::uint32_t>(
                           preparedConfiguration.baselineInputs.size())
@@ -11403,7 +11420,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->passBaselineEvents.Allocate(
                     impl->needsPassBaselineEvents ? eventSlots : 0u) ||
             !impl->eligibleIndices.Allocate(
-                    impl->needsEligibleIndices ? eventSlots : 0u) ||
+                    !impl->needsEligibleIndices ? 0u : impl->sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !impl->sharedEligibleIndices.Allocate(
                     sharedEligibleIndices.size()) ||
             !impl->sparseReferences.Allocate(
@@ -11411,9 +11428,9 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->sparseSnapshotReferences.Allocate(
                     impl->sparseMutationPipeline ? scratchSlots : 0u) ||
             !impl->sparseEdits.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? candidates * impl->sparseEditCapacity : 0u) ||
             !impl->sparseScratchEdits.Allocate(
-                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
+                    impl->sparseMutationPipeline ? static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * impl->sparseEditCapacity : 0u) ||
             !impl->editBacking.Allocate(
                     impl->editStorageAliasesTemporary
                             ? 0u

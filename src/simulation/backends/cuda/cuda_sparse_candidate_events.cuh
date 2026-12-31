@@ -28,6 +28,12 @@ struct Storage {
     Event *scratchEdits = nullptr;
     std::uint32_t candidateStride = 0u;
     std::uint32_t eventCapacity = 0u;
+    // Of the edits alone: most passes change a few events of a thousand (0: as many as events).
+    std::uint32_t editCapacity = 0u;
+
+    FOREVERVALIDATOR_SPARSE_HD std::uint32_t Edits() const {
+        return editCapacity != 0u ? editCapacity : eventCapacity;
+    }
 };
 
 FOREVERVALIDATOR_SPARSE_HD inline std::uint64_t Offset(
@@ -660,7 +666,7 @@ public:
             bool hasEnd) {
         const std::uint64_t required =
                 static_cast<std::uint64_t>(operation + 1u) * 2u;
-        if (required > storage_.eventCapacity) {
+        if (required > storage_.Edits()) {
             return false;
         }
         operationTimes[operation * 2u] = start.timeMs;
@@ -816,7 +822,7 @@ public:
                             snapshotReference);
                     continue;
                 }
-                if (editCount_ >= storage_.eventCapacity) {
+                if (editCount_ >= storage_.Edits()) {
                     return false;
                 }
                 StoreEdit(
@@ -935,11 +941,11 @@ private:
 
     FOREVERVALIDATOR_SPARSE_HD bool EnsureEditCapacity(
             std::uint32_t additional) {
-        if (additional <= storage_.eventCapacity - editCount_) {
+        if (additional <= storage_.Edits() - editCount_) {
             return true;
         }
         CompactEdits();
-        return additional <= storage_.eventCapacity - editCount_;
+        return additional <= storage_.Edits() - editCount_;
     }
 
     FOREVERVALIDATOR_SPARSE_HD std::uint32_t LowerBoundTime(
@@ -1004,11 +1010,11 @@ private:
     FOREVERVALIDATOR_SPARSE_HD std::uint32_t AllocateEdit(
             const Event &event) {
         std::uint32_t editIndex = UINT32_MAX;
-        if (editCount_ < storage_.eventCapacity) {
+        if (editCount_ < storage_.Edits()) {
             editIndex = editCount_++;
         } else {
             for (std::uint32_t index = 0u;
-                 index < storage_.eventCapacity; ++index) {
+                 index < storage_.Edits(); ++index) {
                 if (!EditReferenced(index)) {
                     editIndex = index;
                     break;

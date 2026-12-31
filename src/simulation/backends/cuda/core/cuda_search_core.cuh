@@ -880,7 +880,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             if (progress == ResumeOver && HasKeptLane(a, a.who[lane])) { GiveLane(a, lane); car.waits = true; }   // (its run ended in the present kernel)
             if (progress == ResumeLater) car.waits = true;   // (it is kept for one that begins with another's record)
         }
-        if (*reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u) {
+        if (__any_sync(Everyone, *reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u)) {   // (the warp as one: the host writes the word at any time)
             // (what each had found so far)
             slot = a.who[lane];
             for (bool one = waited || paused || take(); one; one = take()) {
@@ -891,6 +891,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 a.candidateBestSamples[slot + 1u] = best;
                 a.resumeWords[lane] = ResumeOver;
             }
+            idle = 2u;   // (every warp once: with time left they would go round for ever)
             continue;
         }
         if (waited) {   // (the present kernel had no time for it. In the round's further turns it is on the list already: twice there, two threads would make its ticks)
