@@ -698,6 +698,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // The car at hand.
     hip::core::LaneState itsState;
     HipCandidatePhysicsState &state = itsState.state;
+#if defined(CORE_SAYS_SAMPLES)   // (a lane that gets no car in this turn has nothing there: whoever reads it all the same shall be seen)
+    CoreFill(&state, sizeof state);
+#endif
     SearchStateStorage<HipCandidatePhysicsState> judgedStorage;
     HipCandidatePhysicsState &judged = CoreScripted ? state : judgedStorage.value;   // (scripts change the car's race too)
     std::uint32_t *const its = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane), *const words = its + 2u;
