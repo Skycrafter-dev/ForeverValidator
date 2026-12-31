@@ -262,6 +262,24 @@ struct CoreLook {
     }
 };
 
+// How far a car may come in a tick, for what is said of it before the tick: with what it gains in it. (Looked at again when the tick is over.)
+__device__ __forceinline__ float FarthestInTick(const GmVec3 &speed, std::uint32_t tickMs) {
+    return sqrtf(speed.x * speed.x + speed.y * speed.y + speed.z * speed.z) * (1.001f * 1.0e-3f) * static_cast<float>(tickMs) + 1.0f;
+}
+__device__ __noinline__ bool NearMovers(const CoreArguments a, std::uint32_t clockMs, const GmVec3 at, float reach) {
+    const std::uint32_t since = clockMs - a.moverFirstMs, row = since / a.moverStepMs;   // (at a clock without a row: all of their ways)
+    const nearlist::MoverBox *const boxes = a.movers + (row < a.moverRows && row * a.moverStepMs == since ? (static_cast<std::size_t>(row) + 1u) * a.moverCount : 0u);
+    const std::uint32_t count = a.moverCount;
+    bool near = false;
+#pragma unroll 1
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        const nearlist::MoverBox &b = boxes[i];
+        // (true for what is no number)
+        near = near || !(fabsf(at.x - b.center[0]) > b.half[0] + reach || fabsf(at.y - b.center[1]) > b.half[1] + reach || fabsf(at.z - b.center[2]) > b.half[2] + reach);
+    }
+    return near;
+}
+
 // The end of a tick in stunts mode (vehicle::AfterContactsForStunts and cuda::stunts::Update). its: the car's record.
 __device__ __forceinline__ CudaStuntState &StuntsOf(std::uint32_t *its) { return *reinterpret_cast<CudaStuntState *>(its + CoreStuntsNow); }
 __device__ __noinline__ bool EndTickWithStunts(
@@ -719,6 +737,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     std::uint32_t forkAt = UINT32_MAX;   // where it leaves its record to another attempt
     std::uint32_t until = UINT32_MAX;   // the car goes on up to this tick only, which the present kernel has to make
+    [[maybe_unused]] std::uint32_t coldFor = 1u;   // so many ticks from there on (near a block that moves)
+    const auto coldUntil = [&](std::uint32_t first) { if constexpr (CoreRich && !CoreScripted) { const std::uint32_t end = first + coldFor; return (end < a.timelineTickCount ? end : a.timelineTickCount) - 1u; } else return first; };
+    const bool movers = CoreRich && !CoreScripted && a.moverCount != 0u;
     std::uint32_t pauses = 0u;          // (or one that waits for a later launch: CoreWaited, CoreRefused)
     const auto save = [&]() {
         constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
@@ -845,6 +866,15 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #endif
         load(true);
         until = here;
+        if constexpr (CoreRich && !CoreScripted) coldFor = 1u;
+    };
+    const auto leavesMovers = [&]() {   // (this one is near what moves: so are the next ones)
+        car.why = 0u;
+        pauses = 0u;
+        leaves();
+        coldFor = a.timelineTickCount - until;
+        if (coldFor > a.moverTicks) coldFor = a.moverTicks;
+        atomicAdd(a.whys + CoreNearMovers, coldFor);
     };
 
     {
@@ -896,7 +926,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             if (car.has && car.left == 0u && tickIndex == until) {
                 if (tickIndex != firstTick) save();
                 if (CoreByTable && pauses != 0u) { atomicAdd(a.whys + pauses, 1u); *a.goesOn = 1u; car.has = false; car.waits = true; } else
-                cold(tickIndex);
+                cold(coldUntil(tickIndex));
             }
             if (car.has && car.left == 0u && tickIndex >= a.timelineTickCount) finishes();
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
@@ -936,6 +966,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     car.why = 0u;
                     pauses = 0u;
                     leaves();
+                } else if (movers && (a.moverTicks >= a.timelineTickCount ||
+                                      NearMovers(a, state.raceClips.blockClockMs, state.body.current.position, a.moverReach + FarthestInTick(state.body.current.linearSpeed, a.tickDurationMs)))) {
+                    if constexpr (CoreRich && !CoreScripted) leavesMovers();
                 } else {
                     car.judging = judges && !car.targetDone && publicTime >= a.evaluationStartTimeMs;
                     if constexpr (CoreRich) ReadPreviousValues(*a.evaluator, judged, previousValues);
@@ -967,7 +1000,15 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         nearlist::Arrive(near, steps);
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
-        const bool gone = car.goes && !car.has;
+        bool gone = car.goes && !car.has;
+        if constexpr (CoreRich && !CoreScripted) if (movers && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
+            const GmVec3 &at = state.body.current.position;
+            const float x = at.x - previousPosition.x, y = at.y - previousPosition.y, z = at.z - previousPosition.z;
+            if (!(sqrtf(x * x + y * y + z * z) <= FarthestInTick(previousVelocity, a.tickDurationMs))) {
+                leavesMovers();
+                continue;
+            }
+        }
         std::int64_t stuntPoints = -1;
         if constexpr (CoreRich) {
             if (car.goes && !gone && car.left == 0u) {
@@ -1124,7 +1165,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     nearlist::Depart(near, steps);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
-    if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) cold(until);
+    if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) cold(coldUntil(until));
     if constexpr (CoreByTable) barren = __any_sync(Everyone, drove != 0u) ? 0u : barren + 1u;
     if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
     over = a.limits.ticks != 0u && late();

@@ -7733,6 +7733,13 @@ struct CudaSearchExecutor::Impl {
 #endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
+    DeviceAllocation<nearlist::MoverBox> coreMovers;   // (with blocks that move)
+    float moverReach = 0.0f;
+    std::uint32_t moverBoxes = 0u, moverFirstMs = 0u, moverStepMs = 1u, moverRows = 0u;
+    // Near them the present kernel drives. When it had most of a batch's ticks the search is its own, but for a batch now and then that looks again.
+    std::uint32_t moverBatches = 0u;   // that are still wholly its own
+    static constexpr std::uint32_t MoverRests = 31u;
+    static std::uint32_t MoverTicks() { static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MOVER_TICKS"); return said != nullptr ? std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10))) : 16u; }
     std::uint32_t coreBodies = 0u;
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
@@ -7783,7 +7790,11 @@ struct CudaSearchExecutor::Impl {
         coreWide = coreRich || !eightOrderedEllipsoids || !gearedDrive;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         CudaPackedSceneHeader head{};
-        if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
+        if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
+        const bool movers = head.movers.count != 0u;   // (only the wide core knows them)
+        if (movers && coreScripted) return refuse("moving blocks and scripts");
+        coreRich = coreRich || movers;
+        coreWide = coreWide || movers;
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
         if (cudaMemcpy(scene.data(), configuration.deviceScene, head.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
@@ -7803,12 +7814,21 @@ struct CudaSearchExecutor::Impl {
         if (!nearlist::MakeCar(car.data(), coreConstants->car, any)) return refuse("the car");
         // The cars that race clips put in its place, if they do not look the same to the contacts. (The lists are made for the largest.)
         std::vector<nearlist::Kind> kinds;
+        // How far from its place a car reaches, for the blocks that move: its wheels may hang lower than they rest.
+        moverReach = 0.0f;
+        const auto farthest = [&](const nearlist::Car &its) {
+            float squares = 0.0f;
+            for (int a = 0; a < 3; ++a) { const float far = std::max(std::fabs(its.low[a]), std::fabs(its.high[a])); squares += far * far; }
+            moverReach = std::max(moverReach, std::sqrt(squares) + 2.0f * its.wheelHalf + 2.0f);
+        };
+        farthest(coreConstants->car);
         for (std::uint32_t setup = 0u; setup < packed.raceClips.setupCount; ++setup) {
             kinds.emplace_back();
             std::memset(static_cast<void *>(&kinds.back()), 0, sizeof(nearlist::Kind));
             nearlist::Car &its = kinds.back().car, &usual = coreConstants->car;
             if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, its, &kinds.back().any)) return refuse("a car of the clips");
             for (std::uint32_t i = 0u; i < 8u; ++i) if (its.shape[i].wheel != usual.shape[i].wheel || its.shape[i].material != usual.shape[i].material) return refuse("clips that put the wheels elsewhere among the car's shapes");
+            farthest(its);
             usual.reach = std::max(usual.reach, its.reach); usual.flatness = std::max(usual.flatness, its.flatness);
         }
         if (std::all_of(kinds.begin(), kinds.end(), [&](const nearlist::Kind &one) { return std::memcmp(&one, &kinds[0], sizeof one) == 0; }) || kinds.size() > 65535u) {
@@ -7822,7 +7842,7 @@ struct CudaSearchExecutor::Impl {
         if (clips) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any, coreBodies);
         if (clips && !coreScripted) FillClipCars(*coreConstants, car.data(), drives, coreBodies);
         if (coreConstants->clipCars.table != 0u) drives.clear();
-        coreClips = coreConstants->clipCars.table != 0u && !judged;
+        coreClips = coreConstants->clipCars.table != 0u && !judged && !movers;
         coreConstants->any.configuration = configuration.deviceStaticConfiguration;
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
@@ -7839,8 +7859,11 @@ struct CudaSearchExecutor::Impl {
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
+        const nearlist::MoverRows rows = nearlist::RowsOfMovers(scene.data(), built, configuration.branchState.raceClips.blockClockMs, configuration.tickDurationMs, movers ? static_cast<std::uint32_t>(configuration.baselineTicks.size()) + 1u : 0u);
+        moverBoxes = static_cast<std::uint32_t>(built.movers.size()); moverFirstMs = rows.firstMs; moverStepMs = rows.stepMs; moverRows = rows.count;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) || !coreMovers.Allocate(rows.boxes.size()) ||
+            (!rows.boxes.empty() && cudaMemcpy(coreMovers.Get(), rows.boxes.data(), coreMovers.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             !coreNear.Allocate(std::max(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep, static_cast<std::size_t>(CoreTableBlocks(UINT32_MAX)))) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7848,7 +7871,7 @@ struct CudaSearchExecutor::Impl {
             (!kinds.empty() && cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
-            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
             return refuse("memory");
         }
         usesCore = true;
@@ -8026,6 +8049,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(coreGround);
         ADD_BYTES(coreDrives);
         ADD_BYTES(coreKinds);
+        ADD_BYTES(coreMovers);
         ADD_BYTES(coreNear);
         ADD_BYTES(coreCold);
         ADD_BYTES(coreRecords);
@@ -9168,6 +9192,11 @@ struct CudaSearchExecutor::Impl {
         a.clipDrives = coreDrives.Get();
         a.clipBodies = coreBodies;
         a.kinds = coreKinds.Get();
+        a.movers = coreMovers.Get();
+        a.moverCount = moverBoxes;
+        a.moverFirstMs = moverFirstMs; a.moverStepMs = moverStepMs; a.moverRows = moverRows;
+        a.moverTicks = moverBatches != 0u ? timelineTickCount : MoverTicks();
+        a.moverReach = moverReach;
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
 #if FOREVERVALIDATOR_CORE_MAP
@@ -10002,6 +10031,12 @@ struct CudaSearchExecutor::Impl {
         cudaEventRecord(simulationFinished.Get());
         inputLaunches.Mark(false);
 #if FOREVERVALIDATOR_SEARCH_CORE
+        if (usesCore && pooled && moverBoxes != 0u) {
+            std::uint32_t whys[CoreWhys]{};
+            if (moverBatches != 0u) --moverBatches;
+            else if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess && whys[CoreNearMovers] / 3u > whys[CoreDrove]) moverBatches = MoverRests;
+            if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "moving blocks: %u boxes at %u clocks, %u ticks near them left, %u driven, %u batches for the other kernel\n", moverBoxes, moverRows, whys[CoreNearMovers], whys[CoreDrove], moverBatches);
+        }
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
             if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess) {

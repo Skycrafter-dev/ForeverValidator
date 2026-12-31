@@ -10,6 +10,7 @@
 #include <vector>
 #include "simulation/backends/cuda/cuda_scene_storage.h"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
+#include "engine/scene/tmunlimiter_motion.h"
 namespace nearlist {
 using namespace forevervalidator::simulation;
 // The wide core (cuda_search_core_wide.cu) drives any car, the other one the Stadium car's shapes alone: eight ellipsoids in the body's own space.
@@ -119,7 +120,12 @@ inline Scene SceneOf(const Node *nodes, const std::uint32_t *order, const Ground
     const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *const at = static_cast<const char *>(there);
     return {nodes, order, ground, root, reinterpret_cast<const CudaSceneSurfacePlace *>(at + h.surfacePlaces.offset), reinterpret_cast<const CudaSceneMeshLeaf *>(at + h.meshLeaves.offset), reinterpret_cast<const std::uint32_t *>(at + h.materials.offset)};
 }
-struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
+// All places that some surfaces of moving blocks go through.
+struct alignas(16) MoverBox { float center[3], half[3], unused[2]; };
+// (movers: what moves is not in the tree. A car that comes near any of these boxes is not the core's)
+// The boxes of the moving blocks, in the order of Built::movers: first over all of their ways, then as they are at each of these clocks (count 0: not known).
+struct MoverRows { std::vector<MoverBox> boxes; std::uint32_t firstMs = 0u, stepMs = 1u, count = 0u; };
+struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; std::vector<MoverBox> movers; std::vector<std::vector<std::uint32_t>> moverSurfaces; };
 
 struct Item { float low[3], high[3]; std::uint32_t child, surface; };
 inline std::uint32_t Build(std::vector<Item> &items, std::size_t from, std::size_t to, std::vector<Node> &nodes) {
@@ -237,6 +243,85 @@ inline std::vector<std::uint32_t> PairUp(const CudaSceneMeshLeaf *leaves, const 
 #endif
     return partner;
 }
+// No more boxes than MostMovers: neighbours get one together.
+constexpr std::size_t MostMovers = 64u;
+inline MoverBox Together(const MoverBox &l, const MoverBox &r) {
+    MoverBox to{};
+    for (int a = 0; a < 3; ++a) {
+        const float from = std::min(l.center[a] - l.half[a], r.center[a] - r.half[a]), end = std::max(l.center[a] + l.half[a], r.center[a] + r.half[a]);
+        to.center[a] = 0.5f * (from + end); to.half[a] = 0.5f * (end - from) + 0.01f + 1.0e-6f * std::fabs(to.center[a]);
+    }
+    return to;
+}
+inline void MergeMovers(std::vector<MoverBox> &boxes, std::vector<std::vector<std::uint32_t>> &surfaces) {
+    while (boxes.size() > MostMovers) {
+        float low[3], high[3];
+        for (int a = 0; a < 3; ++a) { low[a] = 1e30f; high[a] = -1e30f; for (const MoverBox &b : boxes) { low[a] = std::min(low[a], b.center[a]); high[a] = std::max(high[a], b.center[a]); } }
+        const int along = high[0] - low[0] >= high[1] - low[1] ? (high[0] - low[0] >= high[2] - low[2] ? 0 : 2) : high[1] - low[1] >= high[2] - low[2] ? 1 : 2;
+        std::vector<std::size_t> order(boxes.size());
+        for (std::size_t i = 0u; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t l, std::size_t r) { return boxes[l].center[along] < boxes[r].center[along]; });
+        std::vector<MoverBox> fewer; std::vector<std::vector<std::uint32_t>> its;
+        for (std::size_t i = 0u; i < order.size(); i += 2u) {
+            fewer.push_back(boxes[order[i]]); its.push_back(surfaces[order[i]]);
+            if (i + 1u == order.size()) break;
+            const std::vector<std::uint32_t> &other = surfaces[order[i + 1u]];
+            fewer.back() = Together(fewer.back(), boxes[order[i + 1u]]); its.back().insert(its.back().end(), other.begin(), other.end());
+        }
+        boxes = std::move(fewer); surfaces = std::move(its);
+    }
+}
+// Where they are in the ticks of a search. (Not for so many places that it would keep the search waiting.)
+inline MoverRows RowsOfMovers(const void *packed, const Built &built, std::uint32_t firstMs, std::uint32_t stepMs, std::uint32_t count) {
+    MoverRows rows; rows.boxes = built.movers;
+    const auto *base = static_cast<const std::byte *>(packed);
+    const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed);
+    if (built.movers.empty() || stepMs == 0u || static_cast<std::size_t>(count) * h.movers.count > 300000u || static_cast<std::size_t>(count) * built.movers.size() > 1000000u) return rows;
+    const auto *surfaces = reinterpret_cast<const CudaSceneSurface *>(base + h.surfaces.offset);
+    const auto *cells = reinterpret_cast<const CudaSceneMeshCell *>(base + h.meshCells.offset);
+    const auto *motions = reinterpret_cast<const CudaSceneSurfaceMotion *>(base + h.surfaceMotions.offset);
+    const auto *movers = reinterpret_cast<const CudaSceneMover *>(base + h.movers.offset);
+    const auto *keys = reinterpret_cast<const tmunlimiter_motion::Key *>(base + h.motionKeys.offset);
+    const auto *links = reinterpret_cast<const GmIso4 *>(base + h.motionLinks.offset);
+    std::map<std::uint32_t, MoverBox> meshes;   // (in their own space)
+    for (const auto &group : built.moverSurfaces) for (std::uint32_t surface : group) {
+        const CudaSceneSurface &s = surfaces[surface];
+        if (meshes.count(s.firstOctreeCell) != 0u) continue;
+        MoverBox box{}; bool any = false;
+        for (std::uint32_t k = 0u; k < s.octreeCellCount; ++k) if (const auto &cell = cells[s.firstOctreeCell + k]; cell.hasTriangle) {
+            const GmVec3 &c = cell.bounds.center, &e = cell.bounds.halfExtents;
+            const MoverBox one{{c.x, c.y, c.z}, {e.x, e.y, e.z}, {}};
+            box = any ? Together(box, one) : one; any = true;
+        }
+        if (!any) for (float &half : box.half) half = -1.0e30f;   // (never met)
+        meshes.emplace(s.firstOctreeCell, box);
+    }
+    rows.boxes.reserve((static_cast<std::size_t>(count) + 1u) * built.movers.size());
+    std::vector<GmIso4> places(h.movers.count);
+    for (std::uint32_t row = 0u; row < count; ++row) {
+        for (std::uint32_t m = 0u; m < h.movers.count; ++m) places[m] = TMUnlimiterMovedLocation(tmunlimiter_motion::Keys{keys + movers[m].firstKey, movers[m].keyCount, movers[m].wave}, movers[m].blockLocation, firstMs + row * stepMs);
+        for (const auto &group : built.moverSurfaces) {
+            MoverBox box{};
+            for (std::size_t i = 0u; i < group.size(); ++i) {
+                const CudaSceneSurfaceMotion &motion = motions[group[i]];
+                GmIso4 place = places[motion.mover];
+                for (std::uint32_t link = 0u; link < motion.linkCount; ++link) place = tmunlimiter_motion::Compose(links[motion.firstLink + link], place);
+                const MoverBox &mesh = meshes.at(surfaces[group[i]].firstOctreeCell);
+                const GmVec3 turned = tmunlimiter_motion::Turned(place.rotation, {mesh.center[0], mesh.center[1], mesh.center[2]});
+                const float *r = &place.rotation.basisX.x, *t = &place.translation.x, *c = &turned.x;
+                MoverBox one{};
+                for (int a = 0; a < 3; ++a) {
+                    one.center[a] = c[a] + t[a];
+                    one.half[a] = std::fabs(r[a]) * mesh.half[0] + std::fabs(r[3 + a]) * mesh.half[1] + std::fabs(r[6 + a]) * mesh.half[2] + 0.05f + 4.0e-6f * (std::fabs(c[a]) + std::fabs(t[a]));
+                }
+                box = i == 0u ? one : Together(box, one);
+            }
+            rows.boxes.push_back(box);
+        }
+    }
+    rows.firstMs = firstMs; rows.stepMs = stepMs; rows.count = count;
+    return rows;
+}
 // skewed: whether a surface is turned by what is no rotation, which only the wide core knows what to do with (null: such a scene is refused).
 inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
     Built out;
@@ -250,10 +335,10 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
     const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(base + h.surfacePlaces.offset);
     const auto *normals = reinterpret_cast<const CudaSceneMeshLeafNormal *>(base + h.meshLeafNormals.offset);
     if (h.meshCells.count >= 1u << 27u) return bad("too many triangles");
-    if (h.movers.count != 0u) return bad("moving blocks");
     if (h.surfaces.count >= NoSurface) return bad("too many surfaces");
     out.order.assign(h.surfaces.count, 0u);
     for (std::uint32_t i = 0u; i < h.surfaces.count; ++i) for (std::uint32_t v : {surfaces[i].firstMaterial, surfaces[i].materialCount, 0u, 0u}) out.ground.push_back(v);
+    const auto *motions = reinterpret_cast<const CudaSceneSurfaceMotion *>(base + h.surfaceMotions.offset);
     std::map<std::uint32_t, std::uint32_t> roots;
     std::vector<Item> top;
     std::uint64_t order = 0u;
@@ -265,6 +350,14 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
             const auto &cell = walk[range.firstCell + i];
             if (cell.surfaceIndex >= h.surfaces.count) continue;
             const auto &s = surfaces[cell.surfaceIndex];
+            if (h.movers.count != 0u && motions[cell.surfaceIndex].mover != CudaSceneSurfaceMotion::Still) {
+                if (!seen.insert(cell.surfaceIndex).second) return bad("a surface twice");
+                out.order[cell.surfaceIndex] = static_cast<std::uint32_t>(++order) - s.firstOctreeCell; order += s.octreeCellCount;   // (nobody asks for it; the others keep their places)
+                const GmVec3 &c = cell.bounds.center, &e = cell.bounds.halfExtents;
+                out.movers.push_back({{c.x, c.y, c.z}, {e.x, e.y, e.z}, {}});
+                out.moverSurfaces.push_back({cell.surfaceIndex});
+                continue;
+            }
             if (s.type != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Mesh)) return bad("a surface that is no mesh");
             // a place that is no rigid motion?
             const auto &w = places[cell.surfaceIndex].localToWorld.rotation, &m = places[cell.surfaceIndex].worldToLocal.rotation;
@@ -306,6 +399,7 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
     if (order >= 1u << 27u) return bad("too many triangles");
     for (std::uint32_t i = 0u; i < h.surfaces.count; ++i) out.ground[4u * i + 2u] = out.order[i];
     if (!top.empty()) out.root = Build(top, 0u, top.size(), out.nodes);
+    MergeMovers(out.movers, out.moverSurfaces);
     return out;
 }
 // 'any': not only the Stadium car.
