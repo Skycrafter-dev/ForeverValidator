@@ -13,6 +13,12 @@
   those of game 2.11.4 (United's race medals) and TMr.6 replays with several
   ghosts, whose inputs can now be read. A replay that holds no inputs says so
   instead of "could not be decoded".
+- CUDA and HIP searches end an attempt with its finish for every target, as the
+  CPU does: velocity, point, pose, distance, volume and gate targets went on
+  scoring the car after it, when their window reached that far.
+- CUDA and HIP searches find a checkpoint or distance target's checkpoint by its
+  map slot in a tick that takes several, however many, and rank a finish at the
+  best's very time with fewer inputs first.
 
 ## 0.2.5
 
