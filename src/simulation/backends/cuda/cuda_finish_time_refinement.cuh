@@ -213,7 +213,8 @@ __device__ inline bool RefineTransition(
             return reject();
         }
     }
-    if (upper >= static_cast<double>(incumbentUpperNs)) {
+    // (at the very time it can still win with fewer inputs)
+    if (upper > static_cast<double>(incumbentUpperNs)) {
         return reject();
     }
     estimate->lowerBoundNs =
@@ -232,7 +233,7 @@ __device__ inline void FinishAtTickStart(
         std::uint64_t incumbentUpperNs,
         Refinement &output) {
     const std::uint64_t tickStartNs = TickStartNanoseconds(tick.timeMs);
-    output.rejected = tickStartNs >= incumbentUpperNs;
+    output.rejected = tickStartNs > incumbentUpperNs;
     output.present = !output.rejected && tickStartNs != 0u;
     output.failed = !output.rejected && !output.present;
     output.estimate.lowerBoundNs = tickStartNs - 1u;
