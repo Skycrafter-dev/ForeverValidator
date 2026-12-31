@@ -3462,7 +3462,10 @@ struct PhysicsSandbox::Impl {
             deterministicScope.Restore();
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
-                                 "sandbox simulation could not start"));
+                                 start == ReplaySimulationRunResult::CudaUnavailable
+                                         ? "sandbox simulation could not start: its graphics engine is "
+                                           "unavailable in this build or on this computer"
+                                         : "sandbox simulation could not start"));
         }
         const ReplaySimulationRunResult advanced =
                 AdvanceControlPlan(0u, targetCursor);

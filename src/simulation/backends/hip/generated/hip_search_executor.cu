@@ -7924,12 +7924,14 @@ __global__ void FinalizeSearchBatchKernel(
 
 }  // namespace
 
-#if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
-
+#if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS) || defined(FOREVERVALIDATOR_HIP_CORE_KERNEL)
 namespace {
-// (this file makes no sessions, and nothing is kept for one)
+// (a file of kernels makes no sessions, and nothing is kept for one)
 bool GiveUpIdleMemory() { return false; }
 }  // namespace
+#endif
+
+#if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
 
 const void *HipScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
     constexpr auto Handling = HipHandlingSpecialization::Generic;

@@ -7920,12 +7920,14 @@ __global__ void FinalizeSearchBatchKernel(
 
 }  // namespace
 
-#if defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS)
-
+#if defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS) || defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
 namespace {
-// (this file makes no sessions, and nothing is kept for one)
+// (a file of kernels makes no sessions, and nothing is kept for one)
 bool GiveUpIdleMemory() { return false; }
 }  // namespace
+#endif
+
+#if defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS)
 
 const void *CudaScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
     constexpr auto Handling = CudaHandlingSpecialization::Generic;
