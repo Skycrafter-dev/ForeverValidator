@@ -1229,6 +1229,9 @@ double LaunchMs() {
     }();
     return ms;
 }
+// So many launches of a batch are queued at once at most, a quarter of a second of them: a search that is stopped waits for
+// those that are queued, and a batch may need thousands.
+std::uint32_t MostQueued() { return LaunchMs() > 0.0 ? static_cast<std::uint32_t>(std::clamp(250.0 / LaunchMs(), 2.0, 64.0)) : 1u; }
 }  // namespace
 
 // Lanes per multiprocessor (compute unit) on a map with scripts; 0: as many as the memory holds.
@@ -1277,7 +1280,7 @@ bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *
 bool SearchEngine::Dev::Launch(JobSet &js, std::uint32_t launches, std::string *error) {
     LanesLaunch &l = js.launch;
     KernelStats *stats = static_cast<KernelStats *>(js.stats.ptr);
-    if (js.space.sliceTime == 0ull) launches = 1u;
+    launches = js.space.sliceTime == 0ull ? 1u : std::min(launches, MostQueued());
     for (std::uint32_t k = 0u; k < launches; ++k) {
         if (l.launched != 0u &&
             !Check(cudaMemsetAsync(&stats->slices, 0, offsetof(SliceWords, longest), js.stream), "slice", error)) return false;
@@ -1398,7 +1401,9 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
                 if (!Check(cudaMemGetInfo(&free, &total), "Twin Stunts memory headroom", error) ||
                     !::forevervalidator::simulation::GpuAllocationFitsBudget(
                         (newJobs ? judgeBytes : 0u) + (newControls ? controlBytes : 0u), free, total)) {
-                    if (error && error->empty()) *error = "Twin GPU Stunts allocation exceeds device memory headroom";
+                    if (error && error->empty())
+                        *error = std::string(::forevervalidator::simulation::kGpuMemoryShortfall) + std::to_string(free >> 20u) + " MiB of the card's " + std::to_string(total >> 20u) +
+                                 " are free with approximate physics on it, fewer than what stays free for the desktop: a search for stunt points needs more, or exact physics";
                     return false;
                 }
                 if ((newJobs && !js.stuntJobs.Alloc(judgeBytes, error)) ||
@@ -1728,12 +1733,16 @@ bool SearchEngine::WriteTables(const unsigned char *host, std::size_t offset, st
                  error);
 }
 
-const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::string *error) {
+const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::string *error, const std::function<bool()> *cancel) {
     *stats = SearchStats{};
     JobSet &js = dev_->sets[set];
     if (js.n == 0u) return nullptr;
     if (!Check(cudaStreamSynchronize(js.stream), "SearchKernel", error) || !dev_->Lives(js, error)) return nullptr;
     while (!dev_->Finished(js, stats)) {
+        if (cancel != nullptr && *cancel && (*cancel)()) {
+            stats->cancelled = true;
+            return nullptr;
+        }
         cudaEventRecord(js.e0, js.stream);
         if (!dev_->Launch(js, js.launch.launched, error)) return nullptr;
         cudaEventRecord(js.e1, js.stream);
@@ -1747,6 +1756,16 @@ const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::stri
     const SearchResult *out = static_cast<const SearchResult *>(js.hResults.p);
     for (std::size_t i = 0; i < js.n; ++i) stats->ticks += out[i].ticks;
     return out;
+}
+
+bool SearchEngine::Rest(std::string *error) {
+    for (int set = 0; set < dev_->used; ++set) {
+        JobSet &js = dev_->sets[set];
+        if (!Check(cudaStreamSynchronize(js.stream), "SearchLanesKernel", error) ||
+            (js.post != nullptr && !Check(cudaStreamSynchronize(js.post), "SearchLanesKernel outcomes", error)))
+            return false;
+    }
+    return true;
 }
 
 bool SearchEngine::ReserveJobs(std::size_t jobs, std::string *error) {

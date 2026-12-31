@@ -3298,7 +3298,8 @@ private:
         const std::vector<std::uint32_t> &jobs = b.jobs[k];
         const std::uint64_t f0 = Tsc();
         tw::gpu::SearchStats st;
-        const tw::gpu::SearchResult *results = gpu_->Collect(b.sets[k], &st, &error);
+        const tw::gpu::SearchResult *results = gpu_->Collect(b.sets[k], &st, &error, waitCancel_);
+        if (st.cancelled) throw GivenUp{};
         if (results == nullptr && !jobs.empty()) throw std::runtime_error(error);
         const std::uint64_t f1 = Tsc();
         t.kernelMs += st.kernelMs;
@@ -3704,6 +3705,7 @@ private:
     bool DevWait(int set, tw::gpu::SearchStats *st, std::string *error) {
         if (!gpu_->Wait(set, st, error)) return false;
         while (st->open) {
+            if (waitCancel_ != nullptr && *waitCancel_ && (*waitCancel_)()) throw GivenUp{};
             if (!gpu_->Continue(set, error) || !DevOutcomes(set, error) || !gpu_->Wait(set, st, error)) return false;
         }
         return true;
@@ -3963,14 +3965,24 @@ private:
         for (auto &worker : workers_) worker->generator.Fit();
     }
 
+    // A batch given up while the device was on it (Execute's cancel, asked between groups of launches): thrown from the wait to
+    // Execute, whose batch is then cancelled as a whole and whose sets are free again (GiveUp).
+    struct GivenUp {};
+    const std::function<bool()> *waitCancel_ = nullptr;
+    void GiveUp() {
+        std::string error;
+        gpu_->Rest(&error);
+        devAhead_.clear();
+        ahead_ = GpuBatch{};
+        kept_.reset();
+        PassAroundWallsOn(false);
+    }
+
     // The host path's batch run ahead (RunGpuBatchOnce), waited for and forgotten: before anything it was judged with, or
     // the job set it runs on, changes.
     void DropHostAhead() {
         std::string error;
-        for (std::size_t k = 0; ahead_.valid && k < ahead_.jobs.size(); ++k) {
-            tw::gpu::SearchStats st;
-            gpu_->Collect(ahead_.sets[k], &st, &error);
-        }
+        if (ahead_.valid) gpu_->Rest(&error);
         ahead_ = GpuBatch{};
     }
 
@@ -4418,6 +4430,10 @@ private:
             constexpr bool kept = false;
 #endif
             std::vector<SlotResult> slots(count);
+#if FOREVERVALIDATOR_TWIN_GPU
+            waitCancel_ = &cancel;
+            struct Forget { const std::function<bool()> **asked; ~Forget() { *asked = nullptr; } } forget{&waitCancel_};
+#endif
             if (kept) {
 #if FOREVERVALIDATOR_TWIN_GPU
                 slots = std::move(kept->slots);
@@ -4650,6 +4666,13 @@ private:
             result.winnerKernelMilliseconds = metrics_.selectionMilliseconds;
             result.winnerStateCaptureKernelMilliseconds = metrics_.verificationMilliseconds;
             return result;
+#if FOREVERVALIDATOR_TWIN_GPU
+        } catch (const GivenUp &) {
+            GiveUp();
+            result.status = CudaSearchStatus::Cancelled;
+            result.diagnostic = std::string("twin search batch status: ") + CudaSearchStatusName(result.status);
+            return result;
+#endif
         } catch (const std::bad_alloc &) {
             result.status = CudaSearchStatus::CapacityExceeded;
             result.diagnostic = "twin search host allocation failed";
