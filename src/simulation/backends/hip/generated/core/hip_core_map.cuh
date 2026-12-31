@@ -177,6 +177,7 @@ public:
     std::uint32_t BodyEntries() const { return 8u * usedNow[1]; }
     std::size_t Bytes() const { return fixed + lists.HeldBytes() + bodyLists.HeldBytes() + boxes.HeldBytes() + wheelCells.HeldBytes() + bodyCells.HeldBytes(); }
     double Milliseconds() const { return milliseconds; }
+    double LongestFilling() const { return longestFilling; }   // (of those that were measured)
     bool Full() const { return full; }
     // (it was full again soon after it had been made anew)
     bool Exhausted() const { return exhausted; }
@@ -211,7 +212,9 @@ private:
     std::uint32_t cleared = 0u;
     std::uint32_t asked = 0u, renewals = 0u, launches = 0u, renewedAt = 0u;
     hipError_t error = hipSuccess;
-    double milliseconds = 0.0;
+    double milliseconds = 0.0, longestFilling = 0.0;
+    Event fillBegan, fillOver;   // (of one filling at a time: the ones that come while it is under way go unmeasured)
+    bool fillMeasured = false;
 
     std::size_t Places() const { const auto &size = plan.maker.table.size; return std::size_t{size[0]} * size[1] * size[2]; }
     void Do(hipError_t now) { if (error == hipSuccess) error = now; }
@@ -357,7 +360,12 @@ private:
         const auto fill = [&] {
             a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.lists = lists.Get(); a.bodyLists = bodyLists.Get(); a.boxes = boxes.Get(); a.most[0] = static_cast<std::uint32_t>(lists.Count()); a.most[1] = static_cast<std::uint32_t>(std::min(bodyLists.Count(), boxes.Count()) / 8u);
             Do(hipMemsetAsync(slots.Get(), 0, (std::size_t{a.slotMask} + 1u) * sizeof(nearlist::FillSlot)));
+            float its = 0.0f;
+            const bool free = !fillMeasured || hipEventQuery(fillOver.Get()) == hipSuccess;
+            if (free && fillMeasured && hipEventElapsedTime(&its, fillBegan.Get(), fillOver.Get()) == hipSuccess) longestFilling = std::max(longestFilling, static_cast<double>(its));
+            if (free) fillMeasured = fillBegan.Valid() && fillOver.Valid() && hipEventRecord(fillBegan.Get()) == hipSuccess;
             if (error == hipSuccess) Do(LaunchMapFill(a));
+            if (free && fillMeasured) fillMeasured = hipEventRecord(fillOver.Get()) == hipSuccess;
         };
         if (Spare(false)) { fill(); return; }
         if (error == hipSuccess) Do(hipMemcpy(usedNow, used.Get(), sizeof usedNow, hipMemcpyDeviceToHost));

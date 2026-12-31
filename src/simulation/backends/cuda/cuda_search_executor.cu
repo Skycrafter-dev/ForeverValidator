@@ -626,8 +626,14 @@ public:
     double LongestMilliseconds() const { return longest_; }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
-    // Asked with each slice that is over, in their order: its slot, whether it ran to its time limit, its milliseconds.
+    // Asked with each slice that is over, in their order: its slot, whether it ran to its time limit, its milliseconds (with all that was done before its
+    // kernel: LongestMilliseconds() and the next slices' length go by the kernel alone, where KernelBegins() said when that is).
     std::function<void(std::uint32_t, bool, double)> measured;
+    // From within 'launch': the slice's kernel comes now, and what went before it were others (the map table's), or the processor's time.
+    void KernelBegins() {
+        Slice &slice = slices_[(first_ + queued_) % kSlots];
+        slice.apart = slice.kernel.Valid() && cudaEventRecord(slice.kernel.Get()) == cudaSuccess;
+    }
     // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
     // a kernel that never gets further must not hold the search for ever.
     std::uint32_t mostStalls = UINT32_MAX;
@@ -639,9 +645,11 @@ private:
     static constexpr std::uint32_t kDepth = 2u;
     struct Slice {
         Event started;
+        Event kernel;
         Event finished;
         std::uint32_t slot = 0u;
         bool timed = false;
+        bool apart = false;   // (kernel is recorded)
     };
 
     SliceLimits Limits() const {
@@ -663,6 +671,7 @@ private:
             return cudaErrorMemoryAllocation;
         }
         cudaEventRecord(slice.started.Get());
+        slice.apart = false;
         cudaError_t error = cudaMemsetAsync(runningDevice + slot, 0, sizeof(*runningDevice));
         if (error == cudaSuccess) {
             error = launch(resumed, limits, runningDevice + slot);
@@ -715,9 +724,10 @@ private:
         float milliseconds = 0.0f;
         if (cudaEventElapsedTime(&milliseconds, slice.started.Get(),
                                  slice.finished.Get()) == cudaSuccess) {
+            if (measured) measured(slice.slot, timed, milliseconds);
+            if (float its = 0.0f; slice.apart && cudaEventElapsedTime(&its, slice.kernel.Get(), slice.finished.Get()) == cudaSuccess) milliseconds = its;
             longest_ = std::max(longest_, static_cast<double>(milliseconds));
             if (Traces()) trace_.push_back({milliseconds, lastRunning_});
-            if (measured) measured(slice.slot, timed, milliseconds);
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
@@ -8579,6 +8589,13 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t scriptStackWords = 1024u;
     CudaCandidateScripts globalBestScripts;
 
+    // Of the map table's fillings (of 256 blocks at the most, four kernels one after the other), as far as this session has seen.
+    double LongestFilling() const {
+#if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
+        if (coreMap.Get() != nullptr) return coreMap.Get()->LongestFilling();
+#endif
+        return 0.0;
+    }
     bool Scripted() const { return configuration.scripts.has_value(); }
 
     CudaRaceScriptPlaces ScriptPlaces() const {
@@ -9976,7 +9993,8 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_SEARCH_CORE
     // One slice of the core search: the core kernel, then the present one for
     // what that left to it. left: the attempts that go on, as an earlier slice said (0: none did yet).
-    cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running, std::uint32_t left) {
+    cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running, SlicedLaunch &slices) {
+        const std::uint32_t left = slices.LastRunning();
         CoreArguments a{};
         a.scene = configuration.deviceScene;
         a.clipDrives = coreDrives.Get();
@@ -9996,6 +10014,7 @@ struct CudaSearchExecutor::Impl {
         const bool wantsTable = coreMap.Get() != nullptr && (coreWay != nullptr ? coreWay->Next() : coreLaunches % 16u != 15u);
         if (wantsTable) {
             PrepareCoreMap(a.map);
+            slices.KernelBegins();
             if (coreWay != nullptr && a.map.bricks == nullptr) coreWay->Without();
         }
 #endif
@@ -10918,7 +10937,7 @@ struct CudaSearchExecutor::Impl {
                                           std::uint32_t *running) {
             if (pooled) {
 #if FOREVERVALIDATOR_SEARCH_CORE
-                if (usesCore) return LaunchCore(simulation, resumed, limits, running, simulationSlices.LastRunning());
+                if (usesCore) return LaunchCore(simulation, resumed, limits, running, simulationSlices);
 #endif
                 GroupLanes(simulation, slices++);
             }
@@ -10985,8 +11004,8 @@ struct CudaSearchExecutor::Impl {
                 if (coreWay != nullptr) std::fprintf(stderr, "the way to the contacts: %s, at the last decision the table was %.2f times as fast\n", coreWay->Name(), coreWay->Gain());
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
-                    std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card), made anew %u times%s\n",
-                                 whys[CoreWaited], whys[CoreRefused], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Waits(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
+                    std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card, the longest filling %.1f ms), made anew %u times%s\n",
+                                 whys[CoreWaited], whys[CoreRefused], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Waits(), map->LongestFilling(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
                 }
 #endif
             }
@@ -11153,7 +11172,7 @@ struct CudaSearchExecutor::Impl {
                     simulationSlices.Finish();
                     MeasurePieces();
                     result.simulationLaunches = simulationSlices.Launches();
-                    result.longestLaunchMilliseconds = std::max(inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds());
+                    result.longestLaunchMilliseconds = std::max({inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds(), LongestFilling()});
                     return result;
                 }
             }
@@ -11388,6 +11407,7 @@ struct CudaSearchExecutor::Impl {
                 {fresh ? inputLaunches.LongestMilliseconds() : 0.0,
                  Sliced() ? simulationSlices.LongestMilliseconds()
                           : result.simulationKernelMilliseconds,
+                 LongestFilling(),
                  result.winnerReductionKernelMilliseconds,
                  Sliced() ? captureSlices.LongestMilliseconds()
                           : result.winnerStateCaptureKernelMilliseconds,
