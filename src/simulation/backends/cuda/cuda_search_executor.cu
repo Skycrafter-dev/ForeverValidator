@@ -4128,7 +4128,14 @@ struct BaselineSnapshots {
     std::uint32_t lastTick = 0u;
     const std::uint32_t *startTicks = nullptr;
     const std::uint32_t *order = nullptr;
+    // With scripts, what they had done by then: CudaRaceScriptState and the
+    // memory, for each snapshot.
+    const std::uint32_t *scripts = nullptr;
+    std::uint32_t scriptWords = 0u;
 
+    __device__ const std::uint32_t *ScriptsAt(std::uint32_t snapshot, const std::uint32_t *atBranch) const {
+        return snapshot == 0u || scripts == nullptr ? atBranch : scripts + static_cast<std::size_t>(snapshot) * scriptWords;
+    }
     __device__ std::uint32_t At(std::uint32_t slot) const {
         const std::uint32_t tick =
                 startTicks[slot] < lastTick ? startTicks[slot] : lastTick;
@@ -6664,6 +6671,9 @@ __global__ __launch_bounds__(
     if (!resumed && finishCheckpointTicks != nullptr) {
         finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     }
+    if constexpr (Scripted) {
+        if (!resumed) scriptLaunch.start = snapshots.ScriptsAt(snapshot, scriptLaunch.start);
+    }
     auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
             state, configurationData, sceneData, scriptLaunch, slot, !resumed);
     // (over, unless this slice ends with it still running)
@@ -8222,6 +8232,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> startCounts;
     DeviceAllocation<std::uint32_t> snapshotWords;
     DeviceAllocation<std::uint32_t> snapshotRunning;
+    DeviceAllocation<std::uint32_t> snapshotScripts;   // (BaselineSnapshots::scripts)
     std::uint32_t snapshotCount = 0u;
     // Recorded, or tried: not again for this baseline.
     bool snapshotsTried = false;
@@ -8690,6 +8701,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(startCounts);
         ADD_BYTES(snapshotWords);
         ADD_BYTES(snapshotRunning);
+        ADD_BYTES(snapshotScripts);
         ADD_BYTES(poolTaken);
         ADD_BYTES(aheadFacts);
         ADD_BYTES(poolLanes);
@@ -10216,7 +10228,7 @@ struct CudaSearchExecutor::Impl {
     // (0: only at the branch). Up to the first tick judged, no program has
     // read anything of the attempt.
     std::uint32_t LastStartTick() const {
-        if (Scripted() || TemporalWords() != 0u || timelineTickCount < 2u) {
+        if (TemporalWords() != 0u || timelineTickCount < 2u) {
             return 0u;
         }
         if (!ProgramsReadSearch()) return timelineTickCount - 1u;
@@ -10239,8 +10251,12 @@ struct CudaSearchExecutor::Impl {
         snapshots.lastTick = lastStartTick;
         snapshots.startTicks = startTicks.Get();
         snapshots.order = laneOrder.Get();
+        snapshots.scripts = snapshotScripts.Get();
+        snapshots.scriptWords = SnapshotScriptWords();
         return snapshots;
     }
+    // Of a candidate's scripts what lasts (CudaRaceScriptPlaces).
+    std::uint32_t SnapshotScriptWords() const { return Scripted() ? CudaRaceScriptPlaces::Memory + scriptMemoryWords : 0u; }
 
     // The candidates that drive: of those that are alike only one.
     const bool *DrivingCandidates() const {
@@ -10366,13 +10382,21 @@ struct CudaSearchExecutor::Impl {
         });
     }
 
+    void ReleaseSnapshots() {
+        snapshotCount = 0u;
+        snapshotWords.Reset();
+        snapshotRunning.Reset();
+        snapshotScripts.Reset();
+    }
     // Memory for the baseline's snapshots; false: none are kept (the
     // candidates then begin at the branch).
     bool ReserveSnapshots() {
         constexpr std::uint32_t LeastInterval = 2u;
-        constexpr std::uint32_t MostSnapshots = 256u;
+        std::uint32_t MostSnapshots = 256u;
         snapshotCount = 0u;
         if (FOREVERVALIDATOR_SEARCH_SNAPSHOTS == 0) return false;
+        // (fewer of them for scripts with much memory)
+        while (MostSnapshots > 16u && std::size_t{MostSnapshots} * SnapshotScriptWords() * sizeof(std::uint32_t) > std::size_t{64u} << 20u) MostSnapshots /= 2u;
         snapshotInterval = std::max(
                 LeastInterval, (lastStartTick + MostSnapshots) / MostSnapshots);
         const std::uint32_t records = lastStartTick / snapshotInterval + 1u;
@@ -10381,10 +10405,10 @@ struct CudaSearchExecutor::Impl {
         if (!snapshotWords.Allocate(
                     static_cast<std::size_t>(records) *
                     SimulationRecordWords()) ||
-            !snapshotRunning.Allocate(records)) {
+            !snapshotRunning.Allocate(records) ||
+            (Scripted() && !snapshotScripts.Allocate(static_cast<std::size_t>(records) * SnapshotScriptWords()))) {
             static_cast<void>(cudaGetLastError());
-            snapshotWords.Reset();
-            snapshotRunning.Reset();
+            ReleaseSnapshots();
             return false;
         }
         processorRecords = 0u;
@@ -10512,6 +10536,14 @@ struct CudaSearchExecutor::Impl {
             if (error == cudaSuccess && record != records) {
                 error = LaunchSimulation(launch, record != first, limits,
                                          snapshotRunning.Get() + record);
+                if (Scripted() && error == cudaSuccess) {
+                    // (the baseline is the launch's only candidate)
+                    error = cudaMemcpyAsync(
+                            snapshotScripts.Get() + record * std::size_t{SnapshotScriptWords()},
+                            scriptWords.Get(),
+                            SnapshotScriptWords() * sizeof(std::uint32_t),
+                            cudaMemcpyDeviceToDevice);
+                }
             }
             launch.snapshots = BaselineSnapshots{};
         }
@@ -10646,6 +10678,9 @@ struct CudaSearchExecutor::Impl {
                 scriptStackWords = std::min(
                         scriptStackWords * 4u,
                         configuration.scripts->stackWords);
+                // (they have the smaller memory; the next ones are made with the batch)
+                ReleaseSnapshots();
+                snapshotsTried = false;
                 if (!scriptWords.Allocate(
                             ScriptWords(configuration.maximumBatchSize))) {
                     if (slotCount > candidateCount) {

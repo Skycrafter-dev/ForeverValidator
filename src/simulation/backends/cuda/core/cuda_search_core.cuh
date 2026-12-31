@@ -553,7 +553,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         return false;
     }
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-    cuda::core::StartScripts(a.scripts, slot);
+    cuda::core::StartScripts(a.scripts, a.snapshots.ScriptsAt(snapshot, a.scripts.start), slot);
 #endif
     if (snapshot == 0u) {
         const auto *const state = reinterpret_cast<const std::uint32_t *>(static_cast<const CudaCandidatePhysicsState *>(a.branchState));
@@ -730,6 +730,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     DistancesLater later;
     std::uint32_t windowsMet = 0u;   // (the wide core's: the conditions' windows met so far)
     [[maybe_unused]] CheckpointProgressBefore progressBefore{};   // (with scripts, which may take checkpoints too: before the tick)
+    [[maybe_unused]] CudaCheckpointSlots slotsBefore;   // (the same, for a distance)
     double previousValues[CoreJudges ? CudaSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreJudges ? a.evaluator->conditionWindowCount : 0u;
     // (a program, a condition, a history or the stunts may read all of a car; the other targets only its place and its race)
@@ -1062,6 +1063,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     }
                     if constexpr (CoreScripted) progressBefore = ProgressOf(state);
                     car.Begin(configuration, tick);
+                    if constexpr (CoreScripted) if (car.looks != 0u) {   // (what the tick's scripts made of the car)
+                        slotsBefore = state.race.checkpointSlotsPassed;
+                        observer = {a.evaluator, car.Own(configuration), &slotsBefore, &checkDistance, &checks, a.distanceBounds, 1e300};
+                    }
                     if constexpr (CoreJudges && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
                     if constexpr (CoreClips) begunRotation = state.body.current.rotation;
                 }
@@ -1146,6 +1151,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             }
             {
                 const CheckpointProgressBefore now = ProgressOf(state);
+                if (kind == CudaSearchEvaluatorKind::Distance && car.looks != 0u && !SameSlots(slotsBefore, state.race.checkpointSlotsPassed)) checks = 0u;   // (such a tick is measured at its end, as in the present kernel)
                 if (!SameProgress(now, progressBefore)) {
                     reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
                             CheckpointEventAccepted(*a.evaluator, state, progressBefore, scene);

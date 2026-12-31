@@ -15,13 +15,13 @@ struct AsksScripts {
     __device__ __forceinline__ void PassWaypoint(::forevervalidator::scripts::ScriptWaypoint, std::uint32_t) { asked = true; }
 };
 
-// The words that a candidate's scripts begin with (race_scripts::OpenLaunch).
-__device__ __noinline__ void StartScripts(const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
+// The words that a candidate's scripts begin with (race_scripts::OpenLaunch). start: at the branch, or where it begins.
+__device__ __noinline__ void StartScripts(const CudaRaceScriptLaunch &launch, const std::uint32_t *start, std::uint32_t slot) {
     std::uint32_t *const words = launch.words + static_cast<std::uint64_t>(slot) * launch.places.words;
     words[launch.places.installed] = 0u;
-    if (launch.start == nullptr) return;
-    const std::uint32_t used = CudaRaceScriptPlaces::Memory + launch.start[CudaRaceScriptPlaces::Memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
-    for (std::uint32_t word = 0u; word < used; ++word) words[word] = launch.start[word];
+    if (start == nullptr) return;
+    const std::uint32_t used = CudaRaceScriptPlaces::Memory + start[CudaRaceScriptPlaces::Memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
+    for (std::uint32_t word = 0u; word < used; ++word) words[word] = start[word];
 }
 
 // The stack and the memory of the scripts of the car at hand. Of its own words each car has the next ones at another place of the
