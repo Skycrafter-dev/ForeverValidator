@@ -619,7 +619,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // (a finish is the present kernel's, a checkpoint is looked at when the car takes one)
     const bool judges = kind != HipSearchEvaluatorKind::FinishTime && kind != HipSearchEvaluatorKind::CheckpointEvent;
     const bool entersOnce = kind == HipSearchEvaluatorKind::VolumeEntry || kind == HipSearchEvaluatorKind::CustomVolumeEntry ||
-            kind == HipSearchEvaluatorKind::ConditionTimeEarliest || kind == HipSearchEvaluatorKind::ConditionTimeLatest;
+            kind == HipSearchEvaluatorKind::ConditionTimeEarliest || kind == HipSearchEvaluatorKind::ConditionTimeLatest || (CoreRich && kind == HipSearchEvaluatorKind::GateEntry);
     const std::int64_t evaluationEndTimeMs = a.evaluationStartTimeMs + static_cast<std::int64_t>(a.evaluationTickCount - 1u) * a.tickDurationMs;
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
@@ -701,7 +701,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     double previousValues[CoreRich ? HipSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreRich ? a.evaluator->conditionWindowCount : 0u;
     // (a program, a condition, a history or the stunts may read all of a car; the other targets only its place and its race)
-    const bool judgesAll = CoreRich && !CoreScripted && (windowCount != 0u || a.conditionInstructionCount != 0u || kind == HipSearchEvaluatorKind::Scripted || a.evaluator->previousValueCount != 0u ||
+    const bool judgesAll = CoreRich && !CoreScripted && (windowCount != 0u || a.conditionInstructionCount != 0u || kind == HipSearchEvaluatorKind::Scripted || kind == HipSearchEvaluatorKind::GateEntry || a.evaluator->previousValueCount != 0u ||
                                                          a.temporalWords != nullptr || a.stunts);
 
     const auto stateBool = [&](const std::uint32_t *of, std::size_t offset) { return (of[offset / 4u] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
@@ -943,6 +943,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     if constexpr (CoreRich) ReadPreviousValues(*a.evaluator, judged, previousValues);
                     previousPosition = state.body.current.position;
                     previousVelocity = state.body.current.linearSpeed;
+                    if constexpr (CoreRich) if (kind == HipSearchEvaluatorKind::GateEntry) KeepRotationForGates(state.body.current.rotationQuat, velocityHold);
                     checks = 0u;
                     checkDistance = 1e300;
                     car.looks = 0u;
@@ -1097,8 +1098,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 if (car.judging) {
                     look.Place(state);
                     bool reported = car.evaluatorReported != 0u;
-                    DeviceSample sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),
-                                                        static_cast<double>(publicTime), CoreRich && a.stunts ? StuntsOf(its).stuntsScore : 0u, &reported, checks != 0u ? &checkDistance : nullptr);
+                    DeviceSample sample;
+                    if (CoreRich && kind == HipSearchEvaluatorKind::GateEntry) {
+                        if constexpr (CoreRich) sample = EvaluateGates(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs), static_cast<double>(publicTime),
+                                                                       car.raceCompleted, velocityHold, &reported);
+                    } else {
+                        sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),
+                                               static_cast<double>(publicTime), CoreRich && a.stunts ? StuntsOf(its).stuntsScore : 0u, &reported, checks != 0u ? &checkDistance : nullptr);
+                    }
                     car.evaluatorReported = reported;
                     if (holdVelocity && sample.valid) {
                         sample.valid = velocityHold.Observe(tickIndex, static_cast<std::uint32_t>(a.evaluator->values[7]), a.evaluator->values[8], sample.score);

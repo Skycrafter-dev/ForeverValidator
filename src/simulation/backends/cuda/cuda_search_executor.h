@@ -203,9 +203,9 @@ struct CudaSearchConditionWindow {
 };
 
 inline constexpr std::uint32_t CudaSearchMaximumConditionWindows = 16u;
+inline constexpr std::uint32_t VulkanSearchMaximumPreviousValues = 8u;
 // (PhysicsSandboxCudaMaximumPreviousValues)
 inline constexpr std::uint32_t CudaSearchMaximumPreviousValues = 32u;
-inline constexpr std::uint32_t VulkanSearchMaximumPreviousValues = 8u;
 
 struct CudaSearchConditionInstruction {
     CudaSearchConditionOpcode opcode = CudaSearchConditionOpcode::Constant;
