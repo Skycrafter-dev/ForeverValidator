@@ -7307,7 +7307,7 @@ __global__ void RefineSearchFinishTimesKernel(
     const auto refines = [&](std::uint32_t slot) {
         DeviceSample &sample = candidateBestSamples[slot + 1u];
         if (!activeCandidates[slot] || !sample.valid ||
-            statuses[slot] != DeviceCandidateStatus::Success) {
+            statuses[slot] != DeviceCandidateStatus::Success || sample.preciseFinish) {   // (precise: the core has measured it)
             return false;
         }
         finishRefinements[slot] = {};
@@ -10144,6 +10144,9 @@ struct CudaSearchExecutor::Impl {
         a.candidateBestSamples = candidateBestSamples.Get();
         a.finishCheckpointTicks = finishCheckpointTicks.Get();
         a.finishCheckpointStates = finishCheckpointStates.Get();
+        static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
+        a.finishRefinements = measures ? finishRefinements.Get() : nullptr;
+        a.finishBests = finishBests.Get();
         a.baselineInputs = baselineInputs.Get();
         a.candidateEvents = candidateEvents.Get();
         a.candidateInputValues = candidateInputValues.Get();
@@ -11035,6 +11038,7 @@ struct CudaSearchExecutor::Impl {
         constexpr bool byCore = false, presentAlone = false;
 #endif
         error = cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
+        if (error == cudaSuccess && finishBests.Bytes() != 0u) error = cudaMemsetAsync(finishBests.Get(), 0xff, finishBests.Bytes());   // (none yet)
         if (pooled) {
             simulation.pool.taken = poolTaken.Get();
             simulation.pool.blocks = simulationBlocks;
@@ -11151,7 +11155,6 @@ struct CudaSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
-                cudaMemsetAsync(finishBests.Get(), 0xff, finishBests.Bytes());   // (none yet)
                 ForInputs(slotCount, [&](std::uint32_t first, std::uint32_t) {
                 cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,

@@ -142,6 +142,8 @@ struct CoreArguments {
     DeviceSample *candidateBestSamples;
     std::uint32_t *finishCheckpointTicks;
     CudaCandidatePhysicsState *finishCheckpointStates;
+    cuda::finish::Refinement *finishRefinements;   // (null: the refinement's kernel measures every finish)
+    unsigned long long *finishBests;               // (EarlierFinishes)
     const CudaSearchInputEvent *baselineInputs;
     const CudaSearchInputEvent *candidateEvents;
     const std::int32_t *candidateInputValues;

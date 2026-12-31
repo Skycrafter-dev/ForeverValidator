@@ -118,6 +118,7 @@ template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQua
 template <std::uint32_t K> struct CoreOwnMask { static constexpr std::uint64_t Bits = CoreOwnBits(64u * K); };
 // In a record's flags: what is not its own is in its snapshot; its race is its own though.
 constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
+constexpr std::uint32_t CoreMeasures = 64u, CoreComes = 128u, CoreLeftAt = 24u;   // (comes: the tick with its finish is known, Refinement::estimate.estimatedNs; measures: the car's next tick has its finish, whose time is being measured: MeasureFinish; how many substeps were left there)
 constexpr std::uint32_t CoreForked = 32u;   // (the record is another attempt's up to here: GoOnFromFork)
 
 #if defined(CORE_SAYS_SAMPLES)
@@ -532,6 +533,59 @@ __device__ __noinline__ void GoOnFromFork(const CoreArguments a, std::uint32_t *
 
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
+// cuda::finish::RefineTransition by the core's own substeps: the tick with the finish is driven again and again from its begin, each time up to another place
+// within the substep that has the finish, which the bisection asks for next. What it knows is in the attempt's Refinement (the substep's begin, and
+// between which two times the finish is), so that it goes on in the next launch.
+struct FinishTry { float step; bool goesOn, found; };   // (the substep's length; neither: the attempt has no finish that counts)
+__device__ __noinline__ FinishTry MeasureFinish(const CoreArguments a, std::uint32_t slot, std::uint32_t tickTimeMs, std::uint32_t substeps, float split, float last, bool tried, bool finished) {
+    const auto real = [](std::uint64_t bits) { double value; __builtin_memcpy(&value, &bits, 8u); return value; };
+    const auto bits = [](double value) { std::uint64_t bits; __builtin_memcpy(&bits, &value, 8u); return bits; };
+    const DeviceSample &incumbent = a.candidateBestSamples[0];
+    const std::uint64_t before = static_cast<std::uint64_t>(a.prestartDurationMs) * 1000000u, least = incumbent.preciseFinish ? before + static_cast<std::uint64_t>(incumbent.score) : ~std::uint64_t{0};
+    const cuda::finish::EarlierFinishes earlier{a.finishBests, cuda::finish::EarlierFinishes::GroupOf(slot, a.candidateCount)};
+    auto &kept = a.finishRefinements[slot].estimate;
+    double begin = real(kept.estimatedNs), lower = real(kept.lowerBoundNs), upper = real(kept.upperBoundNs);
+    const auto late = [&] { return lower >= static_cast<double>(least) || lower >= static_cast<double>(earlier.Bound()); };
+    const FinishTry none{0.0f, false, false};
+    if (!tried && kept.upperBoundNs == 0u) {
+        double elapsed = 0.0;
+#pragma unroll 1
+        for (std::uint32_t k = 0u; k < substeps; ++k) elapsed += static_cast<double>(split);
+        begin = lower = static_cast<double>(cuda::finish::TickStartNanoseconds(tickTimeMs)) + elapsed * 1000000000.0;
+        upper = lower + static_cast<double>(last) * 1000000000.0;
+        if (late()) return none;
+        earlier.Finishes(static_cast<std::uint64_t>(ceil(upper)));
+    }
+    float step = 0.0f;
+    for (;;) {
+        const std::uint64_t from = static_cast<std::uint64_t>(floor(lower)), to = static_cast<std::uint64_t>(ceil(upper));
+        if ((to >= from && to - from <= 1u) || to == 0u || from + 1u >= to) {
+            if (upper > static_cast<double>(least)) return none;   // (at the very time it can still win with fewer inputs)
+            // (what cannot be: the refinement's kernel says it)
+            if (from >= to || to - from > 1u || from < before || to < before) return {0.0f, true, true};
+            kept.lowerBoundNs = from; kept.upperBoundNs = kept.estimatedNs = to;
+            a.finishRefinements[slot].present = true;
+            return {0.0f, false, true};
+        }
+        const std::uint64_t at = from + 1u + (to - 1u - (from + 1u)) / 2u;
+        if (!tried) {
+            step = static_cast<float>((static_cast<double>(at) - begin) / 1000000000.0);
+            if (step > 0.0f) break;
+            finished = false;
+        }
+        if (finished) {
+            upper = static_cast<double>(at);
+            earlier.Finishes(at);
+        } else {
+            lower = static_cast<double>(at);
+        }
+        if (late()) return none;
+        tried = false;
+    }
+    kept.estimatedNs = bits(begin); kept.lowerBoundNs = bits(lower); kept.upperBoundNs = bits(upper);
+    return {step, true, false};
+}
+
 __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
     if (!ValidPackedInputs(a.scene, Constants().any.configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != cuda::facts::WheelCount(a.branchState->vehicle)) {
@@ -840,14 +894,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // The car finishes in the tick after its record, and nothing but its time is asked for: the refinement drives that tick from here.
     const bool takesFinishes = kind == CudaSearchEvaluatorKind::FinishTime && !CoreScripted && !a.stunts && a.finishCheckpointStates != nullptr && windowCount == 0u && a.conditionInstructionCount == 0u;
     bool finishesHere = false;   // ('until' is that tick)
-    const auto takeFinish = [&]() {
-        complete();
-        const std::uint64_t *const from = reinterpret_cast<const std::uint64_t *>(words);
-        std::uint64_t *const to = reinterpret_cast<std::uint64_t *>(a.finishCheckpointStates + slot);
-        static_assert(sizeof(CudaCandidatePhysicsState) % 8u == 0u && alignof(CudaCandidatePhysicsState) >= 8u);
-#pragma unroll 1
-        for (std::uint32_t w = 0u; w < sizeof(CudaCandidatePhysicsState) / 8u; ++w) to[w] = from[w];
-        a.finishCheckpointTicks[slot] = tickIndex;
+    // (or the core measures that itself: where cars take 20 of its ticks, the refinement waits for a few cars that hardly any others are in step with)
+    const bool measures = takesFinishes && !movers && a.finishRefinements != nullptr;
+    const auto finishOf = [&]() {
         DeviceSample sample{};
         sample.score = sample.timeMs = static_cast<double>(a.baselineTicks[tickIndex].timeMs);
         sample.candidateId = a.firstCandidateId + slot;
@@ -857,6 +906,35 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + evaluationIndex;
         sample.mutation = true;
         sample.valid = true;
+        return sample;
+    };
+    const auto takeFinish = [&]() {
+        complete();
+        const std::uint64_t *const from = reinterpret_cast<const std::uint64_t *>(words);
+        std::uint64_t *const to = reinterpret_cast<std::uint64_t *>(a.finishCheckpointStates + slot);
+        static_assert(sizeof(CudaCandidatePhysicsState) % 8u == 0u && alignof(CudaCandidatePhysicsState) >= 8u);
+#pragma unroll 1
+        for (std::uint32_t w = 0u; w < sizeof(CudaCandidatePhysicsState) / 8u; ++w) to[w] = from[w];
+        a.finishCheckpointTicks[slot] = tickIndex;
+        ends(finishOf());
+    };
+    // Whether the core measures the finish from the car's record on, which is at the tick's begin.
+    const auto isMeasured = [&]() -> bool {
+        if (!measures || flags >> CoreLeftAt == 0u) return false;
+        if ((flags & CoreMeasures) == 0u) {
+            firstTick = tickIndex;
+            flags = (flags & ~CoreComes) | CoreMeasures;
+            car.measures = 1u;
+            its[FlagsAt] = flags;
+            a.finishRefinements[slot] = {};
+        }
+        return true;
+    };
+    const auto measured = [&]() {
+        DeviceSample sample = finishOf();
+        sample.score = static_cast<double>(a.finishRefinements[slot].estimate.upperBoundNs - static_cast<std::uint64_t>(a.prestartDurationMs) * 1000000u);
+        sample.timeMs = sample.score / 1000000.0;
+        sample.preciseFinish = true;
         ends(sample);
     };
     const auto left = [&]() {
@@ -941,6 +1019,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
 #endif
         car.has = true;
+        car.measures = measures && (flags & CoreMeasures) != 0u;
+        if (measures && (flags & (CoreMeasures | CoreComes)) != 0u) { until = (flags & CoreMeasures) != 0u ? tickIndex : static_cast<std::uint32_t>(a.finishRefinements[slot].estimate.estimatedNs); finishesHere = true; }
         if (!stateBool(rest + 2u, offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && car.raceCompleted)) cold(tickIndex);
     };
     // This tick is not one for the core. Its beginning is gone: the car drives up to there again from its record.
@@ -1014,7 +1094,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             if (car.has && car.left == 0u && tickIndex == until) {
                 if (tickIndex != firstTick) save();
                 if (CoreByTable && pauses != 0u) { atomicAdd(a.whys + pauses, 1u); *a.goesOn = 1u; car.has = false; car.waits = true; } else
-                if (finishesHere) takeFinish(); else cold(coldUntil(tickIndex));
+                if (finishesHere) { if (!isMeasured()) takeFinish(); } else cold(coldUntil(tickIndex));
             }
             if (car.has && car.left == 0u && tickIndex >= a.timelineTickCount) finishes();
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
@@ -1082,6 +1162,12 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         slotsBefore = state.race.checkpointSlotsPassed;
                         observer = {a.evaluator, car.Own(configuration), &slotsBefore, &checkDistance, &checks, a.distanceBounds, 1e300};
                     }
+                    if (car.measures != 0u) {
+                        const std::uint32_t whole = car.left - (flags >> CoreLeftAt);
+                        const FinishTry next = MeasureFinish(passed, slot, tick.timeMs, whole, car.split, flags >> CoreLeftAt == 1u ? car.remaining : car.split, false, false);
+                        car.left = 0u;
+                        if (next.step > 0.0f) { car.left = whole + 1u; car.remaining = next.step; } else if (next.goesOn) takeFinish(); else if (next.found) measured(); else ends(DeviceSample{});
+                    }
                     if constexpr (CoreJudges && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
                     if constexpr (CoreClips) begunRotation = state.body.current.rotation;
                 }
@@ -1099,9 +1185,26 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const CoreLook<decltype(car)> look{observer, judged, car, looksLater ? &later : nullptr};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         bool gone = car.goes && !car.has;
-        if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u;
-            finishesHere = takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
+        std::uint32_t leftThere = 0u;
+        if (gone) { leftThere = car.why >> 8u; car.why &= 255u; }
+        const bool measuring = car.measures != 0u && car.goes;
+        if (measuring && (gone ? car.why == cuda::core::EventHere : car.left == 0u)) {
+            const FinishTry next = MeasureFinish(passed, slot, 0u, 0u, 0.0f, 0.0f, true, gone);
+            car.has = true;
+            if (next.step > 0.0f) load(true); else if (next.goesOn) takeFinish(); else if (next.found) measured(); else ends(DeviceSample{});
+            gone = false;
+        } else if (gone && measuring && !(CoreByTable && (car.why == cuda::core::NoBlockYet || car.why == cuda::core::NoListHere))) {
+            takeFinish();   // (the present kernel measures it)
+            gone = false;
+        } else if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u;
+            finishesHere = car.measures != 0u || takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
             leaves();
+            if (measures && finishesHere && car.measures == 0u && leftThere < 256u) {
+                // (remembered, or a turn that ends on that tick would come to it again and again)
+                flags = (flags & (1u << CoreLeftAt) - 1u) | CoreComes | leftThere << CoreLeftAt;
+                a.finishRefinements[slot] = {};
+                a.finishRefinements[slot].estimate.estimatedNs = until;
+            }
         }
         if constexpr (CoreRich && !CoreScripted) if (movers && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
             const GmVec3 &at = state.body.current.position;
@@ -1113,7 +1216,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
         // A car whose tick is over waits here for those that are within theirs still: judging a tick (a program's instructions, what it reads of the car)
         // costs the warp as much for one car as for 32, and none of them can begin its next tick before the others anyway.
-        ended = ended || (car.goes && !gone && car.left == 0u);
+        ended = ended || (car.goes && !gone && !measuring && car.left == 0u);
         if (__any_sync(Everyone, car.has && car.left != 0u) && static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) < a.beginsAt) continue;
         const bool judge = ended;
         ended = false;
@@ -1311,8 +1414,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
     if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) {
-        if (finishesHere && tickIndex == until) takeFinish();
-        else if (!finishesHere || tickIndex == firstTick) cold(coldUntil(until));   // (or it waits as any other, nearer to its finish now)
+        if (finishesHere && tickIndex == until) { if (!isMeasured()) takeFinish(); }   // (that goes on in the next launch)
+        else if (!finishesHere || (tickIndex == firstTick && !(measures && (flags & CoreComes) != 0u))) cold(coldUntil(until));   // (or it waits as any other, nearer to its finish now)
     }
     if constexpr (CoreByTable) barren = __any_sync(Everyone, drove != 0u) ? 0u : barren + 1u;
     if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
