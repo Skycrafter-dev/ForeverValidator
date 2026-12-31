@@ -546,7 +546,10 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     const std::uint32_t snapshot = a.snapshots.count == 0u ? 0u : a.snapshots.At(slot);
     const std::uint32_t *const there = a.snapshots.words + static_cast<std::size_t>(snapshot) * a.snapshots.recordWords;
     const std::uint32_t tickIndex = snapshot != 0u ? there[1] : 0u;
-    if constexpr (CoreJudges) if (a.temporalWords != nullptr) HistoryOf(a, slot)->Clear();
+    if constexpr (CoreJudges) if (a.temporalWords != nullptr) {
+        if (snapshot != 0u) a.snapshots.CopyHistory(snapshot, a.temporalStride / 2u, HistoryOf(a, slot));
+        else HistoryOf(a, slot)->Clear();
+    }
     if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     // (it begins too late for a better time than the best one)
     if (tickIndex != 0u && a.evaluator->conditionWindowCount == 0u &&

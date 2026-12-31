@@ -129,6 +129,7 @@ HipStuntExecution ExecuteHipStuntCommandsForCertification(
                 &result.finalState, deviceRace, sizeof(HipRaceState),
                 hipMemcpyDeviceToHost);
     }
+    OrderStuntHistories(result.finalState.stunts);
     cleanup();
     if (error != hipSuccess) {
         result.diagnostic = Failure("HIP stunt execution", error);

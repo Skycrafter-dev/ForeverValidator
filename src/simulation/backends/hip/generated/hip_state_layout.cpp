@@ -426,10 +426,12 @@ void DecodeVehicle(const HipVehicleState &source,
 
 void DecodeRace(
                 const HipRacePhysicsState &source,
-                const HipStuntState &stunts,
+                const HipStuntState &leftStunts,
                 const HipFixedArray<ReplayStuntEvent, 2048u>
                         &stuntEvents,
                 CTrackManiaRace::RuntimeClone &destination) {
+    HipStuntState stunts = leftStunts;
+    OrderStuntHistories(stunts);
     destination.player.RestoreRuntimeClone(source.player);
     destination.checkpointSlotsPassed.resize(
             source.checkpointSlotsPassed.count);
