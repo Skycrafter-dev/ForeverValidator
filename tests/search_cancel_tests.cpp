@@ -254,6 +254,9 @@ bool Check(const std::string &packs, const std::string &bytes, const Case &one,
                 longestMs = std::max(longestMs, std::chrono::duration<double, std::milli>(Clock::now() - *asked).count());
                 if (ran.bestChanged) given = ran;
             } else {   // (it was over before: its best is the session's now)
+                // (and an engine that never asks goes on to the batch's end)
+                longestMs = std::max(longestMs, std::chrono::duration<double, std::milli>(Clock::now() - from).count() -
+                                                        static_cast<double>(delay * patienceMs / 25000));
                 stopped.reset();
                 stopped.emplace(start());
                 given.reset();
@@ -285,7 +288,7 @@ bool Check(const std::string &packs, const std::string &bytes, const Case &one,
             // (without a better one the best stays what it was given)
             if (difference == nullptr) difference = BestDifference(after, expected.bestChanged ? expected : *given);
         }
-        const bool good = difference == nullptr && stops >= 2u && longestMs <= 0.08 * static_cast<double>(patienceMs);
+        const bool good = difference == nullptr && stops >= 2u && longestMs <= 0.04 * static_cast<double>(patienceMs);
         okay &= good;
         std::cout << (good ? "ok     " : "FAILED ") << engine.name << ", " << one.name << ", "
                   << batch << " attempts: stopped " << stops << " times, " << longestMs
