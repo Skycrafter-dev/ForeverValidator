@@ -139,6 +139,7 @@ struct CoreArguments {
     std::uint32_t eventCapacity;
     DeviceSample *candidateBestSamples;
     std::uint32_t *finishCheckpointTicks;
+    CudaCandidatePhysicsState *finishCheckpointStates;
     const CudaSearchInputEvent *baselineInputs;
     const CudaSearchInputEvent *candidateEvents;
     const std::int32_t *candidateInputValues;

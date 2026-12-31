@@ -141,6 +141,7 @@ struct CoreArguments {
     std::uint32_t eventCapacity;
     DeviceSample *candidateBestSamples;
     std::uint32_t *finishCheckpointTicks;
+    HipCandidatePhysicsState *finishCheckpointStates;
     const HipSearchInputEvent *baselineInputs;
     const HipSearchInputEvent *candidateEvents;
     const std::int32_t *candidateInputValues;

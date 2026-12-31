@@ -69,6 +69,7 @@
 #if !defined(FOREVERVALIDATOR_CORE_CARS)
 #define FOREVERVALIDATOR_CORE_CARS (1u << 17u)
 #endif
+#include "simulation/backends/cuda/core/core_way.h"
 #include "simulation/backends/cuda/core/cuda_core_kernel.h"
 #include "simulation/backends/cuda/core/cuda_core_tick.cuh"
 #if !defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS) && !defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
@@ -622,6 +623,8 @@ public:
     double LongestMilliseconds() const { return longest_; }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
+    // Asked with each slice that is over, in their order: its slot, whether it ran to its time limit, its milliseconds.
+    std::function<void(std::uint32_t, bool, double)> measured;
     // For measurements (FOREVERVALIDATOR_CORE_SAYS=2): each slice's milliseconds, and how many attempts it left.
     static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
     const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
@@ -712,6 +715,7 @@ private:
                                  slice.finished.Get()) == cudaSuccess) {
             longest_ = std::max(longest_, static_cast<double>(milliseconds));
             if (Traces()) trace_.push_back({milliseconds, lastRunning_});
+            if (measured) measured(slice.slot, timed, milliseconds);
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
@@ -6564,6 +6568,7 @@ __global__ void RefineSearchFinishTimesKernel(
         cuda::finish::Refinement *finishRefinements,
         CudaCandidatePhysicsState *finishCheckpointStates,
         const std::uint32_t *finishCheckpointTicks,
+        unsigned long long *finishBests,   // (EarlierFinishes)
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         const CudaSearchInputEvent *candidateEvents,
@@ -6623,6 +6628,11 @@ __global__ void RefineSearchFinishTimesKernel(
                 sample = {};
                 return false;
             }
+        }
+        const cuda::finish::EarlierFinishes earlier{finishBests, cuda::finish::EarlierFinishes::GroupOf(slot, candidateCount)};
+        if ((sample.timeMs - static_cast<double>(tickDurationMs)) * 1000000.0 >= static_cast<double>(earlier.Bound())) {
+            sample = {};
+            return false;
         }
         return true;
     };
@@ -6841,7 +6851,8 @@ __global__ void RefineSearchFinishTimesKernel(
                         state, tick, candidateScratch, refinement,
                         kept,
                         1u,
-                        incumbentUpperNs, scripts);
+                        incumbentUpperNs, scripts,
+                        cuda::finish::EarlierFinishes{finishBests, cuda::finish::EarlierFinishes::GroupOf(slot, candidateCount)});
         if (answered(physicsStatus)) return;
         if constexpr (SimulateStunts) {
             const cuda::stunts::Status stuntStatus =
@@ -7547,6 +7558,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<cuda::finish::Refinement> finishRefinements;
     DeviceAllocation<CudaCandidatePhysicsState> finishCheckpointStates;
     DeviceAllocation<std::uint32_t> finishCheckpointTicks;
+    DeviceAllocation<unsigned long long> finishBests;
     DeviceAllocation<std::uint32_t> randomStateWords;
     DeviceAllocation<CudaSearchInputEvent> candidateEvents;
     DeviceAllocation<std::uint32_t> compactInputIndices;
@@ -7654,6 +7666,20 @@ struct CudaSearchExecutor::Impl {
     std::unique_ptr<CoreMapSource> coreMapSource;
     CoreMapUse coreMap;
     std::uint32_t coreLaunches = 0u;   // of the batch at hand
+    // Lists or table, by what the launches have driven in their time (core/core_way.h): a slot of each slice, and what the batch had driven when the last one was over.
+    std::shared_ptr<cuda::CoreWay> coreWay;
+    PinnedWords coreDriven;
+    struct CoreSlice { bool byTable = false, first = false; };
+    std::array<CoreSlice, SlicedLaunch::kSlots> coreSlices{};
+    std::uint32_t coreDrivenBefore = 0u;
+    // (for tests, which want the table from the first launch on)
+    static bool AlwaysByTable() { static const bool always = std::getenv("FOREVERVALIDATOR_CORE_MAP_ALWAYS") != nullptr || std::getenv("FOREVERVALIDATOR_CORE_MAP_LEAST") != nullptr; return always; }
+    void CoreSliceOver(std::uint32_t slot, bool whole, double milliseconds) {
+        if (coreWay == nullptr) return;
+        const std::uint32_t before = coreSlices[slot].first ? 0u : coreDrivenBefore, now = coreDriven.Get()[slot];
+        coreDrivenBefore = now;
+        coreWay->Over(coreSlices[slot].byTable, whole, now > before ? now - before : 0u, milliseconds);
+    }
 #endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
@@ -7702,8 +7728,8 @@ struct CudaSearchExecutor::Impl {
 
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
-    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
-    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
+    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, coreJudged = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
     const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : CudaCoreTableSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
@@ -7738,6 +7764,10 @@ struct CudaSearchExecutor::Impl {
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
+        // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read the tick before: it does not write back all that they may ask for.)
+        coreJudged = coreRich && !coreScripted && !SimulatesStunts() && !clips && packed.blockClock == CudaBlockClock::Still && eightOrderedEllipsoids && gearedDrive && !made->skewed && kept <= CoreConstants::Room &&
+                programs.previousValueCount == 0u && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && CudaCoreJudgedSearchKernel() != nullptr;
+        if (coreJudged) coreRich = coreWide = false;
         if (coreScripted) {   // (the contacts' materials are the core's own table)
             const auto *numbers = reinterpret_cast<const CudaScriptTuning *>(reinterpret_cast<const char *>(car.data()) + packed.scripts.tunings.offset);
             for (std::uint32_t i = 0u; i < packed.scripts.tunings.count; ++i) {
@@ -7780,10 +7810,10 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        const bool tabled = properties.major >= 8 && !coreScripted && !coreJudged && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
-        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : coreJudged ? "plain judged" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
@@ -7814,6 +7844,9 @@ struct CudaSearchExecutor::Impl {
         MixCore(its, &coreConstants->car, sizeof coreConstants->car);
         key.car = its[0] ^ its[1];
         coreMapSource.reset(new CoreMapSource{made, key});
+        if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
+        coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u), key.scene[0], key.scene[1], key.car,
+                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}});
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -7827,11 +7860,11 @@ struct CudaSearchExecutor::Impl {
         }
         return path;
     }
-    // The table is made or taken over at a session's first batch, when its own memory is all there: before the first slice is measured, whose launch it would lengthen otherwise.
+    // The table is made or taken over before a batch, when the session's own memory is all there: before the first slice is measured, whose launch it would lengthen otherwise.
     template <typename Cancelled>
     void MakeCoreMap(const Cancelled &cancelled) {
-        if (coreMapSource != nullptr) {
-            const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
+        if (coreMapSource != nullptr && coreMap.Get() == nullptr && (coreWay == nullptr || coreWay->WantsTable())) {
+            const CoreMapSource *const source = coreMapSource.get();
             const auto began = std::chrono::steady_clock::now();
             const std::vector<GmVec3> path = BaselinePath();
             coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->made->scene.data(), source->made->built, coreConstants->car, path); });
@@ -7839,11 +7872,12 @@ struct CudaSearchExecutor::Impl {
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
                 std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);
             }
+            if (coreWay == nullptr) coreMapSource.reset();   // (asked for once)
+            else if (coreMap.Get() == nullptr) coreWay->Without();
         }
     }
     // The table for a launch, with the blocks that cars have asked for.
     void PrepareCoreMap(nearlist::MapTable &to) {
-        MakeCoreMap([] { return false; });   // (made already)
         if (coreMap.Get() == nullptr) return;
         if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(cudaGetLastError()); return; }
         to = coreMap.Get()->Table();
@@ -7931,6 +7965,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(finishRefinements);
         ADD_BYTES(finishCheckpointStates);
         ADD_BYTES(finishCheckpointTicks);
+        ADD_BYTES(finishBests);
         ADD_BYTES(randomStateWords);
         ADD_BYTES(candidateEvents);
         ADD_BYTES(compactInputIndices);
@@ -9267,7 +9302,14 @@ struct CudaSearchExecutor::Impl {
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
 #if FOREVERVALIDATOR_CORE_MAP
-        PrepareCoreMap(a.map);
+        if (coreWay != nullptr && !resumed) coreWay->Begin();
+        // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
+        coreLaunches = resumed ? coreLaunches + 1u : 0u;
+        const bool wantsTable = coreMap.Get() != nullptr && (coreWay != nullptr ? coreWay->Next() : coreLaunches % 16u != 15u);
+        if (wantsTable) {
+            PrepareCoreMap(a.map);
+            if (coreWay != nullptr && a.map.bricks == nullptr) coreWay->Without();
+        }
 #endif
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
@@ -9309,6 +9351,7 @@ struct CudaSearchExecutor::Impl {
         a.eventCapacity = static_cast<std::uint32_t>(configuration.maximumEventCount);
         a.candidateBestSamples = candidateBestSamples.Get();
         a.finishCheckpointTicks = finishCheckpointTicks.Get();
+        a.finishCheckpointStates = finishCheckpointStates.Get();
         a.baselineInputs = baselineInputs.Get();
         a.candidateEvents = candidateEvents.Get();
         a.candidateInputValues = candidateInputValues.Get();
@@ -9328,10 +9371,8 @@ struct CudaSearchExecutor::Impl {
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
 #if FOREVERVALIDATOR_CORE_MAP
-        // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
-        coreLaunches = resumed ? coreLaunches + 1u : 0u;
-        // (and the one after a launch that asked for many blocks: so many cars wait for them)
-        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
+        // (the launch after one that asked for many blocks goes by the lists: so many cars wait for them)
+        const bool byTable = a.map.bricks != nullptr && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
 #else
         const bool byTable = false;
 #endif
@@ -9381,7 +9422,7 @@ struct CudaSearchExecutor::Impl {
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.more, a.candidateCount,
                     std::max(std::min(blocks * blockWarps, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes(),
-                    a.map.bricks != nullptr && !CoreByPlace() ? coreSubsteps : 0.0f, 2u + offsetof(CudaCandidatePhysicsState, body.current.linearSpeed) / 4u, 2u + offsetof(CudaCandidatePhysicsState, body.current.angularSpeed) / 4u);
+                    byTable && !CoreByPlace() ? coreSubsteps : 0.0f, 2u + offsetof(CudaCandidatePhysicsState, body.current.linearSpeed) / 4u, 2u + offsetof(CudaCandidatePhysicsState, body.current.angularSpeed) / 4u);
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
@@ -9390,13 +9431,14 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreRich ? 1 : coreWide ? 3 : 0);
+            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
                 error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreWide ? SetCudaCoreCarsTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreJudged ? SetCudaCoreJudgedConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreRich ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreWide ? SetCudaCoreCarsConstants(coreConstants.get(), sizeof(CoreConstants))
                                  : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
@@ -9408,7 +9450,13 @@ struct CudaSearchExecutor::Impl {
         }
         if (error != cudaSuccess) return error;
 #if FOREVERVALIDATOR_CORE_MAP
-        if (coreMap.Get() != nullptr) coreMap.Get()->Ask();
+        if (byTable) coreMap.Get()->Ask();
+        if (coreWay != nullptr) {
+            const std::uint32_t slot = static_cast<std::uint32_t>(running - sliceRunning.Get());
+            coreSlices[slot] = {byTable, !resumed};
+            error = cudaMemcpyAsync(coreDriven.Get() + slot, a.whys + CoreDrove, sizeof(std::uint32_t), cudaMemcpyDeviceToHost);
+            if (error != cudaSuccess) return error;
+        }
 #endif
         launch.resumeWords = a.resumeWords;
         launch.pool.resumeStride = a.lanes;
@@ -10189,7 +10237,13 @@ struct CudaSearchExecutor::Impl {
         if (usesCore && pooled) simulationMostScale = 1.0;
 #endif
 #if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
-        if (usesCore && pooled) MakeCoreMap(cancelRequested);
+        if (usesCore && pooled) {
+            MakeCoreMap(cancelRequested);
+            if (coreWay != nullptr) {
+                if (coreMap.Get() != nullptr && !coreWay->WantsTable()) { cudaDeviceSynchronize(); coreMap.Give(); }   // (another session may have it, or its memory)
+                simulationSlices.measured = [this](std::uint32_t slot, bool whole, double milliseconds) { CoreSliceOver(slot, whole, milliseconds); };
+            }
+        }
 #endif
         const cudaError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
@@ -10221,6 +10275,7 @@ struct CudaSearchExecutor::Impl {
                     std::fprintf(stderr, "\n");
                 }
 #if FOREVERVALIDATOR_CORE_MAP
+                if (coreWay != nullptr) std::fprintf(stderr, "the way to the contacts: %s, at the last decision the table was %.2f times as fast\n", coreWay->Name(), coreWay->Gain());
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
                     std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card), made anew %u times%s\n",
@@ -10251,6 +10306,7 @@ struct CudaSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
+                cudaMemsetAsync(finishBests.Get(), 0xff, finishBests.Bytes());   // (none yet)
                 ForInputs(slotCount, [&](std::uint32_t first, std::uint32_t) {
                 cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
@@ -10272,6 +10328,7 @@ struct CudaSearchExecutor::Impl {
                         finishRefinements.Get(),
                         finishCheckpointStates.Get(),
                         finishCheckpointTicks.Get(),
+                        finishBests.Get(),
                         baselineInputs.Get(),
                         static_cast<std::uint32_t>(
                                 configuration.baselineInputs.size()),
@@ -11511,6 +11568,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->scoringReadFields.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
+            !impl->finishBests.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? cuda::finish::EarlierFinishes::Groups : 0u) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
                                     CudaSearchEvaluatorKind::FinishTime
