@@ -38,6 +38,7 @@ __device__ GmIso4 MovedBlockLocation(const tmunlimiter_motion::Keys &motion, con
 namespace tw::gpu::fvjudge {
 
 using dev::MovedBlockLocation;
+namespace scripted_lines = ::forevervalidator::simulation::scripted_lines;
 
 // ---- FV's state types, the members the evaluator reads ----
 struct GmVec3 {
@@ -141,7 +142,6 @@ __device__ inline std::uint32_t CheckpointSlotOfBlock(const CudaPackedSceneHeade
 namespace experimental {
 using ::forevervalidator::experimental::ProjectBodyAngularVelocity;
 using ::forevervalidator::experimental::TemporalHistory;
-namespace scripted_lines = ::forevervalidator::simulation::scripted_lines;
 using ::forevervalidator::experimental::kMaximumTemporalPredicates;
 }  // namespace experimental
 
