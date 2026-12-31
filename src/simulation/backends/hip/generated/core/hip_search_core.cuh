@@ -698,8 +698,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // The car at hand.
     hip::core::LaneState itsState;
     HipCandidatePhysicsState &state = itsState.state;
+#if defined(CORE_SAYS_SAMPLES)   // (a lane that gets no car in this turn has nothing there: whoever reads it all the same shall be seen)
+    CoreFill(&state, sizeof state);
+#endif
     SearchStateStorage<HipCandidatePhysicsState> judgedStorage;
     HipCandidatePhysicsState &judged = CoreScripted ? state : judgedStorage.value;   // (scripts change the car's race too)
+#if defined(CORE_SAYS_SAMPLES)
+    if (!CoreScripted) CoreFill(&judged, sizeof judged);
+#endif
     std::uint32_t *const its = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane), *const words = its + 2u;
     SearchStateStorage<CandidateInputCursor> cursorStorage;
     CandidateInputCursor &inputCursor = cursorStorage.value;
@@ -916,6 +922,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 hip::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 hip::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
+        } else if (!CoreScripted && kind == HipSearchEvaluatorKind::CheckpointEvent) {   // (which checkpoints it had before a tick)
+            constexpr std::uint32_t Race = offsetof(HipCandidatePhysicsState, race) / 4u;
+            hip::race::LoadWords(race + 2u + Race, reinterpret_cast<std::uint32_t *>(&judged) + Race, sizeof judged.race / 4u);
         }
         if constexpr (CoreJudges) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)

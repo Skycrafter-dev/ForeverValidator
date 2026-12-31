@@ -9274,6 +9274,7 @@ struct CudaSearchExecutor::Impl {
                  {"attempts run ahead", K(TellSearchSlotsKernel)},
                  {"controls", K(ReadCandidateControlsKernel)},
                  {"equal attempts", K(JoinAlikeCandidatesKernel)},
+                 {"equal attempts' drivers", K(SettleAlikeCandidatesKernel)},
                  {"equal attempts' results", K(ShareCandidateResultsKernel)},
                  {"groups of attempts", K(GroupLanesKernel)},
                  {"places of attempts", K(PlaceLanesKernel)},
@@ -10375,6 +10376,7 @@ struct CudaSearchExecutor::Impl {
         if (!sharesResults) return;
         cudaMemsetAsync(alike.table, 0xff, places * sizeof(std::uint32_t));
         ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) { JoinAlikeCandidatesKernel<<<blocks, GenerationBlockSize>>>(alike, first); });
+        SettleAlikeCandidatesKernel<<<(candidateCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(alike, 0u);
         if (SharesBeginnings(candidateCount) && !alike.sameInputs && TemporalWords() == 0u) ShareBeginnings(alike);
     }
     // Whether candidates begin with the records of others in such a batch:

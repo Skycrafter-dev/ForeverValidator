@@ -696,8 +696,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // The car at hand.
     cuda::core::LaneState itsState;
     CudaCandidatePhysicsState &state = itsState.state;
+#if defined(CORE_SAYS_SAMPLES)   // (a lane that gets no car in this turn has nothing there: whoever reads it all the same shall be seen)
+    CoreFill(&state, sizeof state);
+#endif
     SearchStateStorage<CudaCandidatePhysicsState> judgedStorage;
     CudaCandidatePhysicsState &judged = CoreScripted ? state : judgedStorage.value;   // (scripts change the car's race too)
+#if defined(CORE_SAYS_SAMPLES)
+    if (!CoreScripted) CoreFill(&judged, sizeof judged);
+#endif
     std::uint32_t *const its = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane), *const words = its + 2u;
     SearchStateStorage<CandidateInputCursor> cursorStorage;
     CandidateInputCursor &inputCursor = cursorStorage.value;
@@ -915,6 +921,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 cuda::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
+        } else if (!CoreScripted && kind == CudaSearchEvaluatorKind::CheckpointEvent) {   // (which checkpoints it had before a tick)
+            constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u;
+            cuda::race::LoadWords(race + 2u + Race, reinterpret_cast<std::uint32_t *>(&judged) + Race, sizeof judged.race / 4u);
         }
         if constexpr (CoreJudges) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
