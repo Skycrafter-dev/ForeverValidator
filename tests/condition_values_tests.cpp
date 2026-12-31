@@ -48,6 +48,9 @@ constexpr Case Cases[] = {
         {"plain", "recorded-countdown.Replay.Gbx", 0u, 4000u, false},
         {"other car", "tmunlimiter-20-other-car.Replay.Gbx", 0u, 4000u, false},
         {"stunts", "stunts-late-finish.Replay.Gbx", 0u, 6000u, true},
+        // (pitch past vertical, a checkpoint behind it; then the finish as well)
+        {"upside down", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false},
+        {"finish", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false},
 };
 
 struct Engine {
@@ -217,10 +220,15 @@ Vector3 OnBody(const View &at) {
 }
 double Angle(const View &at, int which) {
     const double x = at.car.rotationX, y = at.car.rotationY, z = at.car.rotationZ, w = at.car.rotationW;
-    if (which == 0) return SearchAtan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y));
-    if (which == 2) return SearchAtan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (x * x + z * z));
-    const double sine = 2.0 * (w * x - y * z);
-    return std::fabs(sine) >= 1.0 ? std::copysign(1.57079632679489661923, sine) : SearchAsin(sine);
+    const double sine = 2.0 * (w * x - y * z), upright = 1.0 - 2.0 * (x * x + z * z);
+    const double angle = which == 0 ? SearchAtan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y))
+            : which == 2            ? SearchAtan2(2.0 * (w * z + x * y), upright)
+            : std::fabs(sine) >= 1.0 ? std::copysign(1.57079632679489661923, sine)
+                                     : SearchAsin(sine);
+    if (!(upright < 0.0)) return angle;
+    // (upside down: the other set of angles of the same turn, whose roll is within a quarter turn)
+    constexpr double halfTurn = 3.14159265358979323846;
+    return which == 1 ? std::copysign(halfTurn, sine) - angle : angle - std::copysign(halfTurn, angle);
 }
 
 std::optional<Read> ReadValue(Value value, const View &now, const View &before, std::uint64_t attempt) {
@@ -264,7 +272,7 @@ std::optional<Read> ReadValue(Value value, const View &now, const View &before, 
     case Value::TurboBoostFactor: return Read{now.car.turboBoostFactor};
     case Value::Iterations: return Read{static_cast<double>(attempt + 1u)};
     case Value::LastImprovementTime: case Value::LastRestartTime: return Read{0.0};
-    case Value::CheckpointCount: return Read{static_cast<double>(now.checkpointsCollected)};
+    case Value::CheckpointCount: return Read{static_cast<double>(now.checkpointsCollected) + static_cast<double>(now.completedLaps)};
     case Value::CompletedLaps: return Read{static_cast<double>(now.completedLaps)};
     case Value::InputSteer: return Read{static_cast<double>(now.steering) * 65536.0};
     case Value::InputAccelerate: return Read{now.accelerate};
