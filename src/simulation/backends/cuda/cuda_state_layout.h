@@ -23,7 +23,6 @@ enum class CudaStateConversionResult : std::uint8_t {
     WheelOverflow,
     CollisionReplacementOverflow,
     CheckpointOverflow,
-    StuntEventOverflow,
     AllocationFailed,
 };
 
@@ -341,8 +340,8 @@ struct CudaCandidateState : CudaCandidatePhysicsState {
 // The state of a stunt search's candidate, and of the winner driven again: a
 // GPU keeps room for it in every thread that it can hold (CudaCandidateState:
 // 0.7 GB on a card with 2 GB). Neither reads the stunt events, so a search only
-// counts them (their number has a limit), and the winner's go straight to where
-// its CudaCandidateState is made.
+// counts them, and the winner's go straight to where its CudaCandidateState is
+// made (the first 2,048: the race itself reads none).
 struct CudaSearchStuntState : CudaCandidatePhysicsState {
     struct EventCount {
         std::uint32_t count = 0u;

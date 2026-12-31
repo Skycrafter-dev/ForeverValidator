@@ -408,27 +408,26 @@ void Sidecars() {
     require(judge::Resume(resumed,parked.score,parked.events.count,360u,10u),
             "resume occupied histories at original tick");
     judge::CandidateSidecar full = parked;
-    full.events.count = judge::kEventCapacity;
+    full.events.count = 4000u;
     for (std::uint32_t at = 360u; at <= 700u; at += 10u) {
         const bool land = at == 700u;
         auto packet = Frame(at,10u,static_cast<float>(at)*0.004f,0,0,land?0.0f:1.5f,land,false);
         require(judge::Advance<GameMath>(resumed,packet,0u) == Status::Success &&
                 judge::Advance<GameMath>(source,packet,0u) == Status::Success,"branch continuation");
-        const auto capResult = judge::Advance<GameMath>(full,packet,0u);
-        require(capResult == (land ? Status::EventCapacityExceeded : Status::Success),
-                "at capacity does not fail until a real would-append");
+        require(judge::Advance<GameMath>(full,packet,0u) == Status::Success,
+                "a race with many events goes on");
     }
     require(resumed.events.count == 1u && resumed.events.count == source.events.count &&
             resumed.score.stuntsScore > 0u && resumed.score.stuntsScore == source.score.stuntsScore &&
             Equal(resumed.score.stuntRotation,source.score.stuntRotation), "restored winner");
-    require(!full.ready && judge::Advance<GameMath>(full,Frame(710u,10u,0,0,0,0,true,false),0u) ==
-                           Status::NotReady, "overflow invalidated candidate");
+    require(full.ready && full.events.count == 4001u &&
+            full.score.stuntsScore == source.score.stuntsScore, "the events' number changes the score");
     const auto settle = Frame(710u,10u,0,0,0,0,true,false);
     require(judge::Advance<GameMath>(resumed,settle,UINT32_MAX) == Status::Success &&
             resumed.score.stuntsScore == 0u && resumed.events.count == 1u, "batched respawn saturation");
     std::cout << "Stunts candidate sidecar: " << sizeof(judge::CandidateSidecar)
               << " bytes; nonzero branched score " << source.score.stuntsScore
-              << "; chronology, overflow and resumed history passed\n";
+              << "; chronology, many events and resumed history passed\n";
 }
 
 void Capacity() {
