@@ -46,6 +46,7 @@
 #include "simulation/runtime/replay_simulation_session.h"
 #include "simulation/runtime/replay_tick_recorder.h"
 #include "simulation/backends/gpu_memory_budget.h"
+#include "simulation/backends/scripted_lines.h"
 #include <forevervalidator/experimental/temporal_history.h>
 #include <forevervalidator/experimental/trigger_zone.h>
 #include "simulation/backends/simulation_backend.h"
@@ -4040,7 +4041,7 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
     }
     evaluator->temporalConditionReads = places();
     for (std::uint32_t i = 0u; i < evaluator->scriptedObjectiveCount; ++i) {
-        const auto &objective = evaluator->scriptedObjectives[i];
+        const auto objective = simulation::scripted_lines::Line<simulation::CudaSearchScriptedObjective>(*evaluator, i);
         if (!assign(evaluator->scriptedInstructions, objective.firstInstruction, objective.instructionCount, true)) return false;
     }
     evaluator->temporalScriptedReads = places() - evaluator->temporalConditionReads;
@@ -4063,7 +4064,7 @@ bool CheckTriggerZones(const simulation::CudaSearchEvaluatorConfiguration &evalu
     if (condition != nullptr && std::any_of(condition->instructions.begin(), condition->instructions.end(), zone))
         return fail("entry_time and entry_speed are for scripted targets, not conditions");
     for (std::uint32_t objective = 0u; objective < evaluator.scriptedObjectiveCount; ++objective) {
-        const auto &program = evaluator.scriptedObjectives[objective];
+        const auto program = simulation::scripted_lines::Line<simulation::CudaSearchScriptedObjective>(evaluator, objective);
         const Instruction *const first = evaluator.scriptedInstructions + program.firstInstruction;
         if (std::none_of(first, first + program.instructionCount, zone)) continue;
         if (useVulkan) return fail("entries into a box or shape, and distances to a drawn shape, are not available in a scripted target on Vulkan");
@@ -4654,7 +4655,7 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     for (std::uint32_t i = 0u;
                          i < result.scriptedObjectiveCount; ++i) {
                         const auto &source = evaluator.objectives[i];
-                        auto &objective = result.scriptedObjectives[i];
+                        simulation::CudaSearchScriptedObjective objective;
                         objective.kind = static_cast<std::uint32_t>(source.kind);
                         objective.target = source.target;
                         objective.firstInstruction = cursor;
@@ -4668,6 +4669,7 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                                             instruction.value),
                                     instruction.x, instruction.y, instruction.z};
                         }
+                        simulation::scripted_lines::SetLine(&result, i, objective);
                     }
                 } else {
                     result.kind =
@@ -6375,10 +6377,15 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     result.bestDetail1 = best.detail1;
     result.bestObjectiveScores.assign(
             best.objectiveScores,
-            best.objectiveScores + best.scriptedObjectiveCount);
+            best.objectiveScores + simulation::scripted_lines::InSample(best.scriptedObjectiveCount));
     result.bestMetricValues.assign(
             best.metricValues,
-            best.metricValues + best.scriptedObjectiveCount);
+            best.metricValues + simulation::scripted_lines::InSample(best.scriptedObjectiveCount));
+    for (std::size_t row = 0u; row + simulation::scripted_lines::RowWords <= best.moreRows.size();
+         row += simulation::scripted_lines::RowWords) {
+        result.bestObjectiveScores.push_back(simulation::scripted_lines::Number(best.moreRows.data() + row));
+        result.bestMetricValues.push_back(simulation::scripted_lines::Number(best.moreRows.data() + row + 1u));
+    }
     result.bestInputs.reserve(best.inputs.size());
     for (const simulation::CudaSearchInputEvent &input : best.inputs) {
         result.bestInputs.push_back(PublicInput(input));
@@ -6916,8 +6923,6 @@ PromotePhysicsSandboxCudaSearchSession(
                         std::numeric_limits<std::uint32_t>::max() ||
                 (configuration.incumbent->mutation &&
                  !configuration.incumbent->candidateId) ||
-                configuration.incumbent->objectiveScores.size() >
-                        simulation::CudaSearchMaximumScriptedObjectives ||
                 configuration.incumbent->objectiveScores.size() !=
                         configuration.incumbent->metricValues.size()) {
                 return PhysicsSandboxResult<
@@ -6944,10 +6949,16 @@ PromotePhysicsSandboxCudaSearchSession(
                     configuration.incumbent->objectiveScores.size());
             for (std::uint32_t i = 0u;
                  i < incumbent.scriptedObjectiveCount; ++i) {
-                incumbent.objectiveScores[i] =
-                        configuration.incumbent->objectiveScores[i];
-                incumbent.metricValues[i] =
-                        configuration.incumbent->metricValues[i];
+                const double score = configuration.incumbent->objectiveScores[i], value = configuration.incumbent->metricValues[i];
+                if (i < simulation::scripted_lines::Kept) {
+                    incumbent.objectiveScores[i] = score;
+                    incumbent.metricValues[i] = value;
+                    continue;
+                }
+                std::uint64_t row[simulation::scripted_lines::RowWords]{};
+                simulation::scripted_lines::Put(row, score);
+                simulation::scripted_lines::Put(row + 1u, value);
+                internal.incumbentRows.insert(internal.incumbentRows.end(), std::begin(row), std::end(row));
             }
             internal.incumbent = incumbent;
         }
@@ -7068,14 +7079,15 @@ PromotePhysicsSandboxCudaSearchSession(
                             &configuration.evaluator)) {
             const std::size_t most = useVulkan ? simulation::CudaSearchVulkanMaximumScriptedInstructions
                                                : simulation::CudaSearchMaximumScriptedInstructions;
-            std::size_t instructionCount = 0u;
+            // (a line beyond the 16th takes the place of an instruction: scripted_lines.h)
+            std::size_t instructionCount = std::max<std::size_t>(scripted->objectives.size(), simulation::scripted_lines::Kept) -
+                    simulation::scripted_lines::Kept;
             if (scripted->objectives.empty() ||
-                scripted->objectives.size() >
-                        simulation::CudaSearchMaximumScriptedObjectives) {
+                (useVulkan && instructionCount != 0u)) {
                 return PhysicsSandboxResult<
                         PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                    "scripted GPU target needs 1 to 16 objectives"));
+                                    useVulkan ? "scripted GPU target needs 1 to 16 objectives" : "scripted GPU target needs an objective"));
             }
             for (const auto &objective : scripted->objectives) {
                 instructionCount += objective.instructions.size();
@@ -7087,7 +7099,7 @@ PromotePhysicsSandboxCudaSearchSession(
                             PhysicsSandboxCudaSearchSession>::Failure(
                             SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                         "scripted GPU target needs valid objectives and at most " + std::to_string(most) +
-                                                " total instructions"));
+                                                " total instructions (a line beyond the 16th counts as one more)"));
                 }
             }
             if (configuration.incumbent &&

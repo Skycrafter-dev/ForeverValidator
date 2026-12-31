@@ -270,8 +270,13 @@ public:
     // ... and for jobs built on the device (once, before ReserveJobs: SetScripted): the host memory of the next SubmitJobs'
     // objectives after each of the shared prefix's `rows` ticks, and where that batch's jobs leave theirs.
     void SetScripted();
-    double *ScriptedSeeds(int set, std::size_t rows, std::string *error);
+    double *ScriptedSeeds(int set, std::size_t rows, std::string *error, std::size_t more = 0u);   // (more: room for so many behind them, each)
     const double *DeviceScripted(int set) const;
+    // Targets with more lines than kScriptedDoubles holds have the rest at the end of the jobs' histories (scripted_lines.h):
+    // where a batch's jobs leave theirs on the device, and (KeepHistories) every Submit's on the host after Collect.
+    const std::uint64_t *DeviceHistories(int set) const;
+    void KeepHistories();
+    const std::uint64_t *Histories(int set) const;
     // Programs that read the latest ticks (once, before Reserve): the words of a job's history.
     void SetTemporal(std::uint32_t words);
     // The host memory of the next Submit's seeds: `rows` histories (JudgeConfig::temporalSeeds), one per tick of the
