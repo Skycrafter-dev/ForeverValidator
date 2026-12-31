@@ -8074,7 +8074,8 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t compactInputCount = 0u;
     std::uint32_t sharedEligibleCount = 0u;
     std::uint32_t editCapacity = 0u;
-    std::uint32_t sparseEditCapacity = 0u;   // (sparse_events::Storage)
+    std::uint32_t sparseEditCapacity = 0u, madeAtOnce = sparse_events::MadeAtOnce;   // (sparse_events::Storage)
+    bool narrowReferences = false;
     std::uint32_t eraseCapacity = 0u;
     std::size_t editStorageBytes = 0u;
     std::uint32_t multiprocessorCount = 0u;
@@ -8306,9 +8307,10 @@ struct CudaSearchExecutor::Impl {
                 coreKernelMetrics.activeBlocksPerMultiprocessor * multiprocessorCount));
     }
     std::uint32_t CoreTableBlocks(std::uint32_t blocks) const { return std::min(blocks, std::max(1u, coreTableMetrics.activeBlocksPerMultiprocessor * multiprocessorCount)); }
-    // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of.
-    static std::uint32_t CoreLanes(std::size_t candidates) {
-        return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
+    // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of (ShareCars).
+    std::uint32_t coreCars = FOREVERVALIDATOR_CORE_CARS;
+    std::uint32_t CoreLanes(std::size_t candidates) const {
+        return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, coreCars) / CoreBlockSize * CoreBlockSize);
     }
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     // The warps that a launch for so many has (coreNear: some 300 KB each).
@@ -8322,6 +8324,16 @@ struct CudaSearchExecutor::Impl {
         if (CoreWarps(candidates) != coreNear.Count() && !backs.Allocate(CoreWarps(candidates))) return false;
         return cold.Allocate(lanes + 10u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
+    // Fewer cars at hand where theirs would take more than an eighth of the memory that may be taken, but never fewer than the card
+    // drives at once: a car's record is five times what an attempt needs besides, and the attempts that wait for a place cost little.
+    void ShareCars() {
+        static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_CARS");
+        coreCars = FOREVERVALIDATOR_CORE_CARS;
+        const std::uint32_t atOnce = std::max(CoreBlocks(UINT32_MAX) * coreStep, CoreTableBlocks(UINT32_MAX)) * CoreBlockSize;
+        const std::size_t room = MemoryRoom();
+        while (coreCars / 2u >= atOnce && std::uint64_t{coreCars} * (CoreRecordWords() + 4u) * sizeof(std::uint32_t) > room / 8u) coreCars /= 2u;
+        if (said != nullptr) coreCars = std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), CoreBlockSize) / CoreBlockSize * CoreBlockSize;   // (to measure)
+    }
     // (with stunts, twice: as the record was saved, and as they are)
     std::size_t CoreRecordWords() const {
         return ((SimulatesStunts() ? CoreStuntsNow + CoreStuntWords : SimulationResumeWords<CudaCandidatePhysicsState>()) + 7u) / 8u * 8u;
@@ -8330,8 +8342,8 @@ struct CudaSearchExecutor::Impl {
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
     bool coreHasClips = false;
-    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
-    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
+    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, coreJudged = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
     const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : CudaCoreTableSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
@@ -8371,6 +8383,10 @@ struct CudaSearchExecutor::Impl {
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
+        // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read the tick before: it does not write back all that they may ask for.)
+        coreJudged = coreRich && !coreScripted && !SimulatesStunts() && !clips && !movers && packed.blockClock == CudaBlockClock::Still && eightOrderedEllipsoids && gearedDrive && !made->skewed && kept <= CoreConstants::Room &&
+                programs.previousValueCount == 0u && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && CudaCoreJudgedSearchKernel() != nullptr;
+        if (coreJudged) coreRich = coreWide = false;
         // (The wheels' own material, which a script may write, plays no part: only a contact that the car does not absorb asks for it, and
         // the core takes such a car's searches not at all, nor scripts that handle contacts.)
         coreConstants = std::make_unique<CoreConstants>();
@@ -8418,15 +8434,16 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        const bool tabled = properties.major >= 8 && !coreScripted && !coreJudged && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
-        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : coreJudged ? "plain judged" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const nearlist::MoverRows rows = nearlist::RowsOfMovers(scene.data(), built, configuration.branchState.raceClips.blockClockMs, configuration.tickDurationMs, movers ? static_cast<std::uint32_t>(configuration.baselineTicks.size()) + 1u : 0u);
         moverBoxes = static_cast<std::uint32_t>(built.movers.size()); moverFirstMs = rows.firstMs; moverStepMs = rows.stepMs; moverRows = rows.count;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
+        ShareCars();
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) || !coreMovers.Allocate(rows.boxes.size()) ||
             (!rows.boxes.empty() && cudaMemcpy(coreMovers.Get(), rows.boxes.data(), coreMovers.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
@@ -8840,7 +8857,7 @@ struct CudaSearchExecutor::Impl {
                 candidateStride,
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
-                sparseEditCapacity};
+                sparseEditCapacity, madeAtOnce, narrowReferences};
     }
 
     // The candidates' states carry stunts (CudaSearchStuntState).
@@ -8866,6 +8883,16 @@ struct CudaSearchExecutor::Impl {
                             multiprocessorCount);
     }
 
+    // The memory that may be taken now (gpu_memory_budget.h's reserve left alone); no limit where the card does not say.
+    static std::size_t MemoryRoom() {
+        std::size_t available = 0u, total = 0u;
+        if (cudaMemGetInfo(&available, &total) != cudaSuccess) return SIZE_MAX;
+        available = CardFreeMemory(available);
+        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
+        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
+        return available > kept ? available - kept : 0u;
+    }
+
     // The candidates of a batch that need scratch memory at once: a launch
     // has no more blocks than the GPU runs at once (CandidatePool).
     std::uint32_t ScratchLanes(std::uint32_t candidates) const {
@@ -8889,11 +8916,7 @@ struct CudaSearchExecutor::Impl {
     // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts).
     void ShareScratch() {
         coreScratchShare = FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
-        std::size_t available = 0u, total = 0u;
-        if (cudaMemGetInfo(&available, &total) != cudaSuccess) return;
-        available = CardFreeMemory(available);
-        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
-        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u), room = available > kept ? available - kept : 0u;
+        const std::size_t room = MemoryRoom();
         while (coreScratchShare < 16u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > room / 8u) coreScratchShare *= 2u;
     }
 #endif
@@ -9397,9 +9420,9 @@ struct CudaSearchExecutor::Impl {
             !nextEligibleIndices.Allocate(
                     !needsEligibleIndices ? 0u : sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !nextSparseReferences.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? sparse_events::ReferenceWords(eventSlots, narrowReferences) : 0u) ||
             !nextSparseSnapshotReferences.Allocate(
-                    sparseMutationPipeline ? scratchSlots : 0u) ||
+                    sparseMutationPipeline ? sparse_events::ReferenceWords(scratchSlots, narrowReferences) : 0u) ||
             !nextSparseEdits.Allocate(
                     sparseMutationPipeline ? candidates * sparseEditCapacity : 0u) ||
             !nextSparseScratchEdits.Allocate(
@@ -9650,8 +9673,17 @@ struct CudaSearchExecutor::Impl {
     }
 
     // How many candidates are made at a time.
-    static std::uint32_t GenerationWorkers(std::uint32_t candidates) {
-        return sparse_events::ScratchStride(candidates);
+    std::uint32_t GenerationWorkers(std::uint32_t candidates) const {
+        return sparse_events::ScratchStride(candidates, madeAtOnce);
+    }
+    // Fewer at once where what they are made with (4 lists of the events at the most, and the random numbers) would take more than a
+    // sixteenth of the memory that may be taken: a whole race's took 250 MB.
+    void ShareMaking(std::uint64_t events) {
+        madeAtOnce = sparse_events::MadeAtOnce;
+        const std::uint64_t each = events * (narrowReferences ? 6u : 8u) + 624u * sizeof(std::uint32_t);
+        for (const std::size_t room = MemoryRoom(); madeAtOnce > 2048u && madeAtOnce * each > room / 16u;) madeAtOnce /= 2u;
+        static const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_MAKES");
+        if (said != nullptr) madeAtOnce = 1u << std::min<unsigned long>(std::strtoul(said, nullptr, 10), 14u);   // (to measure)
     }
 
     // How many candidates a launch goes through that makes their inputs, reads
@@ -9663,7 +9695,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t InputsAtOnce(Pieces kind = InputPieces) const {
         constexpr std::uint32_t Least = 1024u;
         static_assert(Least % GenerationBlockSize == 0u);
-        std::uint32_t count = std::max<std::uint32_t>(sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
+        std::uint32_t count = std::max<std::uint32_t>(kind == InputPieces ? madeAtOnce : sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
         // (each pass, or changed segment, costs its own time: ten took 90 ms on an RTX 5060 for 16,384)
         const std::uint64_t passes = kind == FinishPieces ? 5u : std::max<std::size_t>(configuration.modifiers.size(), configuration.changedSegmentCount);
         const std::uint64_t fits = std::uint64_t{1500u} * multiprocessorCount / std::max<std::uint64_t>(passes, 3u);
@@ -10037,13 +10069,14 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreRich ? 1 : coreWide ? 3 : 0);
+            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
                 error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreWide ? SetCudaCoreCarsTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreJudged ? SetCudaCoreJudgedConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreRich ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreWide ? SetCudaCoreCarsConstants(coreConstants.get(), sizeof(CoreConstants))
                                  : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
@@ -10319,6 +10352,9 @@ struct CudaSearchExecutor::Impl {
         if (event && configuration.incumbent) {
             until = std::max(until, static_cast<std::int64_t>(configuration.incumbent->timeMs) -
                                             static_cast<std::int64_t>(configuration.tickDurationMs));
+        } else if (configuration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime) {
+            // (a search's first baseline: the states themselves say how long the race goes on, below)
+            until = std::numeric_limits<std::int64_t>::max();
         }
         const auto timeAfter = [&](std::uint32_t ticks) {
             return configuration.branchTimeMs +
@@ -11960,6 +11996,9 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         impl->sparseEditCapacity = impl->sparseMutationPipeline
                 ? SparseEditCapacity(preparedConfiguration)
                 : 0u;
+        impl->narrowReferences = impl->sparseMutationPipeline &&
+                sparse_events::NarrowFits(preparedConfiguration.maximumEventCount, impl->sparseEditCapacity);
+        impl->ShareMaking(preparedConfiguration.maximumEventCount);
         impl->eraseCapacity = impl->compactEditPipeline
                 ? static_cast<std::uint32_t>(
                           preparedConfiguration.baselineInputs.size())
@@ -12097,7 +12136,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         }
         const std::size_t eventSlots =
                 static_cast<std::size_t>(candidateEvents);
-        const std::size_t scratchSlots = static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
+        const std::size_t scratchSlots = static_cast<std::size_t>(impl->GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
         const std::size_t winnerSampleSlots =
                 static_cast<std::size_t>(winnerSampleCount);
         // (the counts above are those of a lane for every candidate)
@@ -12219,13 +12258,13 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->sharedEligibleIndices.Allocate(
                     sharedEligibleIndices.size()) ||
             !impl->sparseReferences.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? sparse_events::ReferenceWords(eventSlots, impl->narrowReferences) : 0u) ||
             !impl->sparseSnapshotReferences.Allocate(
-                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
+                    impl->sparseMutationPipeline ? sparse_events::ReferenceWords(scratchSlots, impl->narrowReferences) : 0u) ||
             !impl->sparseEdits.Allocate(
                     impl->sparseMutationPipeline ? candidates * impl->sparseEditCapacity : 0u) ||
             !impl->sparseScratchEdits.Allocate(
-                    impl->sparseMutationPipeline ? static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * impl->sparseEditCapacity : 0u) ||
+                    impl->sparseMutationPipeline ? static_cast<std::size_t>(impl->GenerationWorkers(preparedConfiguration.maximumBatchSize)) * impl->sparseEditCapacity : 0u) ||
             !impl->editBacking.Allocate(
                     impl->editStorageAliasesTemporary
                             ? 0u

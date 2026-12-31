@@ -259,6 +259,43 @@ std::shared_ptr<const twin::TwinWorld> BuildTwinWorld(const TwinWorldSource &src
     }
 }
 
+namespace {
+
+// What a twin world is compiled from: the key it is kept under with its
+// session. The models and the definition are the scene's own (a sandbox makes
+// both when it loads a scenario, and its copies have the same).
+std::uint64_t TwinWorldKey(const TwinWorldSource &world, forevervalidator::TwinPolicy policy) {
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto add = [&hash](const void *data, std::size_t size) {
+        const auto *bytes = static_cast<const unsigned char *>(data);
+        for (std::size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    };
+    const auto collision = static_cast<int>(world.collision);
+    const auto policyValue = static_cast<int>(policy);
+    const unsigned char flags[3] = {world.shortcutMode, world.includeWorldEnclosure, world.excludeMovingPairCorpora};
+    add(&world.prestartMs, sizeof world.prestartMs);
+    add(&world.startSpawn, sizeof world.startSpawn);
+    add(&world.requiredLaps, sizeof world.requiredLaps);
+    add(flags, sizeof flags);
+    add(&collision, sizeof collision);
+    add(&policyValue, sizeof policyValue);
+    return hash;
+}
+
+}  // namespace
+
+std::shared_ptr<const twin::TwinWorld> TwinWorldOfSession(const ReplaySimulationSession &session, const TwinWorldSource &src,
+                                                          forevervalidator::TwinPolicy policy, const TwinWorldLabel &label,
+                                                          std::string *diag) {
+    static const bool keeps = [] {
+        const char *value = std::getenv("FOREVERVALIDATOR_TWIN_WORLD_CACHE");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    if (!keeps) return BuildTwinWorld(src, policy, label, diag);
+    return std::static_pointer_cast<const twin::TwinWorld>(session.TwinWorldFor(
+            TwinWorldKey(src, policy), [&] { return BuildTwinWorld(src, policy, label, diag); }));
+}
+
 std::shared_ptr<const twin::TwinWorld> BuildTwinWorldFromSandbox(const forevervalidator::experimental::PhysicsSandbox &loaded,
                                                                  forevervalidator::TwinPolicy policy,
                                                                  forevervalidator::TwinCollision collision,
@@ -284,7 +321,7 @@ std::shared_ptr<const twin::TwinWorld> BuildTwinWorldFromSandbox(const foreverva
     if (!TwinWorldSourceFromSession(*session, *definition, *clone, &src, diag)) return nullptr;
     src.collision = collision;
     src.prestartMs = Access::PrestartMs(loaded);
-    return BuildTwinWorld(src, policy, label, diag);
+    return TwinWorldOfSession(*session, src, policy, label, diag);
 }
 
 bool ImportSandboxState(const twin::TwinWorld &world, const forevervalidator::experimental::PhysicsSandboxState &state,

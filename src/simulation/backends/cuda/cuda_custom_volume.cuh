@@ -61,26 +61,21 @@ FV_VOLUME_HD inline bool Contains(const CudaSearchEvaluatorConfiguration &volume
     return inside;
 }
 
-FV_VOLUME_HD inline void AddCandidate(double *values, std::uint32_t *count,
-                                      double value) {
-    if (value < -1e-9 || value > 1.0 + 1e-9) return;
-    values[(*count)++] = fmin(1.0, fmax(0.0, value));
-}
-
-// Match the CPU prism evaluator's sorted boundary candidates and midpoint
-// probes, including concave polygons, tangencies and tolerance deduplication.
-FV_VOLUME_HD inline bool SegmentEntry(
-        const CudaSearchEvaluatorConfiguration &volume,
-        double fromX, double fromY, double fromZ,
-        double toX, double toY, double toZ, double *fraction) {
-    const Point a = Project(volume, fromX, fromY, fromZ);
-    const Point b = Project(volume, toX, toY, toZ);
-    double candidates[CudaSearchMaximumCustomVolumeVertices + 4u]{0.0, 1.0};
-    std::uint32_t count = 2u;
+// Where on the way from a to b the volume's faces are met, in order: the first place more than 1e-9 behind "after", 2 behind the last
+// one. (Found anew each time: a list of them all would lie on the stack of every search kernel, 2 KB for a volume that most searches lack.)
+FV_VOLUME_HD inline double NextBoundary(const CudaSearchEvaluatorConfiguration &volume,
+                                        const Point &a, const Point &b, double after) {
+    double next = 2.0;
+    const auto take = [&](double value) {
+        if (value < -1e-9 || value > 1.0 + 1e-9) return;
+        value = fmin(1.0, fmax(0.0, value));
+        if (value - after > 1e-9 && value < next) next = value;
+    };
+    take(1.0);
     const double normalDelta = b.normal - a.normal;
     if (fabs(normalDelta) > 1e-12) {
-        AddCandidate(candidates, &count, -a.normal / normalDelta);
-        AddCandidate(candidates, &count, (volume.values[3] - a.normal) / normalDelta);
+        take(-a.normal / normalDelta);
+        take((volume.values[3] - a.normal) / normalDelta);
     }
     const double pathX = b.x - a.x, pathY = b.y - a.y;
     for (std::uint32_t i = 0u; i < volume.customVolumeVertexCount; ++i) {
@@ -91,46 +86,39 @@ FV_VOLUME_HD inline bool SegmentEntry(
         if (fabs(denominator) <= 1e-12) continue;
         const double offsetX = start[0] - a.x, offsetY = start[1] - a.y;
         const double edgeFraction = (offsetX * pathY - offsetY * pathX) / denominator;
-        if (edgeFraction >= -1e-9 && edgeFraction <= 1.0 + 1e-9) {
-            AddCandidate(candidates, &count,
-                         (offsetX * edgeY - offsetY * edgeX) / denominator);
-        }
+        if (edgeFraction >= -1e-9 && edgeFraction <= 1.0 + 1e-9) take((offsetX * edgeY - offsetY * edgeX) / denominator);
     }
-    for (std::uint32_t i = 1u; i < count; ++i) {
-        const double value = candidates[i];
-        std::uint32_t j = i;
-        while (j > 0u && candidates[j - 1u] > value) {
-            candidates[j] = candidates[j - 1u];
-            --j;
-        }
-        candidates[j] = value;
-    }
-    std::uint32_t uniqueCount = 1u;
-    for (std::uint32_t i = 1u; i < count; ++i) {
-        if (fabs(candidates[i] - candidates[uniqueCount - 1u]) > 1e-9)
-            candidates[uniqueCount++] = candidates[i];
-    }
-    for (std::uint32_t i = 0u; i < uniqueCount; ++i) {
-        const double candidate = candidates[i];
-        // Interpolate world coordinates before projection, just like the CPU.
-        if (Contains(volume, Project(volume,
-                    fromX + (toX - fromX) * candidate,
-                    fromY + (toY - fromY) * candidate,
-                    fromZ + (toZ - fromZ) * candidate))) {
+    return next;
+}
+
+// Match the CPU prism evaluator's sorted boundary candidates and midpoint
+// probes, including concave polygons, tangencies and tolerance deduplication.
+FV_VOLUME_HD inline bool SegmentEntry(
+        const CudaSearchEvaluatorConfiguration &volume,
+        double fromX, double fromY, double fromZ,
+        double toX, double toY, double toZ, double *fraction) {
+    const Point a = Project(volume, fromX, fromY, fromZ);
+    const Point b = Project(volume, toX, toY, toZ);
+    // Interpolate world coordinates before projection, just like the CPU.
+    const auto inside = [&](double at) {
+        return Contains(volume, Project(volume,
+                    fromX + (toX - fromX) * at,
+                    fromY + (toY - fromY) * at,
+                    fromZ + (toZ - fromZ) * at));
+    };
+    for (double candidate = 0.0;;) {
+        if (inside(candidate)) {
             *fraction = candidate;
             return true;
         }
-        if (i + 1u == uniqueCount) continue;
-        const double midpoint = (candidate + candidates[i + 1u]) * 0.5;
-        if (Contains(volume, Project(volume,
-                    fromX + (toX - fromX) * midpoint,
-                    fromY + (toY - fromY) * midpoint,
-                    fromZ + (toZ - fromZ) * midpoint))) {
+        const double next = NextBoundary(volume, a, b, candidate);
+        if (next > 1.0) return false;
+        if (inside((candidate + next) * 0.5)) {
             *fraction = candidate;
             return true;
         }
+        candidate = next;
     }
-    return false;
 }
 
 }  // namespace forevervalidator::simulation::cuda::custom_volume

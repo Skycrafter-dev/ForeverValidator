@@ -467,6 +467,7 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_table.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_wide.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_judged.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_clips.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars_table.cu"
@@ -1018,6 +1019,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             set_tests_properties(forevervalidator-condition-values-${engine}-${part}-old-kernel
                                  PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_NO_SEARCH_CORE=1")
         endforeach()
+    endforeach()
+
+    add_executable(forevervalidator-map-copy-tests
+        tests/map_copy_tests.cpp)
+    target_link_libraries(forevervalidator-map-copy-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-map-copy-tests)
+    foreach(engine cuda hip)
+        add_test(NAME forevervalidator-map-copy-${engine}
+                 COMMAND forevervalidator-map-copy-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine})
+        set_tests_properties(forevervalidator-map-copy-${engine} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
     add_executable(forevervalidator-concurrent-load-tests

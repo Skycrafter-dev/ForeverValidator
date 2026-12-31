@@ -121,7 +121,7 @@ JUDGE_FILES = (
         "struct Point",
         "Project",
         "Contains",
-        "AddCandidate",
+        "NextBoundary",
         "SegmentEntry",
     ), "cuda::custom_volume"),
     ("cuda_search_executor.cu", ENTITIES[ENTITIES.index("ContainsVolume"):ENTITIES.index("MaximizesScore")], None),

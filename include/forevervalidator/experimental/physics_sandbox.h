@@ -1318,6 +1318,8 @@ private:
             const PhysicsSandboxOptions &options) noexcept;
     friend PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
             const PhysicsSandbox &source) noexcept;
+    friend PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
+            const PhysicsSandbox &source, SimulationBackend backend) noexcept;
     friend std::vector<PhysicsSandboxResult<PhysicsSandboxStateView>>
             AdvancePhysicsSandboxes(
                     const std::vector<PhysicsSandbox *> &sandboxes,
@@ -1402,6 +1404,14 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
 
 PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         const PhysicsSandbox &source) noexcept;
+
+// The loaded map of source on another backend, without loading it again: a
+// map with scripts can take ten seconds to load. The copy has source's inputs
+// and stands at the race's start, wherever source is: only copies between
+// optimized CPU sandboxes, as made by the function above, keep the state.
+// source may be on any backend but Vulkan.
+PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
+        const PhysicsSandbox &source, SimulationBackend backend) noexcept;
 
 PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>
 CreatePhysicsSandboxCudaSearchSession(
