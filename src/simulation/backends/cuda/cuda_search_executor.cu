@@ -10000,6 +10000,8 @@ struct CudaSearchExecutor::Impl {
         a.currentTimeSeconds = launch.currentTimeSeconds;
         a.temporalWords = temporalHistories.Get();
         a.temporalStride = TemporalStride();
+        static const bool everySample = std::getenv("FOREVERVALIDATOR_TEST_NO_STOP") != nullptr;   // (tests that compare every attempt)
+        a.betterOnly = !everySample;
         a.timelineTickCount = timelineTickCount;
         a.tickDurationMs = configuration.tickDurationMs;
         a.prestartDurationMs = configuration.prestartDurationMs;
