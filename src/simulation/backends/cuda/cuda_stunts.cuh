@@ -213,6 +213,25 @@ __device__ inline std::uint32_t RotationCount(
                        : exact::Divide(magnitude + HalfPi, Pi));
 }
 
+// Where the oldest entry of a history lies: a full one is a ring here, whose
+// size goes on from its capacity by that place (CudaStuntState).
+template <std::uint32_t Capacity>
+__device__ inline std::uint32_t Oldest(std::uint32_t size) {
+    return size < Capacity ? 0u : size - Capacity;
+}
+
+template <typename Entry, std::uint32_t Capacity>
+__device__ inline void Push(
+        Entry (&history)[Capacity], std::uint32_t &size, const Entry &entry) {
+    if (size < Capacity) {
+        history[size++] = entry;
+        return;
+    }
+    const std::uint32_t oldest = size - Capacity;
+    history[oldest] = entry;
+    size = oldest + 1u == Capacity ? Capacity : size + 1u;
+}
+
 __device__ inline void Reset(CudaStuntState &race) {
     race.stuntRotation = {};
     race.stuntTakeoffTick = UINT32_MAX;
@@ -222,7 +241,8 @@ __device__ inline void Reset(CudaStuntState &race) {
     race.stuntBadLanding = false;
     race.stuntLandingDirection = 0.0f;
     if (race.stuntLocationHistorySize != 0u) {
-        race.stuntPreviousLocation = race.stuntLocationHistory[0];
+        race.stuntPreviousLocation = race.stuntLocationHistory[
+                Oldest<20u>(race.stuntLocationHistorySize)];
     } else if (race.replayStuntStateAvailable) {
         race.stuntPreviousLocation =
                 race.replayStuntState.vehicleLocation;
@@ -236,31 +256,12 @@ __device__ inline void PushInput(CudaStuntState &race) {
     snapshot.tickTimeMs = race.replayStuntState.tickTimeMs;
     snapshot.lastChangeTimeMs =
             race.replayStuntState.inputLastChangeTimeMs;
-    constexpr std::uint32_t Capacity = 32u;
-    if (race.stuntInputHistorySize == Capacity) {
-        for (std::uint32_t index = 1u; index < Capacity; ++index) {
-            race.stuntInputHistory[index - 1u] =
-                    race.stuntInputHistory[index];
-        }
-        race.stuntInputHistory[Capacity - 1u] = snapshot;
-    } else {
-        race.stuntInputHistory[race.stuntInputHistorySize++] = snapshot;
-    }
+    Push(race.stuntInputHistory, race.stuntInputHistorySize, snapshot);
 }
 
 __device__ inline void PushLocation(CudaStuntState &race) {
-    constexpr std::uint32_t Capacity = 20u;
-    if (race.stuntLocationHistorySize == Capacity) {
-        for (std::uint32_t index = 1u; index < Capacity; ++index) {
-            race.stuntLocationHistory[index - 1u] =
-                    race.stuntLocationHistory[index];
-        }
-        race.stuntLocationHistory[Capacity - 1u] =
-                race.replayStuntState.vehicleLocation;
-    } else {
-        race.stuntLocationHistory[race.stuntLocationHistorySize++] =
-                race.replayStuntState.vehicleLocation;
-    }
+    Push(race.stuntLocationHistory, race.stuntLocationHistorySize,
+         race.replayStuntState.vehicleLocation);
 }
 
 __device__ inline bool IsStuntTimeOver(
@@ -286,9 +287,12 @@ __device__ inline bool IsMasterJump(
             race.replayStuntState.inputQueryTimeOffsetMs;
     CTrackManiaRace::ReplayStuntInputSnapshot selected{};
     bool found = false;
-    for (std::uint32_t index = race.stuntInputHistorySize;
+    constexpr std::uint32_t Capacity = 32u;
+    const std::uint32_t oldest = Oldest<Capacity>(race.stuntInputHistorySize);
+    for (std::uint32_t index = race.stuntInputHistorySize - oldest;
          index != 0u; --index) {
-        const auto candidate = race.stuntInputHistory[index - 1u];
+        const auto candidate =
+                race.stuntInputHistory[(oldest + index - 1u) % Capacity];
         if (candidate.tickTimeMs <= queryEnd) {
             selected = candidate;
             found = true;
