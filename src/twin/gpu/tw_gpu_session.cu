@@ -1327,11 +1327,14 @@ std::size_t SearchEngine::MaximumStuntJobs(std::size_t ticksPerJob) const {
     return bytes / (sizeof(stunt_judge::CandidateSidecar) + ticksPerJob * sizeof(stunt_input::TickInputs));
 }
 
-// (a quarter of the memory that is free before the sets are made)
+// A quarter of the memory that is free before the sets are made, and no more than half of what is left of it without
+// the desktop's reserve (gpu_memory_budget.h) and Reserve's scratch: Reserve comes last and is refused inside that reserve.
 std::size_t SearchEngine::MaximumStuntSlots(int sets) const {
     std::size_t free = 0u, total = 0u;
     if (cudaMemGetInfo(&free, &total) != cudaSuccess) free = 0u;
-    return std::max<std::size_t>(std::max(free / 4u, kStuntScratchBudget) / static_cast<std::size_t>(std::max(sets, 1)) /
+    const std::size_t kept = std::max<std::size_t>(512u * 1024u * 1024u, total / 100u * 15u) + 2u * kStuntScratchBudget;
+    const std::size_t share = std::min(free / 4u, free > kept ? (free - kept) / 2u : 0u);
+    return std::max<std::size_t>(std::max(share, kStuntScratchBudget) / static_cast<std::size_t>(std::max(sets, 1)) /
                                          (sizeof(stunt_judge::CandidateSidecar) + sizeof(StuntPlace)), 1u);
 }
 
