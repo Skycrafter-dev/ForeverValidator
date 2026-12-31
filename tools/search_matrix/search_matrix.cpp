@@ -49,7 +49,9 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -145,6 +147,7 @@ struct Map {
     PhysicsSandboxStateView first;
     std::vector<Tick> ticks;   // ticks[i]: after tick i + 1, race time 10 * (i + 1)
     std::int64_t endMs = 0;
+    std::map<std::int64_t, PhysicsSandboxState> branches;   // the engine under test at the places its rows began: later rows go on from there
 
     const Tick &At(std::int64_t ms) const {
         return ticks[std::size_t(std::clamp<std::int64_t>(ms / 10 - 1, 0, std::int64_t(ticks.size()) - 1))];
@@ -1065,7 +1068,11 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
     PhysicsSandbox &box = onCpu ? *map.cpu : *map.device;
     const PhysicsSandboxState &start = onCpu ? *map.cpuStart : *map.deviceStart;
     std::string error;
-    if (!GoTo(box, start, window->branch, &error)) return stop("failed", error);
+    const auto after = map.branches.upper_bound(window->branch);
+    const std::int64_t from = after == map.branches.begin() ? 0 : std::prev(after)->first;
+    if (!GoTo(box, from == 0 ? start : std::prev(after)->second, window->branch - from, &error)) return stop("failed", error);
+    if (from != window->branch)
+        if (auto here = box.CaptureState()) map.branches.emplace(window->branch, std::move(here).Value());
     if (onCpu) {
         Measured m;
         if (const auto f = RunCpu(o, kind, box, *window, kind.window == "finish" && kind.name != "finish-plain", m)) return stop("failed", f->message);
@@ -1194,8 +1201,11 @@ int main(int argc, char **argv) {
         return 2;
     }
     const std::vector<Kind> kinds = Kinds();
-    for (std::size_t index = 0u; index < maps.size(); ++index) {
-        Map map;
+    // (each map is loaded while the one before it is searched)
+    struct Loaded { std::unique_ptr<Map> map = std::make_unique<Map>(); std::string error; bool ok = false; };
+    const auto load = [&](std::size_t index) {
+        Loaded next;
+        Map &map = *next.map;
         map.packs = o.packs;
         std::string spec = maps[index];
         const std::size_t equals = spec.find('=');
@@ -1204,8 +1214,16 @@ int main(int argc, char **argv) {
         const std::size_t at = spec.rfind('@');
         if (at != std::string::npos) { map.askedBranchMs = std::atoll(spec.c_str() + at + 1u); spec.erase(at); }
         map.path = spec;
-        std::string error;
-        bool ok = Load(map, &error);
+        next.ok = Load(map, &next.error);
+        return next;
+    };
+    std::future<Loaded> coming;
+    for (std::size_t index = 0u; index < maps.size(); ++index) {
+        Loaded now = coming.valid() ? coming.get() : load(index);
+        if (exact && index + 1u < maps.size()) coming = std::async(std::launch::async, load, index + 1u);
+        Map &map = *now.map;
+        std::string &error = now.error;
+        bool ok = now.ok;
         if (ok && exact) ok = Open(map, o.engine == "hip" ? SimulationBackend::Hip : SimulationBackend::Cuda, &map.device, &map.deviceStart, &error);
         if (!ok) {
             Row().Text("engine", o.engine).Text("map", map.label).Text("kind", "*").Text("status", "not supported").Text("message", error).Print();
