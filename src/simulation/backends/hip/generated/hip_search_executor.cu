@@ -7423,7 +7423,8 @@ struct HipSearchExecutor::Impl {
     std::uint32_t compactInputCount = 0u;
     std::uint32_t sharedEligibleCount = 0u;
     std::uint32_t editCapacity = 0u;
-    std::uint32_t sparseEditCapacity = 0u;   // (sparse_events::Storage)
+    std::uint32_t sparseEditCapacity = 0u, madeAtOnce = sparse_events::MadeAtOnce;   // (sparse_events::Storage)
+    bool narrowReferences = false;
     std::uint32_t eraseCapacity = 0u;
     std::size_t editStorageBytes = 0u;
     std::uint32_t multiprocessorCount = 0u;
@@ -8114,7 +8115,7 @@ struct HipSearchExecutor::Impl {
                 candidateStride,
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
-                sparseEditCapacity};
+                sparseEditCapacity, madeAtOnce, narrowReferences};
     }
 
     // The candidates' states carry stunts (HipSearchStuntState).
@@ -8140,6 +8141,16 @@ struct HipSearchExecutor::Impl {
                             multiprocessorCount);
     }
 
+    // The memory that may be taken now (gpu_memory_budget.h's reserve left alone); no limit where the card does not say.
+    static std::size_t MemoryRoom() {
+        std::size_t available = 0u, total = 0u;
+        if (hipMemGetInfo(&available, &total) != hipSuccess) return SIZE_MAX;
+        available = CardFreeMemory(available);
+        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
+        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
+        return available > kept ? available - kept : 0u;
+    }
+
     // The candidates of a batch that need scratch memory at once: a launch
     // has no more blocks than the GPU runs at once (CandidatePool).
     std::uint32_t ScratchLanes(std::uint32_t candidates) const {
@@ -8159,15 +8170,6 @@ struct HipSearchExecutor::Impl {
     }
 
 #if FOREVERVALIDATOR_SEARCH_CORE
-    // The memory that may be taken now (gpu_memory_budget.h's reserve left alone); no limit where the card does not say.
-    static std::size_t MemoryRoom() {
-        std::size_t available = 0u, total = 0u;
-        if (hipMemGetInfo(&available, &total) != hipSuccess) return SIZE_MAX;
-        available = CardFreeMemory(available);
-        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
-        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
-        return available > kept ? available - kept : 0u;
-    }
     // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
     // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts).
     void ShareScratch() {
@@ -8676,9 +8678,9 @@ struct HipSearchExecutor::Impl {
             !nextEligibleIndices.Allocate(
                     !needsEligibleIndices ? 0u : sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !nextSparseReferences.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? sparse_events::ReferenceWords(eventSlots, narrowReferences) : 0u) ||
             !nextSparseSnapshotReferences.Allocate(
-                    sparseMutationPipeline ? scratchSlots : 0u) ||
+                    sparseMutationPipeline ? sparse_events::ReferenceWords(scratchSlots, narrowReferences) : 0u) ||
             !nextSparseEdits.Allocate(
                     sparseMutationPipeline ? candidates * sparseEditCapacity : 0u) ||
             !nextSparseScratchEdits.Allocate(
@@ -8929,8 +8931,17 @@ struct HipSearchExecutor::Impl {
     }
 
     // How many candidates are made at a time.
-    static std::uint32_t GenerationWorkers(std::uint32_t candidates) {
-        return sparse_events::ScratchStride(candidates);
+    std::uint32_t GenerationWorkers(std::uint32_t candidates) const {
+        return sparse_events::ScratchStride(candidates, madeAtOnce);
+    }
+    // Fewer at once where what they are made with (4 lists of the events at the most, and the random numbers) would take more than a
+    // sixteenth of the memory that may be taken: a whole race's took 250 MB.
+    void ShareMaking(std::uint64_t events) {
+        madeAtOnce = sparse_events::MadeAtOnce;
+        const std::uint64_t each = events * (narrowReferences ? 6u : 8u) + 624u * sizeof(std::uint32_t);
+        for (const std::size_t room = MemoryRoom(); madeAtOnce > 2048u && madeAtOnce * each > room / 16u;) madeAtOnce /= 2u;
+        static const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_MAKES");
+        if (said != nullptr) madeAtOnce = 1u << std::min<unsigned long>(std::strtoul(said, nullptr, 10), 14u);   // (to measure)
     }
 
     // How many candidates a launch goes through that makes their inputs, reads
@@ -8942,7 +8953,7 @@ struct HipSearchExecutor::Impl {
     std::uint32_t InputsAtOnce(Pieces kind = InputPieces) const {
         constexpr std::uint32_t Least = 1024u;
         static_assert(Least % GenerationBlockSize == 0u);
-        std::uint32_t count = std::max<std::uint32_t>(sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
+        std::uint32_t count = std::max<std::uint32_t>(kind == InputPieces ? madeAtOnce : sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
         // (each pass, or changed segment, costs its own time: ten took 90 ms on an RTX 5060 for 16,384)
         const std::uint64_t passes = kind == FinishPieces ? 5u : std::max<std::size_t>(configuration.modifiers.size(), configuration.changedSegmentCount);
         const std::uint64_t fits = std::uint64_t{1500u} * multiprocessorCount / std::max<std::uint64_t>(passes, 3u);
@@ -11199,6 +11210,9 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         impl->sparseEditCapacity = impl->sparseMutationPipeline
                 ? SparseEditCapacity(preparedConfiguration)
                 : 0u;
+        impl->narrowReferences = impl->sparseMutationPipeline &&
+                sparse_events::NarrowFits(preparedConfiguration.maximumEventCount, impl->sparseEditCapacity);
+        impl->ShareMaking(preparedConfiguration.maximumEventCount);
         impl->eraseCapacity = impl->compactEditPipeline
                 ? static_cast<std::uint32_t>(
                           preparedConfiguration.baselineInputs.size())
@@ -11336,7 +11350,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         }
         const std::size_t eventSlots =
                 static_cast<std::size_t>(candidateEvents);
-        const std::size_t scratchSlots = static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
+        const std::size_t scratchSlots = static_cast<std::size_t>(impl->GenerationWorkers(preparedConfiguration.maximumBatchSize)) * preparedConfiguration.maximumEventCount;
         const std::size_t winnerSampleSlots =
                 static_cast<std::size_t>(winnerSampleCount);
         // (the counts above are those of a lane for every candidate)
@@ -11455,13 +11469,13 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->sharedEligibleIndices.Allocate(
                     sharedEligibleIndices.size()) ||
             !impl->sparseReferences.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? sparse_events::ReferenceWords(eventSlots, impl->narrowReferences) : 0u) ||
             !impl->sparseSnapshotReferences.Allocate(
-                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
+                    impl->sparseMutationPipeline ? sparse_events::ReferenceWords(scratchSlots, impl->narrowReferences) : 0u) ||
             !impl->sparseEdits.Allocate(
                     impl->sparseMutationPipeline ? candidates * impl->sparseEditCapacity : 0u) ||
             !impl->sparseScratchEdits.Allocate(
-                    impl->sparseMutationPipeline ? static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * impl->sparseEditCapacity : 0u) ||
+                    impl->sparseMutationPipeline ? static_cast<std::size_t>(impl->GenerationWorkers(preparedConfiguration.maximumBatchSize)) * impl->sparseEditCapacity : 0u) ||
             !impl->editBacking.Allocate(
                     impl->editStorageAliasesTemporary
                             ? 0u
