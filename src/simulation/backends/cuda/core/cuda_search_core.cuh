@@ -742,11 +742,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
         if (CoreRich && a.stunts) for (std::uint32_t w = 0u; w < CoreStuntWords; ++w) its[CoreStuntsAt + w] = its[CoreStuntsNow + w];
     };
-    const auto cold = [&](std::uint32_t last) {   // the present kernel goes on with the record, up to the end of this tick
-#if defined(CORE_SAYS_SAMPLES)
-        ++coreCounts.why[car.why & 15u];
-#endif
-        atomicAdd(a.whys + (car.why < CoreDrove ? car.why : 0u), 1u);
+    const auto complete = [&]() {   // whoever reads the record next reads all of it
         if (!CoreWide && (flags & CorePartial) != 0u) {   // (it reads whole records)
             const std::uint32_t *const rest = a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords;
             constexpr std::uint32_t RaceAt = 2u + offsetof(CudaCandidatePhysicsState, race) / 4u, RaceEnd = RaceAt + sizeof(state.race) / 4u;
@@ -757,10 +753,39 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             flags &= ~(CorePartial | CoreOwnRace);
             its[FlagsAt] = its[FlagsAt] & ~(CorePartial | CoreOwnRace);
         }
+    };
+    const auto cold = [&](std::uint32_t last) {   // the present kernel goes on with the record, up to the end of this tick
+#if defined(CORE_SAYS_SAMPLES)
+        ++coreCounts.why[car.why & 15u];
+#endif
+        atomicAdd(a.whys + (car.why < CoreDrove ? car.why : 0u), 1u);
+        complete();
         a.resumeWords[lane] = ResumeCold | (last + 1u);
         a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
         car.has = false;
         car.waits = true;
+    };
+    // The car finishes in the tick after its record, and nothing but its time is asked for: the refinement drives that tick from here.
+    const bool takesFinishes = kind == CudaSearchEvaluatorKind::FinishTime && !CoreScripted && !a.stunts && a.finishCheckpointStates != nullptr && windowCount == 0u && a.conditionInstructionCount == 0u;
+    bool finishesHere = false;   // ('until' is that tick)
+    const auto takeFinish = [&]() {
+        complete();
+        const std::uint64_t *const from = reinterpret_cast<const std::uint64_t *>(words);
+        std::uint64_t *const to = reinterpret_cast<std::uint64_t *>(a.finishCheckpointStates + slot);
+        static_assert(sizeof(CudaCandidatePhysicsState) % 8u == 0u && alignof(CudaCandidatePhysicsState) >= 8u);
+#pragma unroll 1
+        for (std::uint32_t w = 0u; w < sizeof(CudaCandidatePhysicsState) / 8u; ++w) to[w] = from[w];
+        a.finishCheckpointTicks[slot] = tickIndex;
+        DeviceSample sample{};
+        sample.score = sample.timeMs = static_cast<double>(a.baselineTicks[tickIndex].timeMs);
+        sample.candidateId = a.firstCandidateId + slot;
+        sample.candidateSlot = slot;
+        sample.evaluationTick = evaluationIndex;
+        sample.eventCount = eventCount;
+        sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + evaluationIndex;
+        sample.mutation = true;
+        sample.valid = true;
+        ends(sample);
     };
     const auto left = [&]() {
         const auto now = [](const std::uint32_t *of) { return *reinterpret_cast<const volatile std::uint32_t *>(of); };
@@ -892,12 +917,12 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
                 nearlist::Depart(near, steps);
-                if (!car.has && !car.waits && take()) { until = UINT32_MAX; pauses = 0u; load(); }
+                if (!car.has && !car.waits && take()) { until = UINT32_MAX; pauses = 0u; finishesHere = false; load(); }
             }
             if (car.has && car.left == 0u && tickIndex == until) {
                 if (tickIndex != firstTick) save();
                 if (CoreByTable && pauses != 0u) { atomicAdd(a.whys + pauses, 1u); *a.goesOn = 1u; car.has = false; car.waits = true; } else
-                cold(tickIndex);
+                if (finishesHere) takeFinish(); else cold(tickIndex);
             }
             if (car.has && car.left == 0u && tickIndex >= a.timelineTickCount) finishes();
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
@@ -936,6 +961,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     ) {
                     car.why = 0u;
                     pauses = 0u;
+                    finishesHere = false;
                     leaves();
                 } else {
                     car.judging = judges && !car.targetDone && publicTime >= a.evaluationStartTimeMs;
@@ -970,7 +996,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         const bool gone = car.goes && !car.has;
-        if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u; leaves(); }
+        if (gone) { if constexpr (CoreByTable) pauses = car.why == cuda::core::NoBlockYet ? CoreWaited : car.why == cuda::core::NoListHere ? CoreRefused : 0u;
+            finishesHere = takesFinishes && car.why == cuda::core::EventHere && a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs >= a.evaluationStartTimeMs;
+            leaves();
+        }
         // A car whose tick is over waits here for those that are within theirs still: judging a tick (a program's instructions, what it reads of the car)
         // costs the warp as much for one car as for 32, and none of them can begin its next tick before the others anyway.
         ended = ended || (car.goes && !gone && car.left == 0u);
@@ -1138,7 +1167,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     nearlist::Depart(near, steps);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
-    if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) cold(until);
+    if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) {
+        if (finishesHere && tickIndex == until) takeFinish();
+        else if (!finishesHere || tickIndex == firstTick) cold(until);   // (or it waits as any other, nearer to its finish now)
+    }
     if constexpr (CoreByTable) barren = __any_sync(Everyone, drove != 0u) ? 0u : barren + 1u;
     if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
     over = a.limits.ticks != 0u && late();

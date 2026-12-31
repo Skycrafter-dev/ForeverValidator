@@ -6513,6 +6513,7 @@ __global__ void RefineSearchFinishTimesKernel(
         cuda::finish::Refinement *finishRefinements,
         const CudaCandidatePhysicsState *finishCheckpointStates,
         const std::uint32_t *finishCheckpointTicks,
+        unsigned long long *finishBests,   // (EarlierFinishes)
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         const CudaSearchInputEvent *candidateEvents,
@@ -6572,6 +6573,11 @@ __global__ void RefineSearchFinishTimesKernel(
                 sample = {};
                 return false;
             }
+        }
+        const cuda::finish::EarlierFinishes earlier{finishBests, cuda::finish::EarlierFinishes::GroupOf(slot, candidateCount)};
+        if ((sample.timeMs - static_cast<double>(tickDurationMs)) * 1000000.0 >= static_cast<double>(earlier.Bound())) {
+            sample = {};
+            return false;
         }
         return true;
     };
@@ -6780,7 +6786,8 @@ __global__ void RefineSearchFinishTimesKernel(
                                 configurationData, state, scripts),
                         state, tick, candidateScratch, refinement,
                         1u,
-                        incumbentUpperNs, scripts);
+                        incumbentUpperNs, scripts,
+                        cuda::finish::EarlierFinishes{finishBests, cuda::finish::EarlierFinishes::GroupOf(slot, candidateCount)});
         if (answered(physicsStatus)) return;
         if constexpr (SimulateStunts) {
             const cuda::stunts::Status stuntStatus =
@@ -7484,6 +7491,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<cuda::finish::Refinement> finishRefinements;
     DeviceAllocation<CudaCandidatePhysicsState> finishCheckpointStates;
     DeviceAllocation<std::uint32_t> finishCheckpointTicks;
+    DeviceAllocation<unsigned long long> finishBests;
     DeviceAllocation<std::uint32_t> randomStateWords;
     DeviceAllocation<CudaSearchInputEvent> candidateEvents;
     DeviceAllocation<std::uint32_t> compactInputIndices;
@@ -7874,6 +7882,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(finishRefinements);
         ADD_BYTES(finishCheckpointStates);
         ADD_BYTES(finishCheckpointTicks);
+        ADD_BYTES(finishBests);
         ADD_BYTES(randomStateWords);
         ADD_BYTES(candidateEvents);
         ADD_BYTES(compactInputIndices);
@@ -9237,6 +9246,7 @@ struct CudaSearchExecutor::Impl {
         a.eventCapacity = static_cast<std::uint32_t>(configuration.maximumEventCount);
         a.candidateBestSamples = candidateBestSamples.Get();
         a.finishCheckpointTicks = finishCheckpointTicks.Get();
+        a.finishCheckpointStates = finishCheckpointStates.Get();
         a.baselineInputs = baselineInputs.Get();
         a.candidateEvents = candidateEvents.Get();
         a.candidateInputValues = candidateInputValues.Get();
@@ -10186,6 +10196,7 @@ struct CudaSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
+                cudaMemsetAsync(finishBests.Get(), 0xff, finishBests.Bytes());   // (none yet)
                 ForInputs(slotCount, [&](std::uint32_t first, std::uint32_t) {
                 cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
@@ -10207,6 +10218,7 @@ struct CudaSearchExecutor::Impl {
                         finishRefinements.Get(),
                         finishCheckpointStates.Get(),
                         finishCheckpointTicks.Get(),
+                        finishBests.Get(),
                         baselineInputs.Get(),
                         static_cast<std::uint32_t>(
                                 configuration.baselineInputs.size()),
@@ -11438,6 +11450,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->scoringReadFields.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
+            !impl->finishBests.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? cuda::finish::EarlierFinishes::Groups : 0u) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
                                     CudaSearchEvaluatorKind::FinishTime
