@@ -99,6 +99,26 @@ void AddScriptInput(std::uint32_t action, bool active, std::int32_t analog, Repl
     sim::cuda::race_scripts::AddInput(*inputs, action, active, analog);
 }
 
+// The car's numbers where the search starts (ScriptPhysics::Impl::Begin).
+static std::vector<unsigned char> NumbersAtStart(const TwinWorldPacks &packs, const ScriptStart &start) {
+    math::FpGuard guard;
+    const scripts::ScriptMap &map = packs.scripts->map;
+    auto car = std::make_unique<scripts::ScriptCar>();
+    auto k = std::make_unique<CarForceConsts>(packs.scripts->cars[0]);
+    std::vector<std::uint32_t> words(map.places.words);
+    car->state = start.car;
+    car->takenSetup = scripts::kNothing;
+    car->shapes = packs.shapes;
+    if (start.words.size() <= map.places.stack) {   // (else the search refuses the start)
+        std::copy(start.words.begin(), start.words.end(), words.begin());
+        scripts::Run run = sim::cuda::race_scripts::Open(car->state, map.configuration, map.scene, map.places, words.data());
+        sim::cuda::race_scripts::Restore(run);
+        scripts::MakeCar(map, run, *car, *k);
+    }
+    const unsigned char *const bytes = reinterpret_cast<const unsigned char *>(k.get());
+    return {bytes, bytes + scripts::kCarNumbersBytes};
+}
+
 void ShareScripts(const TwinWorldPacks &packs, const ScriptStart &start, const ReplayControlTick *timeline, std::size_t count,
                   std::vector<sim::CudaControlTick> *ticks, tw::gpu::HostScripts *out) {
     const ScriptWorld &world = *packs.scripts;
@@ -117,6 +137,7 @@ void ShareScripts(const TwinWorldPacks &packs, const ScriptStart &start, const R
     out->wordCount = static_cast<std::uint32_t>(start.words.size());
     out->ticks = ticks->data();
     out->tickCount = static_cast<std::uint32_t>(count);
+    out->numbers = NumbersAtStart(packs, start);
 }
 
 void ShareScriptInputs(const ReplayScriptInputs &heard, std::vector<std::uint32_t> *at, std::vector<tw::gpu::ScriptInput> *inputs) {
@@ -274,7 +295,7 @@ struct ScriptStages : tw::step::TwinStages {
         std::memset(&respTick, 0, sizeof respTick);
         completed = of.car.state.race.progress.raceCompleted;
         now = &t;
-        t.respawned = scripts::BeforePhysics(of.map, of.run, of.car, of.k, *tick, *inputs, s, raceEv);
+        t.respawned = scripts::BeforePhysics(of.map, of.run, of.car, scripts::OwnNumbers{of.k}, *tick, *inputs, s, raceEv);
         TakeShapes();
         scripts::GiveInputs(of.car, s.tickMs, t.in);
         if (tw::step::MeetsMovingTriggers(p)) {
@@ -295,7 +316,7 @@ struct ScriptStages : tw::step::TwinStages {
         if (of.car.changed != 0u) Remake();
     }
     void Remake() {
-        scripts::MakeCar(of.map, of.run, of.car, of.k);
+        scripts::OwnNumbers{of.k}.Make(of.map, of.run, of.car);
         scripts::GiveFeedback(of.car, now->in);
         TakeShapes();
     }

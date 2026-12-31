@@ -76,6 +76,7 @@ struct HostScripts {   // fv/twin_script_physics.h
     std::uint32_t wordCount = 0u;
     const void *ticks = nullptr;                             // the timeline from there: their ControlTicks
     std::uint32_t tickCount = 0u;
+    std::vector<unsigned char> numbers;                      // the car's numbers at the start: scripts::kCarNumbersBytes
 };
 class ScriptPacks {
 public:

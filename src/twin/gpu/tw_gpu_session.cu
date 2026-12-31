@@ -608,6 +608,8 @@ struct LaneJobs {
     unsigned long long substeps, ticks;
     unsigned long long *tailJob;   // TailRec::job, ticks (null: none)
     std::uint32_t *tailTicks;
+    ScriptRun scripts;             // kScripts: JudgeConfig::scripts, with the thread's own place
+    const DevPacks *packs;
 
     __device__ const model::CarForceConsts &Car(const DevPacks &P) const {
         if constexpr (TW_GPU_CONST_CAR != 0) return *reinterpret_cast<const model::CarForceConsts *>(gCarK);
@@ -616,7 +618,7 @@ struct LaneJobs {
     // The precise finish is only the finish time target's (CudaSearchEvaluatorKind's value is the same).
     __device__ bool Refines() const { return kScripts || c->kind == static_cast<std::uint32_t>(JudgeKind::FinishTime); }
     // kScripts
-    __device__ const ScriptRun &Scripts() const { return c->scripts; }
+    __device__ const ScriptRun &Scripts() const { return scripts; }
     __device__ std::uint32_t TickOf(std::uint32_t j, std::uint32_t t) const { return jobs[j].firstTick + t; }
     __device__ std::uint32_t InputsOf(std::uint32_t j, std::uint32_t t) const { return c->scripts.inputsAt[jobs[j].controls + t]; }
     __device__ JobRef Ref(std::uint32_t j) const {
@@ -639,6 +641,7 @@ struct LaneJobs {
         v.finished = finished ? 1u : 0u;
         const uint4 *w = reinterpret_cast<const uint4 *>(&v);
         for (int q = 0; q < kSaveQuads; ++q) __stcg(p.at(q), w[q]);
+        if constexpr (kScripts) SaveScripts(scripts, lane);
     }
     __device__ void Load(std::uint32_t j, const ParkSlot &p) {
         LaneSaved v;
@@ -651,6 +654,7 @@ struct LaneJobs {
         finished = v.finished != 0u;
         firstTick = jobs[j].firstTick;
         verdict = kJudgeContinue;
+        if constexpr (kScripts) LoadScripts(scripts, lane, *packs);
     }
     __device__ void Begin(std::uint32_t j) { Begin(j, starts[jobs[j].start]); }
     __device__ void Begin(std::uint32_t j, const model::TwinState &start) {
@@ -665,7 +669,7 @@ struct LaneJobs {
         if (c->targets != 0u) {
             Remember(start, previous);
             if constexpr (kScripts) {
-                const ScriptedCar car = CarOfScripts(c->scripts, lane);
+                const ScriptedCar car = CarOfScripts(scripts, lane);
                 fvjudge::RememberValues<true>(*c, start, previous, &car);
             } else {
                 fvjudge::RememberValues(*c, start, previous);
@@ -703,7 +707,7 @@ struct LaneJobs {
         return verdict == kJudgeContinue;
     }
     __device__ bool ScriptTick(std::uint32_t j, std::uint32_t t, model::TwinState &s, const race::TwRaceEvents &ev, const model::RespTick &contacts) {
-        const ScriptedCar car = CarOfScripts(c->scripts, lane);
+        const ScriptedCar car = CarOfScripts(scripts, lane);
         if (car.failed || c->targets == 0u) {
             verdict = kJudgeUnsupported;
             return false;
@@ -769,6 +773,13 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     J.ticks = 0u;
     J.tailJob = tail.job;
     J.tailTicks = tail.ticks;
+    constexpr bool kAtHand = TW_GPU_SCRIPTS_AT_HAND != 0 && kMap == kMapScripts;
+    alignas(64) unsigned char mine[kAtHand ? kScriptLaneRoom : 64u];   // (for the whole kernel, as shift)
+    if constexpr (kMap == kMapScripts) {
+        J.scripts = c.scripts;
+        J.scripts.mine = kAtHand ? mine : nullptr;
+        J.packs = &packs;
+    }
     const std::uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u && tail.warp[2u * warp] == 0u) tail.warp[2u * warp] = GlobalTimer();
     if (tail.count != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) *tail.count = J.count;
@@ -1207,7 +1218,7 @@ double LaunchMs() {
 #if defined(__HIPCC__)
 #define TW_GPU_SCRIPT_LANE_CAP 0
 #else
-#define TW_GPU_SCRIPT_LANE_CAP 128
+#define TW_GPU_SCRIPT_LANE_CAP (TW_GPU_SCRIPTS_AT_HAND != 0 ? 512 : 128)
 #endif
 #endif
 

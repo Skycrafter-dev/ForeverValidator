@@ -49,6 +49,7 @@ struct ScriptRun {
     std::size_t laneBytes = 0u;
     const std::uint32_t *inputsAt = nullptr;       // beside the controls: the first of the tick's inputs * 16 + their count
     const ScriptInput *inputs = nullptr;
+    void *mine = nullptr;                          // on the device: the thread's own kScriptLaneRoom bytes (tw_gpu_scripts.cuh), if it has any
 };
 
 // Stunts maps whose jobs were made on the device (DeviceGeneration::Stunts): what of the ticks' inputs every job shares, and each
