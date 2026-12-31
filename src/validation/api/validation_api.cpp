@@ -7401,6 +7401,9 @@ PromotePhysicsSandboxCudaSearchSession(
             if (keepPrevious &&
                 previousSession.impl_->twinExecutor->Rebaseline(internal, twinSource, &diagnostic)) {
                 twinExecutor = std::move(previousSession.impl_->twinExecutor);
+            } else if (keepPrevious && diagnostic.find(simulation::kGpuReset) != std::string::npos) {
+                // (the card is lost: a new session on it would go on as if nothing had been)
+                previousSession.impl_.reset();
             } else {
                 previousSession.impl_.reset();
                 diagnostic.clear();

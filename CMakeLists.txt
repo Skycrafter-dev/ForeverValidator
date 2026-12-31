@@ -996,7 +996,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core
         Threads::Threads)
     forevervalidator_configure_target(forevervalidator-search-cancel-tests)
-    foreach(engine cuda hip twin)
+    foreach(engine cuda hip twin twin-gpu)
         foreach(part RANGE 1 9)
             add_test(NAME forevervalidator-search-cancel-${engine}-${part}
                      COMMAND forevervalidator-search-cancel-tests
