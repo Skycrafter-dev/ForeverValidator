@@ -17,12 +17,17 @@ namespace forevervalidator::simulation::cuda {
 
 class CoreWay {
 public:
-    // The table has to be so much faster to be taken, and so much to be kept.
-    static constexpr double Worth = 1.10, Keeps = 1.03;
+    // The table has to be so much faster to be taken: Clearly after Samples of each way, Worth after Plenty; and so much to be kept.
+    static constexpr double Clearly = 1.10, Worth = 1.02, Keeps = 1.0;
     // Milliseconds of launches before a table is made; before it is tried again (twice as long each time, up to Longest).
     static constexpr double First = 4000.0, Again = 60000.0, Longest = 960000.0;
     // Launches of each way that a decision wants, and the trial's batches that do not count (the table gets most of its blocks in them) or are its most.
     static constexpr std::uint32_t Samples = 8u, WarmBatches = 2u, MostBatches = 64u, CheckEvery = 16u;
+    // Batches may be long (a finish search over a whole race: 10 s): so many launches by the table are warm enough, too; from Samples of each way
+    // on a table that reaches no more than Hopeless of the lists' speed ends the trial at once; and Plenty of each decide it (the ways take turns, so
+    // both have seen the same places).
+    static constexpr std::uint32_t WarmLaunches = 24u, Plenty = 32u;
+    static constexpr double Hopeless = 0.85;
 
     // A launch by the table that takes so long (its cars waited for a table that is made anew) ends the trial, or the table's time: the screen would stand still.
     static constexpr double TooLong = 100.0;
@@ -36,12 +41,11 @@ public:
         index_ = 0u;
         if (phase_ != Phase::Trying) return;
         ++trialBatches_;
-        if (trialBatches_ == WarmBatches) Forget();
+        if (trialBatches_ == WarmBatches && !warm_) { Forget(); warm_ = true; }
         // (an even number of batches: each place in a batch has been driven both ways then)
         if (trialBatches_ <= WarmBatches || (trialBatches_ - WarmBatches) % 2u != 0u) return;
-        if (launches_[0] >= Samples && launches_[1] >= Samples) {
-            if (Rate(1u) >= Worth * Rate(0u)) { phase_ = Phase::Table; Forget(); }
-            else ToLists();
+        if (launches_[0] >= Samples && launches_[1] >= Samples && (Rate(1u) >= Clearly * Rate(0u) || Rate(1u) < Rate(0u) || (launches_[0] >= Plenty && launches_[1] >= Plenty))) {
+            Decide();
         } else if (trialBatches_ >= MostBatches) {
             ToLists();   // (batches too small to say anything)
         }
@@ -66,14 +70,21 @@ public:
         if (!(milliseconds > 0.0)) return;
         spent_ += milliseconds;
         if (phase_ == Phase::Lists) {
-            if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = 0u; Forget(); }
+            if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = 0u; warm_ = false; Forget(); }
             return;
         }
         if (!whole || !(ticks > 0.0)) return;
         if (byTable && milliseconds > TooLong) { ToLists(); return; }
         const std::uint32_t way = byTable ? 1u : 0u;
         ticks_[way] += ticks; milliseconds_[way] += milliseconds; ++launches_[way];
-        if (phase_ != Phase::Table) return;
+        if (phase_ == Phase::Trying) {
+            if (!warm_) {
+                if (launches_[1] >= WarmLaunches) { Forget(); warm_ = true; }
+            } else if ((launches_[0] >= Samples && launches_[1] >= Samples && Rate(1u) < Hopeless * Rate(0u)) || (launches_[0] >= Plenty && launches_[1] >= Plenty)) {
+                Decide();
+            }
+            return;
+        }
         if (launches_[0] >= Samples && launches_[1] >= Samples) {
             if (Rate(1u) < Keeps * Rate(0u)) ToLists();
             else Forget();   // (what was long ago says little of now)
@@ -106,6 +117,10 @@ private:
     static double Said() { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MAP_AFTER"); return said != nullptr ? std::atof(said) : First; }
     double Rate(std::uint32_t way) const { return milliseconds_[way] > 0.0 ? ticks_[way] / milliseconds_[way] : 0.0; }
     void Forget() { for (std::uint32_t way = 0u; way < 2u; ++way) { ticks_[way] = milliseconds_[way] = 0.0; launches_[way] = 0u; } }
+    void Decide() {
+        if (Rate(1u) >= Worth * Rate(0u)) { gain_ = Rate(1u) / Rate(0u); phase_ = Phase::Table; Forget(); }
+        else ToLists();
+    }
     void ToLists() {
         phase_ = Phase::Lists;
         next_ = spent_ + wait_;
@@ -118,6 +133,7 @@ private:
     Phase phase_ = Phase::Lists;
     double spent_ = 0.0, next_, wait_ = Again, gain_ = 0.0;
     double ticks_[2] = {}, milliseconds_[2] = {};
+    bool warm_ = false;   // (of the trial at hand)
     std::uint32_t launches_[2] = {}, batch_ = 0u, index_ = 0u, trialBatches_ = 0u, checked_ = 0u;
 };
 
