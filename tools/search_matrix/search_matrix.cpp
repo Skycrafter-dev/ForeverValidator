@@ -373,6 +373,28 @@ std::string DistanceTo(const Context &x, Configuration &c, bool finish, bool wal
     return "";
 }
 
+// As near as possible to what no attempt has to get to: the finish from the middle of the drive, or the checkpoint
+// just before the drive takes it.
+std::string DistanceUnreached(const Context &x, Configuration &c, bool nearly) {
+    PhysicsSandboxCudaDistanceEvaluator e;
+    e.finish = !nearly;
+    e.checkpointIndex = 0u;
+    e.lap = 1u;
+    if (nearly) {
+        const auto *event = EventIn(x, false);
+        if (event == nullptr) return "the drive takes none in the window";
+        std::int64_t ms = x.window.from;
+        while (x.map.At(ms).events.empty()) ms += 10;
+        if (ms - 20 <= c.evaluationStartTimeMs) return "the drive takes it at once";
+        c.evaluationEndTimeMs = ms - 20;
+        e.checkpointIndex = event->checkpointIndex;
+        e.lap = std::uint32_t(event->lap);
+        e.checkpointSlot = event->checkpointSlot;
+    }
+    c.evaluator = e;
+    return "";
+}
+
 std::string Checkpoint(const Context &x, Configuration &c, bool finish) {
     const auto *event = EventIn(x, finish);
     if (event == nullptr) return "the drive takes none in the window";
@@ -513,6 +535,10 @@ std::vector<Kind> Kinds() {
         return EventIn(x, true) ? "" : "the drive does not finish"; }, Drive::Together, true);
     asks("finish-event", "finish", [](const Context &x, Configuration &c) { return Checkpoint(x, c, true); });
     asks("distance-finish", "finish", [](const Context &x, Configuration &c) { return DistanceTo(x, c, true, false); },
+         Drive::OneByOneWithChecks);
+    asks("distance-unreached", "mid", [](const Context &x, Configuration &c) { return DistanceUnreached(x, c, false); },
+         Drive::OneByOneWithChecks);
+    asks("distance-nearly", "checkpoint", [](const Context &x, Configuration &c) { return DistanceUnreached(x, c, true); },
          Drive::OneByOneWithChecks);
     add("checkpoint-plain", "checkpoint", plain);
     asks("checkpoint-time", "checkpoint", [](const Context &x, Configuration &c) { return Checkpoint(x, c, false); },
