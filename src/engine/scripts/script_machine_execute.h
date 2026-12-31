@@ -16,7 +16,8 @@ namespace forevervalidator::scripts {
 // only what it needs. One that names a place where something is to be looked
 // at, or that is not here, is Execute's; nothing of it is done here.
 template <class Host>
-std::uint32_t ScriptMachine<Host>::ExecuteCommon(std::uint32_t left) {
+std::uint32_t ScriptMachine<Host>::ExecuteCommon(std::uint32_t left,
+                                                 std::uint32_t &) {
     if (program_.stackGap != 0u) return left;
     const ScriptOp *const code = program_.code;
     std::uint32_t *const stack = stack_;
@@ -417,7 +418,7 @@ namespace detail {
 // are the least far in the program, and meet the others where the branches do.
 class Lanes {
 public:
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     FV_SCRIPT_HD Lanes() : mask_(__activemask()) {}
     // The least of the lanes' numbers. All that began together have to ask.
     FV_SCRIPT_HD std::uint32_t Least(std::uint32_t number, std::uint32_t) const {
@@ -426,17 +427,26 @@ public:
 
 private:
     std::uint32_t mask_;
-#elif defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+#elif (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || \
+        (defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
+    FV_SCRIPT_HD Lanes() : mask_(__activemask()) {}
+#else
     FV_SCRIPT_HD Lanes() {}
+#endif
     // Bit by bit from the highest of most, which no number is above.
     FV_SCRIPT_HD std::uint32_t Least(std::uint32_t number,
                                      std::uint32_t most) const {
         std::uint32_t least = 0u;
         bool among = true;
-        for (std::uint32_t bit = 0x80000000u >> __builtin_clz(most | 1u);
-             bit != 0u; bit >>= 1u) {
+#if defined(__CUDA_ARCH__)
+        const int above = __clz(static_cast<int>(most | 1u));
+#else
+        const int above = __builtin_clz(most | 1u);
+#endif
+        for (std::uint32_t bit = 0x80000000u >> above; bit != 0u; bit >>= 1u) {
             const bool without = among && (number & bit) == 0u;
-            if (__any_sync(~0ull, without)) {
+            if (__any_sync(mask_, without)) {
                 among = without;
             } else {
                 least |= bit;
@@ -444,6 +454,13 @@ private:
         }
         return least;
     }
+
+private:
+#if defined(__CUDA_ARCH__)
+    std::uint32_t mask_;
+#else
+    static constexpr std::uint64_t mask_ = ~std::uint64_t{0u};
+#endif
 #else
     FV_SCRIPT_HD Lanes() {}
     FV_SCRIPT_HD std::uint32_t Least(std::uint32_t number, std::uint32_t) const {
@@ -459,10 +476,12 @@ private:
 // a place where something is to be looked at: that one is Execute's, nothing
 // of it is done here. On a graphics card each number of the machine that is read
 // from memory costs a wait of hundreds of cycles, and all cars of a warp wait for
-// the last one that leaves this loop.
+// the last one that leaves this loop. "rounds": how many of the loop's rounds
+// there still are for the event. After them each car goes on by itself with
+// Execute, so that no car can wait here for ever, whatever the others do.
 template <class Host>
 FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
-        std::uint32_t left) {
+        std::uint32_t left, std::uint32_t &rounds) {
     const ScriptOp *const code = program_.code;
     std::uint32_t *const stack = stack_;
     const std::uint32_t gap = program_.stackGap;
@@ -477,15 +496,18 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
     std::uint32_t pc = pc_, sp = sp_;
     std::uint64_t value = value_;
     std::uint32_t object = object_;
-    if (pc >= last) return left;
+    if (pc >= last || rounds == 0u) return left;
     ScriptOp op = code[pc], next = code[pc + 1u];
     const detail::Lanes lanes;
     bool leaves = false;
-    for (;;) {
+    std::uint32_t round = 0u;
+    // (all that began together count alike, and leave together)
+    for (; round < MostRounds; ++round) {
         // (one that leaves takes all of them along: Execute does one
         // instruction of any kind for each)
         const std::uint32_t turn = lanes.Least(
-                leaves || left == 0u ? 0u : pc + 1u, program_.codeSize);
+                leaves || left == 0u || round >= rounds ? 0u : pc + 1u,
+                program_.codeSize);
         if (turn == 0u) break;
         if (turn != pc + 1u) continue;
         // The places of the instruction, and what the first ones hold.
@@ -943,6 +965,7 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
         op = jumps ? code[pc] : next;
         next = code[pc + 1u];
     }
+    rounds -= round < rounds ? round : rounds;
     pc_ = pc;
     sp_ = sp;
     value_ = value;
@@ -955,8 +978,9 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
 template <class Host>
 FV_SCRIPT_CALL void ScriptMachine<Host>::Execute() {
     std::uint32_t left = program_.longestEvent;
+    std::uint32_t rounds = MostRounds;
     while (state_ == ScriptResult::Running) {
-        left = ExecuteCommon(left);
+        left = ExecuteCommon(left, rounds);
         if (state_ != ScriptResult::Running) return;
         if (left-- == 0u) {
             Stop(ScriptResult::TooLong);

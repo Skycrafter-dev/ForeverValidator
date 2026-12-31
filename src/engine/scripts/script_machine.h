@@ -882,7 +882,10 @@ private:
     }
 
     FV_SCRIPT_CALL void Execute();
-    FV_SCRIPT_HD std::uint32_t ExecuteCommon(std::uint32_t left);
+    // Of ExecuteCommon on a graphics card, for one event.
+    static constexpr std::uint32_t MostRounds = 262144u;
+    FV_SCRIPT_HD std::uint32_t ExecuteCommon(std::uint32_t left,
+                                             std::uint32_t &rounds);
     FV_SCRIPT_CALL bool LoadHost(std::uint32_t address, std::uint32_t *word) {
         return host_.Load(address, word);
     }
