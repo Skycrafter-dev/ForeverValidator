@@ -46,6 +46,12 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
     endif()
     enable_language(CUDA)
     include(cmake/CudaCompilerFaults.cmake)
+    if(CMAKE_CUDA_SIMULATE_ID STREQUAL "MSVC")
+        # cl.exe as nvcc's host compiler: the GCC builtins and attributes that
+        # the card's sources spell (the Twin's have it from src/twin too)
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:CUDA>:--pre-include=${CMAKE_CURRENT_SOURCE_DIR}/src/twin/gpu/tw_cuda_msvc_compat.h>")
+    endif()
     find_package(CUDAToolkit REQUIRED)
     if(NOT ("${FOREVERVALIDATOR_CUDA_SPLIT_COMPILE_JOBS}"
             MATCHES "^[1-9][0-9]*$"))
@@ -467,6 +473,7 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_table.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_wide.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_judged.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_clips.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars_table.cu"
@@ -657,6 +664,33 @@ if(FOREVERVALIDATOR_BUILD_CPU_MATRIX)
         set_property(TARGET forevervalidator-cpu-matrix PROPERTY
             INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
     endif()
+endif()
+
+option(FOREVERVALIDATOR_BUILD_SEARCH_MATRIX
+       "Build forevervalidator-search-matrix: the speed and the results of every kind of search on one engine" OFF)
+set(FOREVERVALIDATOR_SEARCH_MATRIX_FOREVERTAS "" CACHE PATH
+    "A ForeverTAS checkout, for forevervalidator-search-matrix's distance around walls (its table is built there)")
+if(FOREVERVALIDATOR_BUILD_SEARCH_MATRIX)
+    find_package(Threads REQUIRED)
+    add_executable(forevervalidator-search-matrix
+        tools/search_matrix/search_matrix.cpp)
+    target_link_libraries(forevervalidator-search-matrix PRIVATE
+        forevervalidator_native
+        forevervalidator_core
+        Threads::Threads)
+    if(FOREVERVALIDATOR_SEARCH_MATRIX_FOREVERTAS)
+        target_sources(forevervalidator-search-matrix PRIVATE
+            "${FOREVERVALIDATOR_SEARCH_MATRIX_FOREVERTAS}/src/evaluators/around_walls_distance.cpp")
+        target_include_directories(forevervalidator-search-matrix PRIVATE
+            "${FOREVERVALIDATOR_SEARCH_MATRIX_FOREVERTAS}/src")
+        target_compile_definitions(forevervalidator-search-matrix PRIVATE
+            FOREVERVALIDATOR_SEARCH_MATRIX_AROUND_WALLS=1)
+    endif()
+    if(WIN32)
+        target_link_libraries(forevervalidator-search-matrix PRIVATE
+            ws2_32 gdi32 crypt32)
+    endif()
+    forevervalidator_configure_target(forevervalidator-search-matrix)
 endif()
 
 # Experimental twin engine (docs/twin/integration.md): twin libraries, the
@@ -971,6 +1005,41 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         endforeach()
     endforeach()
 
+    add_executable(forevervalidator-condition-values-tests
+        tests/condition_values_tests.cpp)
+    target_link_libraries(forevervalidator-condition-values-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-condition-values-tests)
+    foreach(engine cuda hip twin-gpu)
+        foreach(part RANGE 1 3)
+            add_test(NAME forevervalidator-condition-values-${engine}-${part}
+                     COMMAND forevervalidator-condition-values-tests
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/3)
+            add_test(NAME forevervalidator-condition-values-${engine}-${part}-old-kernel
+                     COMMAND forevervalidator-condition-values-tests
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/3)
+            set_tests_properties(forevervalidator-condition-values-${engine}-${part}
+                                 forevervalidator-condition-values-${engine}-${part}-old-kernel
+                                 PROPERTIES SKIP_RETURN_CODE 77)
+            set_tests_properties(forevervalidator-condition-values-${engine}-${part}-old-kernel
+                                 PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_NO_SEARCH_CORE=1")
+        endforeach()
+    endforeach()
+
+    add_executable(forevervalidator-map-copy-tests
+        tests/map_copy_tests.cpp)
+    target_link_libraries(forevervalidator-map-copy-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-map-copy-tests)
+    foreach(engine cuda hip)
+        add_test(NAME forevervalidator-map-copy-${engine}
+                 COMMAND forevervalidator-map-copy-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine})
+        set_tests_properties(forevervalidator-map-copy-${engine} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)
     target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE
@@ -1123,6 +1192,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator-cuda-map-table-tests)
     add_test(NAME forevervalidator-cuda-map-table
              COMMAND forevervalidator-cuda-map-table-tests)
+
+    add_executable(forevervalidator-core-way-tests
+        tests/core_way_tests.cpp)
+    target_include_directories(
+        forevervalidator-core-way-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    forevervalidator_configure_target(
+        forevervalidator-core-way-tests)
+    add_test(NAME forevervalidator-core-way
+             COMMAND forevervalidator-core-way-tests)
 
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)

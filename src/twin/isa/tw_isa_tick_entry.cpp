@@ -18,6 +18,7 @@
 
 #include "atlas_stage.h"
 #include "batch_runner.h"
+#include "host_cars.h"
 #include "policy.h"
 #include "twin_lane_stages.h"
 #include "tw_collision_choice.h"
@@ -46,12 +47,13 @@ struct Instance {
     std::unique_ptr<collision_choice::SizedCollision> collisionSized;   // a car whose size changes: that stage for each
     collide::MovingCollision collisionMoving;   // blocks that move: that stage and them
     const step::CollisionStage *stage = nullptr;
+    bool lanes = false;   // collisionC is the stage of what stands still, and takes 16 poses at once
     step::Model model;
 };
 
 isa::Layout LayoutHere() {
     isa::Layout l;
-    l.abi = 2u;
+    l.abi = 3u;
     std::uint32_t *w = l.words;
     *w++ = sizeof(isa::TickInputs);         *w++ = alignof(isa::TickInputs);
     *w++ = sizeof(world::WorldPackView);    *w++ = alignof(world::WorldPackView);
@@ -110,6 +112,7 @@ void *Create(const isa::TickInputs &in, const char **diagnostic) {
             return nullptr;
         }
         instance->stage = &instance->collisionC;
+        instance->lanes = instance->collisionC.LanesBatch();
     }
     if (choice.useAtlas) {
         instance->collisionAtlas.reset(new (std::nothrow) atlas::AtlasCollision());
@@ -397,6 +400,18 @@ void RunBatch(void *batch, const isa::BatchCallbacks &cb, isa::BatchStats *stats
     static_cast<BatchBase *>(batch)->Run(cb, stats);
 }
 
+struct HostCarsHere {
+    CcLaneDetect detect;
+    batch::HostCars cars;
+    explicit HostCarsHere(const collide_c::CcCollision &still) : cars(still, detect) { detect.c = &still; }
+};
+void *NewHostCars(const void *instance) {
+    const Instance &in = *static_cast<const Instance *>(instance);
+    return in.lanes ? new (std::nothrow) HostCarsHere(in.collisionC) : nullptr;
+}
+void DestroyHostCars(void *cars) { delete static_cast<HostCarsHere *>(cars); }
+void TickHostCars(void *cars, int count, step::HostCar *const *list) { static_cast<HostCarsHere *>(cars)->cars.Tick(count, list); }
+
 // ---- selftest ------------------------------------------------------------------------
 struct Fnv {
     std::uint64_t h = 1469598103934665603ull;
@@ -521,6 +536,9 @@ const isa::TickTable kTable = {
         NewBatch,
         DestroyBatch,
         RunBatch,
+        NewHostCars,
+        DestroyHostCars,
+        TickHostCars,
         Selftest,
 };
 

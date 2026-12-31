@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "engine/core/binary32_math.h"
@@ -1143,6 +1144,8 @@ void CGameCtnChallenge::UpdatePylons(GmNat3 coord) {
                     1u;
             uint32_t scanY = mapHeight - 1u;
 
+            // (a neighbour's zone is its column's, the same at every height)
+            std::array<std::optional<bool>, 4> openNeighbour;
             while (scanY > firstSpanY) {
                 CGameCtnBlockUnit *centerBlockUnit =
                         GetBlockUnitFromPlayField(
@@ -1161,24 +1164,8 @@ void CGameCtnChallenge::UpdatePylons(GmNat3 coord) {
                     const uint32_t neighbourX = neighbourCoord.x;
                     const uint32_t neighbourZ = neighbourCoord.z;
 
-                    CGameCtnBlockUnit *neighbourBlockUnit = nullptr;
-                    int shouldConsiderSpan = 0;
-                    if (!IsEditableCoord(neighbourCoord)) {
-                        shouldConsiderSpan = 1;
-                    } else {
-                        neighbourBlockUnit =
-                                GetBlockUnitFromPlayField(neighbourCoord);
-                        CGameCtnZone *neighbourZone =
-                                GetZone(neighbourCoord);
-                        shouldConsiderSpan =
-                                dynamic_cast<CGameCtnZoneFrontier *>(
-                                        neighbourZone) == nullptr;
-                    }
-
-                    if (!shouldConsiderSpan) {
-                        continue;
-                    }
-
+                    CGameCtnBlockUnit *neighbourBlockUnit =
+                            GetBlockUnitFromPlayField(neighbourCoord);
                     const uint8_t neighbourPylonIndex =
                             GetNeighbourPylonIndex((uint8_t)pylonIndex);
                     const int centerNeedsPylon =
@@ -1191,6 +1178,17 @@ void CGameCtnChallenge::UpdatePylons(GmNat3 coord) {
                              1u) != 0u;
                     if (!centerNeedsPylon && !neighbourNeedsPylon) {
                         continue;
+                    }
+                    if (IsEditableCoord(neighbourCoord)) {
+                        std::optional<bool> &open =
+                                openNeighbour[neighbourDirection];
+                        if (!open) {
+                            open = dynamic_cast<CGameCtnZoneFrontier *>(
+                                           GetZone(neighbourCoord)) == nullptr;
+                        }
+                        if (!*open) {
+                            continue;
+                        }
                     }
 
                     CGameCtnPylonColumn *column = GetColumn(

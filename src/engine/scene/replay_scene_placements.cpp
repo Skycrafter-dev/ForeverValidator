@@ -8,6 +8,22 @@
 #include "engine/game/game_ctn_app.h"
 #include "engine/scene/scene_mobil.h"
 
+namespace {
+
+// (placements come in with ever higher ordinals)
+template <class Placement>
+auto FirstOfOrdinal(std::vector<Placement> &placements,
+                    ReplaySceneInstallationOrdinal ordinal) {
+    return std::lower_bound(
+            placements.begin(), placements.end(), ordinal,
+            [](const Placement &placement,
+               ReplaySceneInstallationOrdinal wanted) {
+                return placement.InstallationOrdinal() < wanted;
+            });
+}
+
+}  // namespace
+
 u32 ReplaySceneModelCounts::TotalWithEnvironment(
         u32 environmentModelCount) const {
     return placedBlocks + blockSubMobils + clipAssemblies + helperAssemblies +
@@ -20,7 +36,7 @@ void ReplaySceneBlockPlacements::Clear() {
     dedicatedCollisionPlacements_.clear();
     pylonPlacements_.clear();
     installationStream_.clear();
-    knownMobils_.clear();
+    installationsOfMobil_.clear();
     retainedLogicalStartPlacements_.clear();
     nextInstallationOrdinal_ = 0u;
 }
@@ -48,8 +64,18 @@ void ReplaySceneBlockPlacements::AppendPylonMobil(
             nextInstallationOrdinal_++;
     ReplayScenePylonPlacement placement(mobil, worldIso, ordinal);
     pylonPlacements_.push_back(placement);
-    knownMobils_.insert(&mobil);
-    installationStream_.emplace_back(std::move(placement));
+    AppendToStream(ReplaySceneInstallation(std::move(placement)), {&mobil});
+}
+
+void ReplaySceneBlockPlacements::AppendToStream(
+        ReplaySceneInstallation installation,
+        const std::unordered_set<const CSceneMobil *> &mobils) {
+    for (const CSceneMobil *mobil : mobils) {
+        if (mobil != nullptr) {
+            installationsOfMobil_[mobil].push_back(installationStream_.size());
+        }
+    }
+    installationStream_.push_back(std::move(installation));
 }
 
 void ReplaySceneBlockPlacements::AppendBlock(
@@ -75,8 +101,9 @@ void ReplaySceneBlockPlacements::AppendBlock(
     if (hasDedicated) {
         dedicatedCollisionPlacements_.push_back(placement);
     }
-    placement.AddMobilsTo(&knownMobils_);
-    installationStream_.emplace_back(std::move(placement));
+    std::unordered_set<const CSceneMobil *> mobils;
+    placement.AddMobilsTo(&mobils);
+    AppendToStream(ReplaySceneInstallation(std::move(placement)), mobils);
 }
 
 void ReplaySceneBlockPlacements::AppendLogicalStart(
@@ -105,12 +132,9 @@ void ReplaySceneBlockPlacements::RemoveBlockOrdinal(
             std::vector<ReplaySceneBlockPlacement> &placements,
             bool publicView,
             bool dedicatedView) {
-        for (auto placement = placements.begin();
-             placement != placements.end();) {
-            if (placement->InstallationOrdinal() != ordinal) {
-                ++placement;
-                continue;
-            }
+        for (auto placement = FirstOfOrdinal(placements, ordinal);
+             placement != placements.end() &&
+             placement->InstallationOrdinal() == ordinal;) {
             (void)placement->RemoveMobilFromGeneration(mobil);
             const bool hasPublic =
                     placement->HasPublicSceneRepresentation();
@@ -135,19 +159,23 @@ void ReplaySceneBlockPlacements::RemoveBlockOrdinal(
 
 void ReplaySceneBlockPlacements::RemovePylonOrdinal(
         ReplaySceneInstallationOrdinal ordinal) {
-    pylonPlacements_.erase(
-            std::remove_if(
-                    pylonPlacements_.begin(),
-                    pylonPlacements_.end(),
-                    [ordinal](const ReplayScenePylonPlacement &placement) {
-                        return placement.InstallationOrdinal() == ordinal;
-                    }),
-            pylonPlacements_.end());
+    const auto first = FirstOfOrdinal(pylonPlacements_, ordinal);
+    auto last = first;
+    while (last != pylonPlacements_.end() &&
+           last->InstallationOrdinal() == ordinal) {
+        ++last;
+    }
+    pylonPlacements_.erase(first, last);
 }
 
 void ReplaySceneBlockPlacements::RemoveMobilFromScene(
         CSceneMobil &mobil) {
-    for (ReplaySceneInstallation &installation : installationStream_) {
+    const auto known = installationsOfMobil_.find(&mobil);
+    if (known == installationsOfMobil_.end()) {
+        return;
+    }
+    for (const std::size_t index : known->second) {
+        ReplaySceneInstallation &installation = installationStream_[index];
         if (!installation.ContainsMobil(&mobil)) {
             continue;
         }
@@ -237,12 +265,13 @@ ReplaySceneBlockPlacements::InstallationStream() const {
 
 bool ReplaySceneBlockPlacements::ContainsMobil(
         const CSceneMobil *mobil) const {
-    return mobil != nullptr && knownMobils_.count(mobil) != 0u && std::any_of(
-            installationStream_.begin(),
-            installationStream_.end(),
-            [mobil](const ReplaySceneInstallation &installation) {
-                return installation.IsActive() &&
-                       installation.ContainsMobil(mobil);
+    const auto known = installationsOfMobil_.find(mobil);
+    return known != installationsOfMobil_.end() && std::any_of(
+            known->second.begin(),
+            known->second.end(),
+            [this, mobil](std::size_t index) {
+                return installationStream_[index].IsActive() &&
+                       installationStream_[index].ContainsMobil(mobil);
             });
 }
 

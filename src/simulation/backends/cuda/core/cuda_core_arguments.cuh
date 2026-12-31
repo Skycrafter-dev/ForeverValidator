@@ -17,7 +17,8 @@ constexpr std::uint32_t ForkSlotBits = 20u, ForkTickBits = 24u;
 
 constexpr std::uint32_t CoreBlockSize = 32u;
 constexpr std::uint32_t CoreRounds = 10u;   // (with LANE_SAYS: the warps' rounds, the cars in them that went, those that were there, the rounds that began ticks)
-constexpr std::uint32_t CoreWhys = 14u, CoreDrove = 7u, CoreWaited = 8u, CoreRefused = 9u;   // (the last three: the ticks that the core made itself, how often a car stopped where the map table had no block, and how often where it never will: such a car waits for a launch that goes by the lists)
+constexpr std::uint32_t CoreWhys = 15u, CoreDrove = 7u, CoreWaited = 8u, CoreRefused = 9u;   // (the last three: the ticks that the core made itself, how often a car stopped where the map table had no block, and how often where it never will: such a car waits for a launch that goes by the lists)
+constexpr std::uint32_t CoreNearMovers = 14u;   // (ticks that were left because a moving block was near)
 
 // What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
 // puts its own there first, if another's are there (LaunchCore).
@@ -139,6 +140,7 @@ struct CoreArguments {
     std::uint32_t eventCapacity;
     DeviceSample *candidateBestSamples;
     std::uint32_t *finishCheckpointTicks;
+    CudaCandidatePhysicsState *finishCheckpointStates;
     const CudaSearchInputEvent *baselineInputs;
     const CudaSearchInputEvent *candidateEvents;
     const std::int32_t *candidateInputValues;
@@ -181,6 +183,13 @@ struct CoreArguments {
     std::uint32_t *drivers;
     bool *driving;
     std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (cuda_core_tick.cuh: why)
+    // With blocks that move (the wide core's; none: 0): a car whose place is so near one of their boxes leaves so many ticks to the present
+    // kernel, which knows them, and all of its ticks if that is as many as the attempt has.
+    const nearlist::MoverBox *movers;   // (nearlist::MoverRows)
+    std::uint32_t moverCount, moverTicks;
+    std::uint32_t moverFirstMs, moverStepMs, moverRows;
+    float moverReach;
+    bool distancesLater;   // (DistancesLater)
 };
 __device__ __forceinline__ bool HasForks(const CoreArguments &a) { return FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 && a.forks != nullptr; }
 static_assert(sizeof(CoreArguments) <= 4096u);

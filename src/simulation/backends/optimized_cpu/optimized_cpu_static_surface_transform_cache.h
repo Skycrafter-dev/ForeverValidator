@@ -13,6 +13,7 @@
 #include "engine/physics/geometry/plug_surface.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_car_tick.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_regions.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_scene.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
@@ -223,22 +224,12 @@ private:
     void CollectRecordParents(void);
     FV_TICK_CALL_APART void CollectSurfaceRecords(
             const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const;
-    // The triangles of a region of the scene, and the largest
-    // OptimizedCpuNearLanes::boxReach that they are for.
-    struct NearRegion {
-        OptimizedCpuNearTriangleSet triangles;
-        float boxReach = 0.0f;
-
-        bool IsFor(const OptimizedCpuNearLanes &lanes) const noexcept {
-            return triangles.Covers(lanes.minimumOfAll, lanes.maximumOfAll) &&
-                   lanes.boxReach <= boxReach;
-        }
-    };
+    using NearRegion = OptimizedCpuNearRegion;
 
     // Goes on to a kept region that is for the lanes, if there is one.
     bool TryKeptNearRegion(const OptimizedCpuNearLanes &lanes) const noexcept;
     // Goes on to the one that is to be collected next.
-    NearRegion &TakeNextNearRegion(void) const noexcept;
+    NearRegion &TakeNextNearRegion(void) const;
     void ForgetNearRegions(void) const noexcept;
     void CollectNearTriangles(
             const GmVec3 &packetMinimum,
@@ -269,11 +260,14 @@ private:
     // one region. They depend on the scene alone and stay right for as long as
     // it is there. A search returns to the same few states time and again, so
     // the first regions after a return are kept. All others have the one last
-    // place, which so stays in the nearest cache.
+    // place, which so stays in the nearest cache, but for those with very many
+    // triangles.
     static constexpr std::size_t RegionsAfterReturn = 2u;
     static constexpr std::size_t FirstNearRegions = 2u * RegionsAfterReturn;
     static constexpr std::size_t NearRegions = FirstNearRegions + 1u;
-    mutable std::array<NearRegion, NearRegions> nearRegions_;
+    mutable OptimizedCpuNearRegions nearRegions_{NearRegions};
+    // The last one collected was.
+    mutable bool nextIsDense_ = false;
     mutable std::size_t nearRegionInUse_ = 0u;
     mutable std::size_t nextFirstNearRegion_ = 0u;
     mutable std::size_t regionsSinceReturn_ = 0u;

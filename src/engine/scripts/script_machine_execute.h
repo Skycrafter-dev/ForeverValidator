@@ -8,6 +8,406 @@ namespace forevervalidator::scripts {
 // Both functions follow asCContext::ExecuteNext of AngelScript 2.37 on 32 bit
 // processors. The frame's place n is fp - n; the stack grows down.
 //
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
+
+// The same on a processor, where what the loop above does for every
+// instruction alike costs more than the instruction itself: each does here
+// only what it needs. One that names a place where something is to be looked
+// at, or that is not here, is Execute's; nothing of it is done here.
+template <class Host>
+std::uint32_t ScriptMachine<Host>::ExecuteCommon(std::uint32_t left) {
+    if (program_.stackGap != 0u) return left;
+    const ScriptOp *const code = program_.code;
+    std::uint32_t *const stack = stack_;
+    const std::uint32_t room = program_.stackWords;
+    std::uint32_t *const words = memory_.Words();
+    const std::uint32_t used = memory_.Used();
+    std::uint32_t pc = pc_, sp = sp_, fp = fp_;
+    std::uint32_t frames = frames_ * FrameWords;
+    std::uint64_t value = value_;
+    // Where a word that the scripts read or write is, or null.
+    const auto readable = [&](std::uint32_t address) -> const std::uint32_t * {
+        if ((address & 3u) != 0u) return nullptr;
+        if (address < ConstantBase) {
+            const std::uint32_t word = (address - MemoryBase) / 4u;
+            return address >= MemoryBase && word >= ScriptMemory::HeaderWords &&
+                                   word < used
+                           ? words + word
+                           : nullptr;
+        }
+        if (address >= HostBase) return nullptr;
+        if (address >= StackBase) {
+            const std::uint32_t word = (address - StackBase) / 4u;
+            return word < room ? stack + word : nullptr;
+        }
+        const std::uint32_t word = (address - ConstantBase) / 4u;
+        return word < program_.constantWords ? program_.constants + word
+                                             : nullptr;
+    };
+    const auto writable = [&](std::uint32_t address) -> std::uint32_t * {
+        if ((address & 3u) != 0u) return nullptr;
+        if (address < ConstantBase) {
+            const std::uint32_t word = (address - MemoryBase) / 4u;
+            return address >= MemoryBase && word >= ScriptMemory::HeaderWords &&
+                                   word < used
+                           ? words + word
+                           : nullptr;
+        }
+        if (address < StackBase || address >= HostBase) return nullptr;
+        const std::uint32_t word = (address - StackBase) / 4u;
+        return word < room && word >= frames ? stack + word : nullptr;
+    };
+    const auto at = [&](std::int16_t place) {
+        return fp - static_cast<std::uint32_t>(std::int32_t{place});
+    };
+    const auto real = [](std::uint32_t word) { return math::FloatOf(word); };
+    const auto order = [&] {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(value));
+    };
+    const auto compared = [](auto first, auto second) -> std::uint64_t {
+        return first == second ? 0u : first < second ? 0xffffffffu : 1u;
+    };
+    for (; left != 0u; --left) {
+        const ScriptOp &op = code[pc];
+        const Op which = static_cast<Op>(op.code);
+        switch (which) {
+#define FV_SCRIPT_PLACE(name, place) \
+    const std::uint32_t name = at(place); \
+    if (name >= room) goto others
+#define FV_SCRIPT_PUSH(word) \
+    { \
+        const std::uint32_t pushed = (word); \
+        if (sp - 1u >= room) goto others; \
+        stack[--sp] = pushed; \
+        break; \
+    }
+#define FV_SCRIPT_TWO(what) \
+    { \
+        FV_SCRIPT_PLACE(to, op.a); \
+        FV_SCRIPT_PLACE(first, op.b); \
+        FV_SCRIPT_PLACE(second, op.c); \
+        const std::uint32_t x = stack[first], y = stack[second]; \
+        stack[to] = (what); \
+        break; \
+    }
+#define FV_SCRIPT_ONE_AND_VALUE(what) \
+    { \
+        FV_SCRIPT_PLACE(to, op.a); \
+        FV_SCRIPT_PLACE(first, op.b); \
+        const std::uint32_t x = stack[first], y = op.value; \
+        stack[to] = (what); \
+        break; \
+    }
+#define FV_SCRIPT_OWN(what) \
+    { \
+        FV_SCRIPT_PLACE(to, op.a); \
+        const std::uint32_t x = stack[to]; \
+        stack[to] = (what); \
+        break; \
+    }
+#define FV_SCRIPT_JUMP(when) \
+    if (when) { \
+        pc = op.value; \
+        continue; \
+    } \
+    break
+        case Op::PopPtr: ++sp; break;
+        case Op::PshGPtr:
+        case Op::PshG4: {
+            const std::uint32_t *const from = readable(op.value);
+            if (from == nullptr) goto others;
+            FV_SCRIPT_PUSH(*from);
+        }
+        case Op::PshC4:
+        case Op::TYPEID:
+        case Op::OBJTYPE:
+        case Op::PGA:
+        case Op::FuncPtr: FV_SCRIPT_PUSH(op.value);
+        case Op::PshC8:
+            if (sp - 2u >= room - 1u) goto others;
+            stack[sp - 1u] = op.second;
+            stack[sp - 2u] = op.value;
+            sp -= 2u;
+            break;
+        case Op::PshV4:
+        case Op::PshVPtr: {
+            FV_SCRIPT_PLACE(from, op.a);
+            FV_SCRIPT_PUSH(stack[from]);
+        }
+        case Op::PSF: FV_SCRIPT_PUSH(StackBase + at(op.a) * 4u);
+        case Op::VAR:
+            FV_SCRIPT_PUSH(static_cast<std::uint32_t>(std::int32_t{op.a}));
+        case Op::PshNull: FV_SCRIPT_PUSH(0u);
+        case Op::PshRPtr: FV_SCRIPT_PUSH(static_cast<std::uint32_t>(value));
+        case Op::PopRPtr:
+            if (sp >= room) goto others;
+            value = stack[sp++];
+            break;
+        case Op::RDSPtr: {
+            if (sp >= room) goto others;
+            const std::uint32_t *const from = readable(stack[sp]);
+            if (from == nullptr) goto others;
+            stack[sp] = *from;
+            break;
+        }
+        case Op::ADDSi:
+            if (sp >= room || stack[sp] == 0u) goto others;
+            stack[sp] += static_cast<std::uint32_t>(std::int32_t{op.a});
+            break;
+        case Op::CHKREF:
+            if (sp >= room || stack[sp] == 0u) goto others;
+            break;
+        case Op::ChkNullV: {
+            FV_SCRIPT_PLACE(from, op.a);
+            if (stack[from] == 0u) goto others;
+            break;
+        }
+        case Op::ClrVPtr: {
+            FV_SCRIPT_PLACE(to, op.a);
+            stack[to] = 0u;
+            break;
+        }
+
+        case Op::CALL:
+        case Op::RET:
+            pc_ = pc + 1u;
+            sp_ = sp;
+            value_ = value;
+            if (which == Op::CALL) {
+                Enter(op.value);
+            } else {
+                Leave();
+            }
+            pc = pc_;
+            sp = sp_;
+            fp = fp_;
+            frames = frames_ * FrameWords;
+            if (state_ != ScriptResult::Running) return left - 1u;
+            continue;
+
+        case Op::JMP: pc = op.value; continue;
+        case Op::JZ: FV_SCRIPT_JUMP(order() == 0);
+        case Op::JNZ: FV_SCRIPT_JUMP(order() != 0);
+        case Op::JS: FV_SCRIPT_JUMP(order() < 0);
+        case Op::JNS: FV_SCRIPT_JUMP(order() >= 0);
+        case Op::JP: FV_SCRIPT_JUMP(order() > 0);
+        case Op::JNP: FV_SCRIPT_JUMP(order() <= 0);
+        case Op::JLowZ: FV_SCRIPT_JUMP((value & 0xffu) == 0u);
+        case Op::JLowNZ: FV_SCRIPT_JUMP((value & 0xffu) != 0u);
+        case Op::TZ: value = order() == 0 ? 1u : 0u; break;
+        case Op::TNZ: value = order() != 0 ? 1u : 0u; break;
+        case Op::TS: value = order() < 0 ? 1u : 0u; break;
+        case Op::TNS: value = order() >= 0 ? 1u : 0u; break;
+        case Op::TP: value = order() > 0 ? 1u : 0u; break;
+        case Op::TNP: value = order() <= 0 ? 1u : 0u; break;
+        case Op::ClrHi: value &= ~std::uint64_t{0xffffff00u}; break;
+
+        case Op::CMPi:
+        case Op::CMPu:
+        case Op::CmpPtr:
+        case Op::CMPf: {
+            FV_SCRIPT_PLACE(first, op.a);
+            FV_SCRIPT_PLACE(second, op.b);
+            const std::uint32_t x = stack[first], y = stack[second];
+            value = which == Op::CMPf ? compared(real(x), real(y))
+                    : which == Op::CMPi
+                            ? compared(static_cast<std::int32_t>(x),
+                                       static_cast<std::int32_t>(y))
+                            : compared(x, y);
+            break;
+        }
+        case Op::CMPIi: {
+            FV_SCRIPT_PLACE(first, op.a);
+            value = compared(static_cast<std::int32_t>(stack[first]),
+                             static_cast<std::int32_t>(op.value));
+            break;
+        }
+        case Op::CMPIu: {
+            FV_SCRIPT_PLACE(first, op.a);
+            value = compared(stack[first], op.value);
+            break;
+        }
+        case Op::CMPIf: {
+            FV_SCRIPT_PLACE(first, op.a);
+            value = compared(real(stack[first]), real(op.value));
+            break;
+        }
+
+        case Op::SetV1:
+        case Op::SetV2:
+        case Op::SetV4: {
+            FV_SCRIPT_PLACE(to, op.a);
+            stack[to] = op.value;
+            break;
+        }
+        case Op::SetG4: {
+            std::uint32_t *const to = writable(op.value);
+            if (to == nullptr) goto others;
+            *to = op.second;
+            break;
+        }
+        case Op::CpyVtoV4: {
+            FV_SCRIPT_PLACE(to, op.a);
+            FV_SCRIPT_PLACE(from, op.b);
+            stack[to] = stack[from];
+            break;
+        }
+        case Op::CpyVtoR4: {
+            FV_SCRIPT_PLACE(from, op.a);
+            value = (value & ~std::uint64_t{0xffffffffu}) | stack[from];
+            break;
+        }
+        case Op::CpyVtoG4:
+        case Op::WRTV4: {
+            FV_SCRIPT_PLACE(from, op.a);
+            std::uint32_t *const to =
+                    writable(which == Op::WRTV4
+                                     ? static_cast<std::uint32_t>(value)
+                                     : op.value);
+            if (to == nullptr) goto others;
+            *to = stack[from];
+            break;
+        }
+        case Op::CpyRtoV4: {
+            FV_SCRIPT_PLACE(to, op.a);
+            stack[to] = static_cast<std::uint32_t>(value);
+            break;
+        }
+        case Op::CpyGtoV4:
+        case Op::LdGRdR4:
+        case Op::RDR4: {
+            FV_SCRIPT_PLACE(to, op.a);
+            const std::uint32_t *const from =
+                    readable(which == Op::RDR4
+                                     ? static_cast<std::uint32_t>(value)
+                                     : op.value);
+            if (from == nullptr) goto others;
+            stack[to] = *from;
+            if (which == Op::LdGRdR4) value = op.value;
+            break;
+        }
+        case Op::RDR1: {
+            FV_SCRIPT_PLACE(to, op.a);
+            const std::uint32_t address = static_cast<std::uint32_t>(value);
+            const std::uint32_t *const from = readable(address & ~3u);
+            if (from == nullptr) goto others;
+            stack[to] = *from >> (address & 3u) * 8u & 0xffu;
+            break;
+        }
+        case Op::WRTV1: {
+            FV_SCRIPT_PLACE(from, op.a);
+            const std::uint32_t address = static_cast<std::uint32_t>(value);
+            std::uint32_t *const to = writable(address & ~3u);
+            if (to == nullptr) goto others;
+            const std::uint32_t shift = (address & 3u) * 8u;
+            *to = (*to & ~(0xffu << shift)) | (stack[from] & 0xffu) << shift;
+            break;
+        }
+        case Op::INCi:
+        case Op::DECi: {
+            std::uint32_t *const to =
+                    writable(static_cast<std::uint32_t>(value));
+            if (to == nullptr) goto others;
+            *to += which == Op::INCi ? 1u : 0xffffffffu;
+            break;
+        }
+
+        // Objects: here only what no count of references hangs on.
+        case Op::FREE: {
+            FV_SCRIPT_PLACE(to, op.a);
+            if (stack[to] == 0u) break;
+            if (Type(op.value).kind != ScriptTypeKind::Host) goto others;
+            stack[to] = 0u;
+            break;
+        }
+        case Op::RefCpyV: {
+            FV_SCRIPT_PLACE(to, op.a);
+            const ScriptTypeKind kind = Type(op.value).kind;
+            if (sp >= room || kind == ScriptTypeKind::Object ||
+                kind == ScriptTypeKind::Handle) {
+                goto others;
+            }
+            stack[to] = stack[sp];
+            break;
+        }
+        case Op::STOREOBJ: {
+            FV_SCRIPT_PLACE(to, op.a);
+            stack[to] = object_;
+            object_ = 0u;
+            break;
+        }
+        case Op::LOADOBJ: {
+            FV_SCRIPT_PLACE(from, op.a);
+            object_ = stack[from];
+            stack[from] = 0u;
+            break;
+        }
+
+        case Op::LDG: value = op.value; break;
+        case Op::LDV: value = StackBase + at(op.a) * 4u; break;
+        case Op::LoadThisR: {
+            if (fp >= room || stack[fp] == 0u) goto others;
+            value = stack[fp] + static_cast<std::uint32_t>(std::int32_t{op.a});
+            break;
+        }
+        case Op::LoadRObjR: {
+            FV_SCRIPT_PLACE(from, op.a);
+            if (stack[from] == 0u) goto others;
+            value = stack[from] +
+                    static_cast<std::uint32_t>(std::int32_t{op.b});
+            break;
+        }
+        case Op::LoadVObjR:
+            value = StackBase + at(op.a) * 4u +
+                    static_cast<std::uint32_t>(std::int32_t{op.b});
+            break;
+
+        case Op::NOT: FV_SCRIPT_OWN(x == 0u ? 1u : 0u);
+        case Op::NEGi: FV_SCRIPT_OWN(0u - x);
+        case Op::NEGf: FV_SCRIPT_OWN(x ^ 0x80000000u);
+        case Op::IncVi: FV_SCRIPT_OWN(x + 1u);
+        case Op::DecVi: FV_SCRIPT_OWN(x - 1u);
+        case Op::iTOf:
+            FV_SCRIPT_OWN(math::BitsOf(
+                    static_cast<float>(static_cast<std::int32_t>(x))));
+        case Op::ADDi: FV_SCRIPT_TWO(x + y);
+        case Op::SUBi: FV_SCRIPT_TWO(x - y);
+        case Op::MULi: FV_SCRIPT_TWO(x * y);
+        case Op::BAND: FV_SCRIPT_TWO(x & y);
+        case Op::BOR: FV_SCRIPT_TWO(x | y);
+        case Op::ADDf: FV_SCRIPT_TWO(math::BitsOf(real(x) + real(y)));
+        case Op::SUBf: FV_SCRIPT_TWO(math::BitsOf(real(x) - real(y)));
+        case Op::MULf: FV_SCRIPT_TWO(math::BitsOf(real(x) * real(y)));
+        case Op::ADDIi: FV_SCRIPT_ONE_AND_VALUE(x + y);
+        case Op::SUBIi: FV_SCRIPT_ONE_AND_VALUE(x - y);
+        case Op::MULIi: FV_SCRIPT_ONE_AND_VALUE(x * y);
+        case Op::ADDIf:
+            FV_SCRIPT_ONE_AND_VALUE(math::BitsOf(real(x) + real(y)));
+        case Op::SUBIf:
+            FV_SCRIPT_ONE_AND_VALUE(math::BitsOf(real(x) - real(y)));
+        case Op::MULIf:
+            FV_SCRIPT_ONE_AND_VALUE(math::BitsOf(real(x) * real(y)));
+        case Op::SUSPEND:
+        case Op::JitEntry: break;
+        default: goto others;
+#undef FV_SCRIPT_PLACE
+#undef FV_SCRIPT_PUSH
+#undef FV_SCRIPT_TWO
+#undef FV_SCRIPT_ONE_AND_VALUE
+#undef FV_SCRIPT_OWN
+#undef FV_SCRIPT_JUMP
+        }
+        ++pc;
+    }
+others:
+    pc_ = pc;
+    sp_ = sp;
+    value_ = value;
+    return left;
+}
+
+#else
+
 // The common instructions one after another with the machine's own numbers at
 // hand; memory has them again only at one that is not among them, or that names
 // a place where something is to be looked at: that one is Execute's, nothing
@@ -350,11 +750,14 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
     return left;
 }
 
+#endif
+
 template <class Host>
 FV_SCRIPT_CALL void ScriptMachine<Host>::Execute() {
     std::uint32_t left = program_.longestEvent;
     while (state_ == ScriptResult::Running) {
         left = ExecuteCommon(left);
+        if (state_ != ScriptResult::Running) return;
         if (left-- == 0u) {
             Stop(ScriptResult::TooLong);
             return;

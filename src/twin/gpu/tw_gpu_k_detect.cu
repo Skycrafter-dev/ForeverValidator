@@ -19,6 +19,7 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
     if (w.normals != nullptr) return DetectSized(w, w.car, pos, R, absorb, out);   // the car may have spheres
     const bool st = w.stats != nullptr;
     if (!st) {
+        if (w.slots != nullptr) return DetectDense<false>(w, w.car, pos, R, absorb, out, nullptr);
         for (int i = 0; i < w.repeat; ++i) Detect(w, pos, R, absorb, out);   // repeat (measurement): the same output each time
         return;
     }
@@ -77,17 +78,20 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
 // 3% slower on an RTX 5060.
 static __device__ __noinline__ void DetectWheelsFirst(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R,
                                                       const float absorb[4], GpuContacts &out) {
+    if (w.slots != nullptr) return DetectDense<false, true, Hang::Any>(w, car, pos, R, absorb, out, nullptr);
     DetectT<false, true, Hang::Any>(w, car, pos, R, absorb, out, nullptr);
 }
 
 __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                             GpuContacts &out) {
     if (car.hanging >> 3 != 0u) return DetectWheelsFirst(w, car, pos, R, absorb, out);
+    if (w.slots != nullptr) return DetectDense<false, true, Hang::Bodies>(w, car, pos, R, absorb, out, nullptr);
     DetectT<false, true, Hang::Bodies>(w, car, pos, R, absorb, out, nullptr);
 }
 
 __device__ void DetectScaled(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                              GpuContacts &out) {
+    if (w.slots != nullptr) return DetectDense<false>(w, car, pos, R, absorb, out, nullptr);
     DetectT<false>(w, car, pos, R, absorb, out, nullptr);
 }
 __device__ void DetectScaledKept(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],

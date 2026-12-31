@@ -158,6 +158,7 @@ void Finish(Scene &s, const collide::CarShapes &car) {
         std::printf("FAIL %s\n", error.c_str());
         std::exit(1);
     }
+    BuildTriangleTree(Quantized, &s.host, true);   // (these maps' runs lie well: they would not get it)
     const HostWorld &h = s.host;
     s.ranks.resize(h.rank.size());
     for (std::size_t r = 0; r < s.ranks.size(); ++r) {   // CollisionPacks' upload
@@ -184,6 +185,7 @@ void Finish(Scene &s, const collide::CarShapes &car) {
     d.outRec = h.outRec.data();
     d.normals = nullptr;
     d.root = h.root;
+    d.triRoot = h.triRoot;
     d.stats = nullptr;
     d.repeat = 1;
 }
@@ -255,7 +257,16 @@ collide::CarShapes Car(float size) {   // four body shapes, four wheels, about a
     return car;
 }
 
-unsigned long long gCalls, gContacts, gWrong;
+unsigned long long gCalls, gContacts, gLost, gWrong;
+
+bool Same(const GpuContacts &walk, const GpuContacts &other, const char *what, const float pos[3]) {
+    const std::size_t bytes = static_cast<std::size_t>(walk.n) * sizeof walk.c[0];
+    if (walk.n == other.n && walk.overflow == other.overflow && walk.rawLost == other.rawLost && std::memcmp(walk.c, other.c, bytes) == 0) return true;
+    if (gWrong++ < 5u)
+        std::printf("differs at %.9g %.9g %.9g: %d (%u lost) contacts from the walk, %d (%u lost) from the %s\n", static_cast<double>(pos[0]), static_cast<double>(pos[1]),
+                    static_cast<double>(pos[2]), walk.n, walk.rawLost, other.n, other.rawLost, what);
+    return false;
+}
 
 void Compare(const Scene &s, const CarShapesG &car, const float pos[3], const float turn[9], const float absorb[4], const float vel[3], dev::NearKept &kept) {
     model::M3 R;
@@ -265,11 +276,17 @@ void Compare(const Scene &s, const CarShapesG &car, const float pos[3], const fl
     dev::DetectScaledKept(s.dev, car, pos, R, absorb, vel, kept, list);
     ++gCalls;
     gContacts += static_cast<unsigned long long>(walk.n);
-    const std::size_t bytes = static_cast<std::size_t>(walk.n) * sizeof walk.c[0];
-    if (walk.n == list.n && walk.overflow == list.overflow && walk.rawLost == list.rawLost && std::memcmp(walk.c, list.c, bytes) == 0) return;
-    if (gWrong++ < 5u)
-        std::printf("differs at %.9g %.9g %.9g: %d contacts from the walk, %d from the list\n", static_cast<double>(pos[0]), static_cast<double>(pos[1]),
-                    static_cast<double>(pos[2]), walk.n, list.n);
+    Same(walk, list, "list", pos);
+    if (s.host.slots.empty()) {
+        std::printf("FAIL no tree over the triangles\n");
+        std::exit(1);
+    }
+    dev::DevWorld dense = s.dev;
+    dense.slots = s.host.slots.data();
+    GpuContacts tree;
+    dev::DetectScaled(dense, car, pos, R, absorb, tree);
+    if (walk.rawLost == 0u) Same(walk, tree, "tree over the triangles", pos);   // (what the walk had no room for, the tree may have)
+    else ++gLost;
 }
 
 void Drive(const Scene &s, const CarShapesG &car, int ticks, float room, dev::NearKept &kept) {
@@ -313,8 +330,8 @@ int main() {
             for (int run = 0; run < 4; ++run) Drive(s, car, 500, dense ? 14.0f : 60.0f, kept);
     }
     tooMany = gCount[7];
-    std::printf("%llu collisions, %llu contacts, %llu lists too long, %llu differ\n", gCalls, gContacts, tooMany, gWrong);
-    if (gContacts < gCalls || tooMany == 0u || tooMany * 2u > gCalls) {
+    std::printf("%llu collisions, %llu contacts, %llu lists too long, %llu walks without room, %llu differ\n", gCalls, gContacts, tooMany, gLost, gWrong);
+    if (gContacts < gCalls || tooMany == 0u || tooMany * 2u > gCalls || gLost * 10u > gCalls) {
         std::printf("FAIL the cars do not meet what they should\n");
         return 1;
     }

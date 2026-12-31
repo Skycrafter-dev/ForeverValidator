@@ -200,9 +200,10 @@ int main() {
     const CudaStuntExecution overflow =
             ExecuteCudaStuntCommandsForCertification(
                     overflowInitial, {overflowCommand});
-    if (overflow.success || overflow.failureCommand != 0u ||
-        overflow.failureDetail == 0u) {
-        std::cerr << "stunt event overflow was not reported explicitly\n";
+    if (!overflow.success || overflow.finalState.stuntEvents.count != 2049u ||
+        overflow.finalState.stunts.stuntsScore !=
+                overflowInitial.stunts.stuntsScore) {
+        std::cerr << "a stunt event past the room for them ends the race\n";
         return 1;
     }
     return 0;

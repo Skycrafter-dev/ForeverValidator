@@ -12,12 +12,14 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/pose_secondary.h>
+#include <forevervalidator/experimental/trigger_groups.h>
 #include <forevervalidator/experimental/trigger_zone.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 
@@ -187,13 +189,7 @@ __device__ inline Path PathTo(const unsigned char *bytes, double x, double y, do
 #include "tw_gpu_distance.cuh"
 
 // ---- the twin state as the evaluator's state (TwinPhysics::ReadFull) ----
-__device__ inline void SetBody(CHmsDyna::CHmsStateDyna &b, const float pos[3], const float vel[3], const float ang[3],
-                               const float q[4]) {
-    b.position = {pos[0], pos[1], pos[2]};
-    b.linearSpeed = {vel[0], vel[1], vel[2]};
-    b.angularSpeed = {ang[0], ang[1], ang[2]};
-    b.rotationQuat = {q[0], q[1], q[2], q[3]};
-    // GmMat3::Set(GmQuat)
+__device__ inline void SetAxes(CHmsDyna::CHmsStateDyna &b, const float q[4]) {   // GmMat3::Set(GmQuat)
     const float twoX = q[0] * 2.0f, twoY = q[1] * 2.0f, twoZ = q[2] * 2.0f;
     const float xw2 = q[3] * twoX, yw2 = q[3] * twoY, zw2 = q[3] * twoZ;
     const float xx2 = q[0] * twoX, xy2 = q[0] * twoY, xz2 = q[0] * twoZ;
@@ -243,47 +239,69 @@ __device__ __forceinline__ void ReadRace(const model::TwinState &s, std::uint32_
     r.raceCompleted = s.raceCompleted != 0u;
 }
 
-// scripts: the car on a map with scripts, else null (never looked at without kScripts).
+// scripts: the car on a map with scripts, else null (never looked at without kScripts). Without them, only what the
+// target and the programs read (JudgeConfig::reads).
 template <bool kScripts = false>
 __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &previous, std::uint32_t cpLastSlot,
                                  const JudgeConfig &c, CudaCandidatePhysicsState &state, const dev::ScriptedCar *scripts = nullptr) {
-    SetBody(state.body.current, s.pos, s.vel, s.angVel, s.quat);
-    SetBody(state.body.temporary, previous.position, previous.velocity, previous.angular, previous.quat);
-    const CHmsDyna::CHmsStateDyna &b = state.body.current;
-    const auto dot = [](const GmVec3 &a, const GmVec3 &v) {
-        return __fadd_rn(__fadd_rn(__fmul_rn(a.x, v.x), __fmul_rn(a.y, v.y)), __fmul_rn(a.z, v.z));
-    };
-    state.vehicle.frameHistory.physicsCurrent.localLinearSpeed = {
-            dot(b.linearSpeed, b.rotation.basisX), dot(b.linearSpeed, b.rotation.basisY), dot(b.linearSpeed, b.rotation.basisZ)};
-    state.vehicle.controls.forcedLowSpeedFriction = s.freewheel != 0u;
-    state.vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
-    state.vehicle.wheels.count = 4u;
-    const CudaSearchEvaluatorConfiguration &evaluator = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
-    const std::uint32_t car = c.clips != nullptr && c.clips->models != nullptr ? c.clips->models[s.raceClips.setup] : 0u;
-    const float(*rest)[12] = car == 0u ? evaluator.wheelShapeRestPoses : evaluator.otherCars[car - 1u].wheelShapeRestPoses;
-    const float scale = c.clips != nullptr && c.clips->scales != nullptr ? c.clips->scales[s.raceClips.setup] : 1.0f;
-    state.raceClips.carScale = {scale, scale, scale};
-    state.raceClips.car = static_cast<std::uint16_t>(car);
-    state.raceClips.blockClockMs =
-            c.clips != nullptr && c.clips->blocks != nullptr ? model::BlockClockOf(*c.clips->blocks, s.raceClips.blockTicks) : 0u;
-    for (int i = 0; i < 4; ++i) {
-        state.vehicle.wheels.values[i].realTime = {s.contact[i] != 0u, s.slipping[i] != 0u, s.surface[i]};
-        // at rest, lowered by the damper's absorb (FV's wheel update)
-        GmIso4 &pose = state.vehicle.wheels.values[i].currentPose;
-        pose.rotation = {{rest[i][0], rest[i][1], rest[i][2]}, {rest[i][3], rest[i][4], rest[i][5]},
-                         {rest[i][6], rest[i][7], rest[i][8]}};
-        pose.translation = {__fmul_rn(rest[i][9], scale), __fadd_rn(__fmul_rn(rest[i][10], scale), -s.absorb[i]),
-                            __fmul_rn(rest[i][11], scale)};
+    const std::uint32_t reads = kScripts ? static_cast<std::uint32_t>(kReadsAll) : c.reads;
+    CHmsDyna::CHmsStateDyna &b = state.body.current, &before = state.body.temporary;
+    b.position = {s.pos[0], s.pos[1], s.pos[2]};
+    b.linearSpeed = {s.vel[0], s.vel[1], s.vel[2]};
+    b.angularSpeed = {s.angVel[0], s.angVel[1], s.angVel[2]};
+    b.rotationQuat = {s.quat[0], s.quat[1], s.quat[2], s.quat[3]};
+    before.position = {previous.position[0], previous.position[1], previous.position[2]};
+    before.linearSpeed = {previous.velocity[0], previous.velocity[1], previous.velocity[2]};
+    if ((reads & kReadsAxes) != 0u) {
+        SetAxes(b, s.quat);
+        const auto dot = [](const GmVec3 &a, const GmVec3 &v) {
+            return __fadd_rn(__fadd_rn(__fmul_rn(a.x, v.x), __fmul_rn(a.y, v.y)), __fmul_rn(a.z, v.z));
+        };
+        state.vehicle.frameHistory.physicsCurrent.localLinearSpeed = {
+                dot(b.linearSpeed, b.rotation.basisX), dot(b.linearSpeed, b.rotation.basisY), dot(b.linearSpeed, b.rotation.basisZ)};
     }
-    state.vehicle.engine.useLowSpeedGateB = s.reverse != 0u;
-    state.vehicle.engine.gearIndex = s.gear;
-    state.vehicle.engine.engineInputMemory = s.rpm;
-    state.vehicle.radiusSteering.steerAngle = 0.0f;   // the legacy steering model's (not a twin car)
-    state.vehicle.turbo.type = static_cast<CSceneVehicleCar::ETurboType>(s.trbType);
-    state.vehicle.turbo.type2Phase = s.trbPhase;
-    state.vehicle.turbo.impulseScale = s.trbScale;
-    state.vehicle.gearedDrive.burnoutPhase = static_cast<CSceneVehicleCarBurnoutPhase>(s.brnPhase);
-    ReadRace(s, cpLastSlot, c, state);
+    if ((reads & kReadsBefore) != 0u) {
+        before.angularSpeed = {previous.angular[0], previous.angular[1], previous.angular[2]};
+        before.rotationQuat = {previous.quat[0], previous.quat[1], previous.quat[2], previous.quat[3]};
+        SetAxes(before, previous.quat);
+    }
+    state.vehicle.wheels.count = 4u;
+    if ((reads & kReadsWheels) != 0u) {
+        for (int i = 0; i < 4; ++i)
+            state.vehicle.wheels.values[i].realTime = {s.contact[i] != 0u, s.slipping[i] != 0u, s.surface[i]};
+    }
+    if ((reads & kReadsShapes) != 0u) {
+        const CudaSearchEvaluatorConfiguration &evaluator = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
+        const std::uint32_t car = c.clips != nullptr && c.clips->models != nullptr ? c.clips->models[s.raceClips.setup] : 0u;
+        const float(*rest)[12] = car == 0u ? evaluator.wheelShapeRestPoses : evaluator.otherCars[car - 1u].wheelShapeRestPoses;
+        const float scale = c.clips != nullptr && c.clips->scales != nullptr ? c.clips->scales[s.raceClips.setup] : 1.0f;
+        state.raceClips.carScale = {scale, scale, scale};
+        state.raceClips.car = static_cast<std::uint16_t>(car);
+        state.raceClips.blockClockMs =
+                c.clips != nullptr && c.clips->blocks != nullptr ? model::BlockClockOf(*c.clips->blocks, s.raceClips.blockTicks) : 0u;
+        for (int i = 0; i < 4; ++i) {
+            // at rest, lowered by the damper's absorb (FV's wheel update)
+            GmIso4 &pose = state.vehicle.wheels.values[i].currentPose;
+            pose.rotation = {{rest[i][0], rest[i][1], rest[i][2]}, {rest[i][3], rest[i][4], rest[i][5]},
+                             {rest[i][6], rest[i][7], rest[i][8]}};
+            pose.translation = {__fmul_rn(rest[i][9], scale), __fadd_rn(__fmul_rn(rest[i][10], scale), -s.absorb[i]),
+                                __fmul_rn(rest[i][11], scale)};
+        }
+    }
+    if ((reads & kReadsCar) != 0u) {
+        state.vehicle.controls.forcedLowSpeedFriction = s.freewheel != 0u;
+        state.vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
+        state.vehicle.engine.useLowSpeedGateB = s.reverse != 0u;
+        state.vehicle.engine.gearIndex = s.gear;
+        state.vehicle.engine.engineInputMemory = s.rpm;
+        state.vehicle.radiusSteering.steerAngle = 0.0f;   // the legacy steering model's (not a twin car)
+        state.vehicle.turbo.type = static_cast<CSceneVehicleCar::ETurboType>(s.trbType);
+        state.vehicle.turbo.type2Phase = s.trbPhase;
+        state.vehicle.turbo.impulseScale = s.trbScale;
+        state.vehicle.gearedDrive.burnoutPhase = static_cast<CSceneVehicleCarBurnoutPhase>(s.brnPhase);
+    }
+    if ((reads & kReadsRace) != 0u) ReadRace(s, cpLastSlot, c, state);
+    else state.race.progress.raceCompleted = s.raceCompleted != 0u;
     if constexpr (kScripts) ReadScripts(s, *scripts, state);
 }
 
@@ -493,6 +511,13 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
             publicTime >= c.evaluationStartTimeMs) {
             return OnTickLean(c, e, s, previous, cpLastSlot, publicTime, j);
         }
+    }
+    if (kind == CudaSearchEvaluatorKind::FinishTime && !kScripts && s.raceCompleted == 0u && j.reported == 0u && history == nullptr &&
+        e.conditionWindowCount == 0u && c.conditionCount == 0u && !recordedStuntFinish && publicTime >= c.evaluationStartTimeMs) {
+        // (no finish yet and nothing else to judge: the end of this function's answer without the state)
+        ++j.evaluationIndex;
+        if (c.incumbentPrecise && static_cast<double>(publicTime) >= c.incumbentTimeMs) return Invalid(j);
+        return kJudgeContinue;
     }
     CudaCandidatePhysicsState state;
     ReadState<kScripts>(s, previous, cpLastSlot, c, state, scripts);

@@ -58,6 +58,14 @@ struct TwinWorldLabel {
 std::shared_ptr<const forevervalidator::experimental::twin::TwinWorld> BuildTwinWorld(
         const TwinWorldSource &src, forevervalidator::TwinPolicy policy, const TwinWorldLabel &label, std::string *diag);
 
+// The same, kept with the session: one is compiled for all copies of a scene
+// (ReplaySimulationSession::TwinWorldFor), unless FOREVERVALIDATOR_TWIN_WORLD_CACHE
+// is 0. src is the session's (TwinWorldSourceFromSession); the label is not part of
+// what tells worlds apart.
+std::shared_ptr<const forevervalidator::experimental::twin::TwinWorld> TwinWorldOfSession(
+        const ReplaySimulationSession &session, const TwinWorldSource &src, forevervalidator::TwinPolicy policy,
+        const TwinWorldLabel &label, std::string *diag);
+
 // The public API's routes (src/twin/api/twin_api.cpp): from a loaded sandbox
 // (its session, definition and current state), and a sandbox state imported
 // into a compiled world (seed = 0: the field is informative only).

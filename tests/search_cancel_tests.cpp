@@ -16,6 +16,8 @@
 #include <forevervalidator/native.h>
 #include <forevervalidator/validation.h>
 
+#include "search_replay.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -37,6 +39,7 @@ namespace {
 
 using namespace forevervalidator;
 using namespace forevervalidator::experimental;
+using namespace search_replay;
 using Clock = std::chrono::steady_clock;
 
 enum class Kind { Speed, Condition, Finish, Distance };
@@ -112,60 +115,6 @@ private:
     std::atomic<bool> over_{false};
     std::thread thread_;
 };
-
-template <class Result>
-auto Require(Result result) {
-    if (!result) throw std::runtime_error(result.Error().diagnostic);
-    return std::move(result).Value();
-}
-
-std::string ReadFile(const std::string &path) {
-    std::ifstream file(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(file),
-            std::istreambuf_iterator<char>()};
-}
-
-PhysicsSandbox Load(const std::string &packs, const std::string &bytes,
-                    const Case &one, SimulationBackend backend,
-                    PhysicsSandboxTimelineMode timeline) {
-    PhysicsSandboxOptions options;
-    options.backend = backend;
-    options.timelineMode = timeline;
-    if (timeline == PhysicsSandboxTimelineMode::Canonical) {
-        options.simulationHorizonMs = one.untilMs;
-    }
-    auto box = Require(CreatePhysicsSandbox(
-            Require(OpenInstalledPackDirectory(packs)), options));
-    ReplayIdentity identity;
-    identity.name = one.replay;
-    static_cast<void>(Require(box.LoadReplay(
-            {reinterpret_cast<const std::byte *>(bytes.data()), bytes.size()},
-            identity)));
-    return box;
-}
-
-// The race's own inputs, then what the replay's driver did.
-std::vector<PhysicsSandboxInputEvent> Inputs(const std::string &packs,
-                                             const std::string &bytes,
-                                             const Case &one,
-                                             const PhysicsSandbox &box) {
-    auto inputs = Require(box.ReadInputs());
-    const auto recorded = Load(packs, bytes, one, SimulationBackend::OptimizedCpu,
-                               PhysicsSandboxTimelineMode::RecordedReplay);
-    for (auto input : Require(recorded.ReadInputs())) {
-        if (input.action == PhysicsSandboxInputAction::RaceRunning ||
-            input.timeMs >= static_cast<std::int64_t>(one.untilMs) ||
-            (input.timeMs < 0 &&
-             (input.action == PhysicsSandboxInputAction::Horn ||
-              input.action == PhysicsSandboxInputAction::TMUnlimiterKey1 ||
-              input.action == PhysicsSandboxInputAction::TMUnlimiterKey2))) {
-            continue;
-        }
-        input.timeMs = std::max(input.timeMs, 0);
-        inputs.push_back(input);
-    }
-    return inputs;
-}
 
 PhysicsSandboxCudaSearchConfiguration Configuration(const Engine &engine,
                                                     const Case &one,
@@ -265,9 +214,9 @@ PhysicsSandboxCudaSearchIncumbent AsIncumbent(const PhysicsSandboxCudaSearchBatc
 bool Check(const std::string &packs, const std::string &bytes, const Case &one,
            const Engine &engine, Watch &watch) {
     watch.Begin();
-    auto box = Load(packs, bytes, one, engine.backend,
+    auto box = Load(packs, bytes, one.replay, one.untilMs, engine.backend,
                     PhysicsSandboxTimelineMode::Canonical);
-    static_cast<void>(Require(box.ReplaceInputs(Inputs(packs, bytes, one, box))));
+    static_cast<void>(Require(box.ReplaceInputs(Inputs(packs, bytes, one.replay, one.untilMs, box))));
     if (one.fromMs != 0u) {
         static_cast<void>(Require(box.AdvanceTicks(one.fromMs / 10u)));
     }

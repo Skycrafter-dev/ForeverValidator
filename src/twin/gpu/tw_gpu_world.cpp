@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <future>
 #include <string>
 
 #include "response.h"
@@ -23,6 +24,10 @@ struct SBox {
 void Grow(SBox &b, const SBox &c) {
     for (int a = 0; a < 3; ++a) { b.lo[a] = std::min(b.lo[a], c.lo[a]); b.hi[a] = std::max(b.hi[a], c.hi[a]); }
 }
+std::uint32_t Quantized(float x, float org, float scale) {   // NodeQ's q
+    const float f = std::floor((x - org) * scale);
+    return static_cast<std::uint32_t>(std::min(std::max(f, 0.0f), 127.0f));
+}
 SBox Empty() { return SBox{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}}; }
 double Area(const SBox &b) {
     const double d0 = std::max(0.0, double(b.hi[0]) - b.lo[0]), d1 = std::max(0.0, double(b.hi[1]) - b.lo[1]),
@@ -38,7 +43,14 @@ struct BNode {
     std::uint32_t minPrim = 0;     // the smallest leaf index below (children ordered by it: records come out nearly sorted)
 };
 
-std::int32_t BuildBinary(std::vector<BNode> &out, const std::vector<SBox> &boxes, std::uint32_t *idx, std::uint32_t n) {
+// The parts of idx below the tree's leaves when these hold several boxes.
+struct Group {
+    std::uint32_t first, count;
+};
+
+// most: boxes in a leaf at most. 1 (groups null): a leaf's prim is its box. Else its place in *groups, whose ranges are of idx.
+std::int32_t BuildBinary(std::vector<BNode> &out, const std::vector<SBox> &boxes, std::uint32_t *idx, std::uint32_t n, std::uint32_t most = 1u,
+                         std::vector<Group> *groups = nullptr, std::uint32_t first = 0u) {
     const std::int32_t me = static_cast<std::int32_t>(out.size());
     out.push_back(BNode{});
     SBox b = Empty(), cb = Empty();
@@ -55,8 +67,13 @@ std::int32_t BuildBinary(std::vector<BNode> &out, const std::vector<SBox> &boxes
     }
     out[me].box = b;
     out[me].minPrim = mp;
-    if (n == 1u) {
+    if (n == 1u && groups == nullptr) {
         out[me].prim = static_cast<std::int32_t>(idx[0]);
+        return me;
+    }
+    if (groups != nullptr && n <= most) {
+        out[me].prim = static_cast<std::int32_t>(groups->size());
+        groups->push_back(Group{first, n});
         return me;
     }
     // binned SAH on each axis of the centres' box (32 bins), the cheapest split; the median of the longest axis when
@@ -116,8 +133,25 @@ std::int32_t BuildBinary(std::vector<BNode> &out, const std::vector<SBox> &boxes
             return centre(x, axis) < centre(y, axis) || (centre(x, axis) == centre(y, axis) && x < y);
         });
     }
-    const std::int32_t l = BuildBinary(out, boxes, idx, mid);
-    const std::int32_t r = BuildBinary(out, boxes, idx + mid, n - mid);
+    if (groups != nullptr && n > 200000u) {   // a large tree: the right side on another thread, its nodes and groups moved behind the left's
+        std::vector<BNode> far;
+        std::vector<Group> farGroups;
+        auto side = std::async(std::launch::async, [&] { return BuildBinary(far, boxes, idx + mid, n - mid, most, &farGroups, first + mid); });
+        const std::int32_t near = BuildBinary(out, boxes, idx, mid, most, groups, first);
+        const std::int32_t top = side.get();
+        const std::int32_t node = static_cast<std::int32_t>(out.size()), group = static_cast<std::int32_t>(groups->size());
+        for (BNode &x : far) {
+            if (x.prim >= 0) x.prim += group;
+            else { x.l += node; x.r += node; }
+        }
+        out.insert(out.end(), far.begin(), far.end());
+        groups->insert(groups->end(), farGroups.begin(), farGroups.end());
+        out[me].l = near;
+        out[me].r = top + node;
+        return me;
+    }
+    const std::int32_t l = BuildBinary(out, boxes, idx, mid, most, groups, first);
+    const std::int32_t r = BuildBinary(out, boxes, idx + mid, n - mid, most, groups, first + mid);
     out[me].l = l;
     out[me].r = r;
     return me;
@@ -126,16 +160,11 @@ std::int32_t BuildBinary(std::vector<BNode> &out, const std::vector<SBox> &boxes
 // The spatial tree over the walk's leaves (runs of consecutive ranks, their NodeQs given; the FV tree stays the fallback
 // at node 0): a binary BVH (binned SAH), collapsed into 16-wide nodes (a node's children: its binary children, the
 // largest-area internal one opened until 16), laid out breadth first after the FV tree, a node's children side by side
-// (a leaf child: its leaf NodeQ), children ordered by their smallest leaf. w->root: its root; w->stackNeed: the walk's
+// (a leaf child: its leaf NodeQ), children ordered by their smallest leaf. *root: its root; *stackNeed: the walk's
 // pending entries at most (sum of children - 1 down a path).
 template <class Quant>
-void BuildSpatial(const std::vector<SBox> &leafBox, const std::vector<NodeQ> &leafQ, Quant quant, HostWorld *w) {
-    const std::uint32_t nl = static_cast<std::uint32_t>(leafBox.size());
-    std::vector<std::uint32_t> idx(nl);
-    for (std::uint32_t j = 0; j < nl; ++j) idx[j] = j;
-    std::vector<BNode> bn;
-    bn.reserve(std::size_t(2) * nl);
-    const std::int32_t broot = BuildBinary(bn, leafBox, idx.data(), nl);
+void LayOut(const std::vector<BNode> &bn, std::int32_t broot, const std::vector<NodeQ> &leafQ, Quant quant, HostWorld *w, std::uint32_t *root,
+            std::uint32_t *stackNeed) {
     auto kidsOf = [&](std::int32_t b, std::int32_t kids[16]) {
         int k = 0;
         kids[k++] = bn[b].l;
@@ -197,8 +226,122 @@ void BuildSpatial(const std::vector<SBox> &leafBox, const std::vector<NodeQ> &le
             }
         }
     }
-    w->root = base;
-    w->stackNeed = need;
+    *root = base;
+    *stackNeed = need;
+}
+template <class Quant>
+void BuildSpatial(const std::vector<SBox> &leafBox, const std::vector<NodeQ> &leafQ, Quant quant, HostWorld *w) {
+    const std::uint32_t nl = static_cast<std::uint32_t>(leafBox.size());
+    std::vector<std::uint32_t> idx(nl);
+    for (std::uint32_t j = 0; j < nl; ++j) idx[j] = j;
+    std::vector<BNode> bn;
+    bn.reserve(std::size_t(2) * nl);
+    const std::int32_t broot = BuildBinary(bn, leafBox, idx.data(), nl);
+    LayOut(bn, broot, leafQ, quant, w, &w->root, &w->stackNeed);
+}
+
+// A leaf's NodeQ (as fillQ): its box as the frame, the boxes of its ranks (the c-th: rankAt(c)) in it.
+template <class Quant, class RankAt>
+NodeQ LeafQ(const SBox &b, std::uint32_t first, std::uint32_t count, const std::vector<RankBox> &rankBox, Quant quant, RankAt rankAt) {
+    NodeQ Q{};
+    for (int a = 0; a < 3; ++a) {
+        Q.org[a] = b.lo[a];
+        const float ext = b.hi[a] - b.lo[a];
+        const float sc = ext > 0.0f ? 127.0f / ext : 0.0f;
+        Q.scale[a] = std::isfinite(sc) ? sc : 0.0f;
+        for (int k = 0; k < 4; ++k) Q.hi[a][k] = 0x80808080u;   // the guard bit (NodeQ)
+    }
+    Q.first = first;
+    Q.meta = count | 1u << 8;
+    for (std::uint32_t c = 0; c < count; ++c)
+        for (int a = 0; a < 3; ++a) {
+            const RankBox &x = rankBox[rankAt(c)];
+            Q.lo[a][c / 4] |= quant(x.lo[a], Q.org[a], Q.scale[a]) << (8 * (c % 4));
+            Q.hi[a][c / 4] |= quant(x.hi[a], Q.org[a], Q.scale[a]) << (8 * (c % 4));
+        }
+    return Q;
+}
+
+// The nodes a walk from root visits on average for a car's box at places of the map, as the device's walk (QuantMask). The places:
+// middles of triangles, spread evenly over their boxes' surface (a car drives on large faces, not where the most triangles are).
+template <class Quant>
+float SampleWalk(const HostWorld &w, std::uint32_t root, Quant quant) {
+    constexpr std::uint32_t kPlaces = 512u;
+    constexpr float kHalf[3] = {2.2f, 1.3f, 2.2f};
+    const auto surface = [&](std::uint32_t r) {
+        const RankBox &x = w.rankBox[r];
+        return Area(SBox{{x.lo[0], x.lo[1], x.lo[2]}, {x.hi[0], x.hi[1], x.hi[2]}});
+    };
+    double all = 0.0, upTo = 0.0;
+    for (std::uint32_t r = 0; r < w.ranks; ++r) all += surface(r);
+    std::uint64_t nodes = 0u;
+    std::uint32_t places = 0u;
+    std::vector<std::uint32_t> stack;
+    for (std::uint32_t r = 0; r < w.ranks && places < kPlaces; ++r) {
+        upTo += surface(r);
+        if (!(upTo > all * (places + 0.5) / kPlaces)) continue;
+        while (places < kPlaces && upTo > all * (places + 0.5) / kPlaces) ++places;   // a face of several shares: one place
+        const RankBox &at = w.rankBox[r];
+        stack.assign(1u, root);
+        while (!stack.empty()) {
+            const NodeQ &Q = w.qnodes[stack.back()];
+            stack.pop_back();
+            ++nodes;
+            if ((Q.meta >> 8) != 0u) continue;
+            std::uint32_t ql[3], qh[3];
+            for (int a = 0; a < 3; ++a) {
+                const float mid = 0.5f * (at.lo[a] + at.hi[a]);
+                ql[a] = quant(mid - kHalf[a], Q.org[a], Q.scale[a]);
+                qh[a] = quant(mid + kHalf[a], Q.org[a], Q.scale[a]);
+            }
+            for (std::uint32_t c = 0; c < (Q.meta & 255u); ++c) {
+                bool meets = true;
+                for (int a = 0; a < 3; ++a)
+                    meets &= (Q.lo[a][c / 4] >> (8 * (c % 4)) & 127u) <= qh[a] && ql[a] <= (Q.hi[a][c / 4] >> (8 * (c % 4)) & 127u);
+                if (meets) stack.push_back(Q.first + c);
+            }
+        }
+    }
+    return places == 0u ? 0.0f : static_cast<float>(double(nodes) / places);
+}
+
+// The second tree (HostWorld::triRoot) where the first is bad: its walk is long at the places SampleWalk looks at (150 nodes on a
+// very large map of small blocks, where runs of ranks reach across many of them; 4 to 13 on others), and the second's saves many
+// nodes (38 there, 0 to 2 on others; along that map's own replay 612 nodes a detection became 44).
+constexpr float kLongWalk = 40.0f, kSaved = 10.0f;
+constexpr std::uint32_t kWalkStack = 128u;   // tw_gpu_collide.cuh kStack
+template <class Quant>
+void BuildTriangleTree(Quant quant, HostWorld *w, bool always = false) {   // always: whatever the walks say (a test)
+    w->walkNodes = SampleWalk(*w, w->root, quant);
+    if (!(w->walkNodes > kLongWalk) && !always) return;
+    const std::uint32_t n = w->ranks;
+    std::vector<SBox> boxes(n);
+    std::vector<std::uint32_t> idx(n);
+    for (std::uint32_t r = 0; r < n; ++r) {
+        idx[r] = r;
+        for (int a = 0; a < 3; ++a) { boxes[r].lo[a] = w->rankBox[r].lo[a]; boxes[r].hi[a] = w->rankBox[r].hi[a]; }
+    }
+    std::vector<BNode> bn;
+    std::vector<Group> groups;
+    const std::int32_t top = BuildBinary(bn, boxes, idx.data(), n, 16u, &groups);
+    std::vector<NodeQ> leafQ(groups.size());
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        std::uint32_t *at = idx.data() + groups[g].first;
+        std::sort(at, at + groups[g].count);
+        SBox b = Empty();
+        for (std::uint32_t c = 0; c < groups[g].count; ++c) Grow(b, boxes[at[c]]);
+        leafQ[g] = LeafQ(b, groups[g].first, groups[g].count, w->rankBox, quant, [&](std::uint32_t c) { return at[c]; });
+    }
+    const std::size_t before = w->qnodes.size();
+    std::uint32_t root = 0u, need = 0u;
+    if (bn[static_cast<std::size_t>(top)].prim < 0) LayOut(bn, top, leafQ, quant, w, &root, &need);
+    if (root != 0u) w->triWalkNodes = SampleWalk(*w, root, quant);
+    if (root == 0u || need > kWalkStack || (!(w->walkNodes - w->triWalkNodes > kSaved) && !always)) {
+        w->qnodes.resize(before);
+        return;
+    }
+    w->triRoot = root;
+    w->slots = std::move(idx);
 }
 
 }  // namespace
@@ -243,10 +386,7 @@ bool BuildHostWorld(const world::WorldPackView &view, const collide::CarShapes &
     struct Level { std::vector<std::uint32_t> first, count; std::vector<NodeQ> q; };
     std::vector<Level> levels;
     // NodeQ: the node's own box (lo, hi) as the frame, the current level's boxes [first, first + count) as children
-    auto quant = [](float x, float org, float scale) {
-        const float f = std::floor((x - org) * scale);
-        return static_cast<std::uint32_t>(std::min(std::max(f, 0.0f), 127.0f));
-    };
+    const auto quant = Quantized;
     auto fillQ = [&](NodeQ &Q, std::uint32_t first, std::uint32_t count, const float own[2][3], bool leaf, std::uint32_t firstOut) {
         Q = NodeQ{};
         for (int a = 0; a < 3; ++a) {
@@ -365,25 +505,10 @@ bool BuildHostWorld(const world::WorldPackView &view, const collide::CarShapes &
             SBox b = Empty();
             for (std::uint32_t r = cuts[j]; r < cuts[j + 1]; ++r) Grow(b, rankBox(r));
             leafBox[j] = b;
-            NodeQ &Q = leafQ[j];   // as fillQ: the leaf's own box as the frame, its ranks' boxes in it
-            Q = NodeQ{};
-            for (int a = 0; a < 3; ++a) {
-                Q.org[a] = b.lo[a];
-                const float ext = b.hi[a] - b.lo[a];
-                const float sc = ext > 0.0f ? 127.0f / ext : 0.0f;
-                Q.scale[a] = std::isfinite(sc) ? sc : 0.0f;
-                for (int k = 0; k < 4; ++k) Q.hi[a][k] = 0x80808080u;   // the guard bit (NodeQ)
-            }
-            const std::uint32_t cnt = cuts[j + 1] - cuts[j];
-            Q.first = cuts[j];
-            Q.meta = cnt | 1u << 8;
-            for (std::uint32_t c = 0; c < cnt; ++c)
-                for (int a = 0; a < 3; ++a) {
-                    Q.lo[a][c / 4] |= quant(w->rankBox[cuts[j] + c].lo[a], Q.org[a], Q.scale[a]) << (8 * (c % 4));
-                    Q.hi[a][c / 4] |= quant(w->rankBox[cuts[j] + c].hi[a], Q.org[a], Q.scale[a]) << (8 * (c % 4));
-                }
+            leafQ[j] = LeafQ(b, cuts[j], cuts[j + 1] - cuts[j], w->rankBox, quant, [&](std::uint32_t c) { return cuts[j] + c; });
         }
         BuildSpatial(leafBox, leafQ, quant, w);
+        BuildTriangleTree(quant, w);
     }
 
     w->plane.assign(std::size_t(4) * n, 0.0f);

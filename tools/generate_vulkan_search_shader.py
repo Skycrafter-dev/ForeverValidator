@@ -2545,6 +2545,11 @@ def main() -> None:
         "__device__ bool IsAnalog(",
         "__device__ bool SparseExistingEventEligible(",
     )
+    if "struct DeviceConditionStack {" in executor_source:   # (Slang has no bytes to put the stack in)
+        stack_begin = executor_source.index("// An expression's stack: bytes,")
+        stack_end = executor_source.index("__device__ double ConditionLength(", stack_begin)
+        executor_source = executor_source[:stack_begin] + executor_source[stack_end:]
+        executor_source = executor_source.replace("DeviceConditionStack stack;", "DeviceConditionValue stack[32];")
     cursor_begin = executor_source.index(
         "__device__ CudaSearchInputEvent CandidateInputAt("
     )

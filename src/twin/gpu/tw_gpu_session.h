@@ -49,6 +49,7 @@ struct ScriptRun {
     std::size_t laneBytes = 0u;
     const std::uint32_t *inputsAt = nullptr;       // beside the controls: the first of the tick's inputs * 16 + their count
     const ScriptInput *inputs = nullptr;
+    void *mine = nullptr;                          // on the device: the thread's own kScriptLaneRoom bytes (tw_gpu_scripts.cuh), if it has any
 };
 
 // Stunts maps whose jobs were made on the device (DeviceGeneration::Stunts): what of the ticks' inputs every job shares, and each
@@ -82,6 +83,17 @@ struct ScoringReading {
     bool vector = false;
 };
 
+// What the targets' judge reads of a tick's state beyond the body's position, speeds and rotation, the previous tick's
+// position and speed, the inputs and whether the race is over (tw_gpu_judge.cuh ReadState).
+enum JudgeReads : std::uint32_t {
+    kReadsAxes = 1u,       // the rotation as axes, the speed along them
+    kReadsBefore = 2u,     // the previous tick's rotation, axes and angular speed
+    kReadsWheels = 4u,     // each wheel's contact
+    kReadsShapes = 8u,     // where the wheels' shapes are, the car and its size, the blocks' clock
+    kReadsCar = 16u,       // engine, turbo, burnout, free wheeling, lateral contact
+    kReadsRace = 32u,      // checkpoints and laps
+    kReadsAll = ~0u,
+};
 struct JudgeConfig {                 // per batch
     std::uint32_t kind = 0u;         // JudgeKind
     std::uint32_t optionFlags = 0u;
@@ -100,6 +112,7 @@ struct JudgeConfig {                 // per batch
     // (SetTargets' device copies), the search loop's clock, the race's constants and, scripted, the jobs' objectives
     // (Scripted).
     std::uint32_t targets = 0u;
+    std::uint32_t reads = kReadsAll;   // JudgeReads
     std::uint32_t conditionCount = 0u;
     std::uint32_t requiredCheckpoints = 0u, requiredLaps = 0u, playMode = 0u;
     double clock[3] = {};   // last improvement, last restart, now (s)
@@ -134,7 +147,7 @@ struct JudgeConfig {                 // per batch
 struct PreviousTick {
     float position[3], velocity[3], angular[3], quat[4];
     std::uint32_t counters[4];   // lap checkpoints, checkpoint events, laps, finishes
-    double values[8];   // the values the programs read as the previous tick's (CudaSearchMaximumPreviousValues)
+    double values[32];   // the values the programs read as the previous tick's (CudaSearchMaximumPreviousValues)
 };
 constexpr std::size_t kScriptedDoubles = 32u;   // a job's objective scores then metric values (16 each)
 // A candidate's judge without its identity (TickJudge: best sample, reported, evaluation index) and the previous
@@ -181,6 +194,13 @@ struct SearchStats {
                                       // judge, the whole thread
 };
 // One session's device engine: its world's packs, its start states; jobs run in batches.
+// SetTargets: a table that the evaluator configuration has a pointer to, at `field` bytes into it.
+struct TargetTable {
+    std::size_t field;
+    const void *data;
+    std::size_t bytes;
+};
+
 class SearchEngine {
 public:
     SearchEngine();
@@ -217,11 +237,12 @@ public:
     // with the batch before it, only follows it without a gap)
     bool Submit(int set, const JudgeConfig &config, std::size_t n, std::size_t controlCount, std::string *error, int after = -1);
     const SearchResult *Collect(int set, SearchStats *stats, std::string *error);
-    // JudgeConfig::targets: FV's evaluator configuration (bytes; its around-walls table pointer at `tablesField`, pointed at
-    // the device copy of `tables`) and condition program, for every later Submit.
+    // JudgeConfig::targets: FV's evaluator configuration (its bytes, pointing at the host's tables; the device's copy at
+    // copies of `triggers` and, the pointer at `tablesField`, of `tables`, those around walls) and condition program, for
+    // every later Submit.
     std::size_t TargetBytes() const;   // sizeof the evaluator configuration the device reads
-    bool SetTargets(const void *evaluator, std::size_t evaluatorBytes, std::size_t tablesField, const unsigned char *tables,
-                    std::size_t tableBytes, const void *condition, std::size_t conditionBytes, std::string *error);
+    bool SetTargets(const void *evaluator, std::size_t evaluatorBytes, const std::vector<TargetTable> &triggers,
+                    std::size_t tablesField, const unsigned char *tables, std::size_t tableBytes, const void *condition, std::size_t conditionBytes, std::string *error);
     bool SetStuntSeed(const ::forevervalidator::simulation::stunts::CandidateSidecar &seed,
                       std::string *error);
     std::size_t MaximumStuntJobs(std::size_t ticksPerJob) const;

@@ -123,6 +123,11 @@ struct HostWorld {
     std::vector<RankBox> rankBox;    // per rank
     std::uint32_t root = 0;          // the walk's root: the spatial tree's, or 0 (the FV tree's root, the fallback)
     std::uint32_t stackNeed = 0;     // the spatial tree's walk: pending entries at most
+    // Only where the ranks' runs lie badly in space (a map of very many small blocks; BuildHostWorld): a second spatial tree in
+    // the same qnodes, over groups of up to 16 triangles that lie together. Its leaves' "ranks" are places in slots.
+    std::uint32_t triRoot = 0;       // 0: none
+    std::vector<std::uint32_t> slots;   // the rank at each place (empty: no such tree)
+    float walkNodes = 0.0f, triWalkNodes = 0.0f;   // nodes a sampled query of a car's size visits in either tree (0: not asked)
     std::uint32_t ranks = 0;
     std::uint32_t depth = 0;         // levels below the FV tree's root
     std::vector<RankRef> rank;

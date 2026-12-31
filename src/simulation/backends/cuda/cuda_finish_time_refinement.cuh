@@ -24,6 +24,25 @@ struct Refinement {
     forevervalidator::FinishTimeEstimate estimate{};
 };
 
+// What a search's batch knows of its own finishes while they are measured. An attempt that is certainly after one with a lower number can be neither the
+// batch's best nor one of its improvements, which are counted in the order of the numbers: measuring it can end there.
+struct EarlierFinishes {
+    static constexpr std::uint32_t Groups = 64u;
+    unsigned long long *bests = nullptr;   // for each group of numbers: no finish of the groups before it can be later than this (Groups of them)
+    std::uint32_t group = 0u;
+    __device__ static std::uint32_t GroupOf(std::uint32_t slot, std::uint32_t slots) { return static_cast<std::uint32_t>(static_cast<std::uint64_t>(slot) * Groups / slots); }
+    __device__ std::uint64_t Bound() const { return *reinterpret_cast<const volatile unsigned long long *>(bests + group); }
+    __device__ void Finishes(std::uint64_t upperNs) const {
+        for (std::uint32_t g = group + 1u; g < Groups && upperNs < *reinterpret_cast<const volatile unsigned long long *>(bests + g); ++g) {
+            atomicMin(bests + g, static_cast<unsigned long long>(upperNs));
+        }
+    }
+};
+struct NoEarlierFinishes {
+    __device__ std::uint64_t Bound() const { return ~std::uint64_t{0}; }
+    __device__ void Finishes(std::uint64_t) const {}
+};
+
 template <
         bool TrackCollisionDiagnostics,
         bool ReuseWheelPassInvariants,
@@ -102,7 +121,8 @@ template <
         bool EightOrderedEllipsoids = false,
         bool WarpCoherentAcceleration = false,
         typename Scratch,
-        typename Scripts = const race_scripts::NoRaceScripts>
+        typename Scripts = const race_scripts::NoRaceScripts,
+        typename Earlier = NoEarlierFinishes>
 __device__ inline bool RefineTransition(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -116,7 +136,8 @@ __device__ inline bool RefineTransition(
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
         bool *rejected = nullptr,
-        Scripts &scripts = race_scripts::NoRaceScripts{}) {
+        Scripts &scripts = race_scripts::NoRaceScripts{},
+        const Earlier &earlier = Earlier{}) {
     double lower = substepStartNs;
     double upper =
             lower + static_cast<double>(fullDt) * 1000000000.0;
@@ -126,9 +147,13 @@ __device__ inline bool RefineTransition(
         }
         return true;
     };
-    if (lower >= static_cast<double>(incumbentUpperNs)) {
+    const auto late = [&]() {
+        return lower >= static_cast<double>(incumbentUpperNs) || lower >= static_cast<double>(earlier.Bound());
+    };
+    if (late()) {
         return reject();
     }
+    earlier.Finishes(static_cast<std::uint64_t>(ceil(upper)));
     for (;;) {
         const std::uint64_t intervalLower =
                 static_cast<std::uint64_t>(floor(lower));
@@ -155,7 +180,7 @@ __device__ inline bool RefineTransition(
                 1000000000.0);
         if (!(partialDt > 0.0f)) {
             lower = static_cast<double>(candidateNs);
-            if (lower >= static_cast<double>(incumbentUpperNs)) {
+            if (late()) {
                 return reject();
             }
             continue;
@@ -180,11 +205,12 @@ __device__ inline bool RefineTransition(
         }
         if (probe.race.progress.raceCompleted) {
             upper = static_cast<double>(candidateNs);
+            earlier.Finishes(candidateNs);
         } else {
             lower = static_cast<double>(candidateNs);
-            if (lower >= static_cast<double>(incumbentUpperNs)) {
-                return reject();
-            }
+        }
+        if (late()) {
+            return reject();
         }
     }
     if (upper >= static_cast<double>(incumbentUpperNs)) {
@@ -222,7 +248,8 @@ template <
         bool EightOrderedEllipsoids = false,
         bool WarpCoherentAcceleration = false,
         typename Scratch,
-        typename Scripts = const race_scripts::NoRaceScripts>
+        typename Scripts = const race_scripts::NoRaceScripts,
+        typename Earlier = NoEarlierFinishes>
 __device__ inline physics::Status StepAndRefine(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -234,7 +261,8 @@ __device__ inline physics::Status StepAndRefine(
         std::uint64_t targetResolutionNs = 1u,
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
-        Scripts &scripts = race_scripts::NoRaceScripts{}) {
+        Scripts &scripts = race_scripts::NoRaceScripts{},
+        const Earlier &earlier = Earlier{}) {
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
@@ -326,7 +354,7 @@ __device__ inline physics::Status StepAndRefine(
                         substepDt, substepStartNs, scratch,
                         &output.estimate, targetResolutionNs,
                         incumbentUpperNs,
-                        &rejected, scripts);
+                        &rejected, scripts, earlier);
                 output.rejected = rejected;
                 output.failed = !output.present && !output.rejected;
                 if constexpr (Scripts::Runs) scripts.candidate = &candidate;

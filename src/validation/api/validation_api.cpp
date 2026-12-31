@@ -2905,6 +2905,65 @@ KnownRecordedMaps &KnownMaps() {
     return maps;
 }
 
+// The recorded drives that were looked for, by all that the answer depends on:
+// on a map with scripts the search takes seconds, and the same replay is opened
+// again for every backend and every time the player comes back to it.
+struct RecordedDriveQuestion {
+    std::uint64_t replayFingerprint = 0u;
+    EMapWorld world = EMapWorld::Game;
+    std::string playerMapFile;
+    std::vector<std::string> missingBlocks;
+    std::size_t blocks = 0u;
+    std::size_t triangles = 0u;
+    std::uint32_t tickDurationMs = 0u;
+    std::uint32_t prestartMs = 0u;
+    std::uint32_t raceClockMs = 0u;
+    std::uint32_t ghostClockMs = 0u;
+    bool wholeRace = false;
+
+    bool operator==(const RecordedDriveQuestion &other) const {
+        return replayFingerprint == other.replayFingerprint &&
+               world == other.world && playerMapFile == other.playerMapFile &&
+               missingBlocks == other.missingBlocks &&
+               blocks == other.blocks && triangles == other.triangles &&
+               tickDurationMs == other.tickDurationMs &&
+               prestartMs == other.prestartMs &&
+               raceClockMs == other.raceClockMs &&
+               ghostClockMs == other.ghostClockMs &&
+               wholeRace == other.wholeRace;
+    }
+};
+
+class KnownRecordedDrives {
+public:
+    std::optional<RecordedDrive> Find(const RecordedDriveQuestion &question) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &entry : known_) {
+            if (entry.first == question) return entry.second;
+        }
+        return std::nullopt;
+    }
+
+    void Add(RecordedDriveQuestion question, const RecordedDrive &drive) {
+        constexpr std::size_t Limit = 32u;
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &entry : known_) {
+            if (entry.first == question) return;
+        }
+        if (known_.size() >= Limit) known_.erase(known_.begin());
+        known_.emplace_back(std::move(question), drive);
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::pair<RecordedDriveQuestion, RecordedDrive>> known_;
+};
+
+KnownRecordedDrives &KnownDrives() {
+    static KnownRecordedDrives drives;
+    return drives;
+}
+
 // The remembered answer. One that does not repeat the recording is asked again
 // once the player has a file of the map that was not tried: they put it into
 // their folder after they opened the replay.
@@ -4110,68 +4169,80 @@ bool FillPreviousValues(simulation::CudaSearchEvaluatorConfiguration *evaluator,
 // The ordinary Distance target keeps its selected triggers as a prefix.
 // Explicit car-to-trigger expressions may append surfaces without changing
 // that prefix or its around-walls table indexing.
-bool AppendDistanceTrigger(
+void AppendDistanceTrigger(
         const ReplaySimulationSession &session,
         const ReplayCheckpointTriggerSurface &surface,
-        simulation::CudaSearchEvaluatorConfiguration *configuration,
-        std::uint32_t &triggers, std::uint32_t &count, std::string *error) {
+        simulation::CudaSearchTriggerTables *tables) {
     const bool finishLine = surface.role != PhysicsSandboxCheckpointTriggerRole::Checkpoint;
-    if (triggers == simulation::CudaSearchMaximumDistanceTriggers) {
-        *error = "the target has too many triggers for the GPU";
-        return false;
-    }
+    std::uint32_t motion = 0u;
     if (surface.blockMotion >= 0) {
         const ReplayBlockMotion &moving = session.BlockMotions()[
                 static_cast<std::size_t>(surface.blockMotion)];
         const std::vector<tmunlimiter_motion::Key> keys =
                 TMUnlimiterMotionKeys(*moving.mover.motion);
-        std::uint32_t &keyCount = configuration->distanceMotionKeyCount;
-        if (keys.size() > simulation::CudaSearchMaximumDistanceMotionKeys -
-                                  keyCount) {
-            *error = "the target's triggers move through too many keys for the GPU";
-            return false;
-        }
-        std::copy(keys.begin(), keys.end(),
-                  configuration->distanceMotionKeys + keyCount);
         // (a motion a moving trigger: there are no more of them)
-        configuration->distanceMotions[configuration->distanceMotionCount++] = {
-                moving.mover.blockLocation, moving.rest, keyCount,
+        tables->motions.push_back({
+                moving.mover.blockLocation, moving.rest,
+                static_cast<std::uint32_t>(tables->motionKeys.size()),
                 static_cast<std::uint32_t>(keys.size()),
-                static_cast<std::uint32_t>(moving.mover.motion->wave)};
-        configuration->distanceTriggerMotions[triggers] =
-                configuration->distanceMotionCount;
-        keyCount += static_cast<std::uint32_t>(keys.size());
+                static_cast<std::uint32_t>(moving.mover.motion->wave)});
+        tables->motionKeys.insert(tables->motionKeys.end(), keys.begin(), keys.end());
+        motion = static_cast<std::uint32_t>(tables->motions.size());
     }
-    double *trigger = configuration->distanceTriggers[triggers++];
+    std::array<double, 9> trigger{};
     trigger[0] = finishLine ? -1.0 : static_cast<double>(surface.checkpointSlot);
-    trigger[1] = count;
+    trigger[1] = static_cast<double>(tables->triangles.size());
+    trigger[2] = static_cast<double>(surface.triangles.size());
     double minimum[3] = {1e300, 1e300, 1e300};
     double maximum[3] = {-1e300, -1e300, -1e300};
     for (const ReplayStaticCollisionTriangle &triangle :
          surface.triangles) {
-        if (count == simulation::CudaSearchMaximumDistanceTriangles) {
-            *error = "the target's triggers have too many triangles for the GPU";
-            return false;
-        }
         const GmVec3 *corners[3] = {&triangle.a, &triangle.b, &triangle.c};
+        std::array<double, 9> &points = tables->triangles.emplace_back();
         for (std::size_t corner = 0u; corner < 3u; ++corner) {
             const double point[3] = {corners[corner]->x, corners[corner]->y,
                                      corners[corner]->z};
             for (std::size_t axis = 0u; axis < 3u; ++axis) {
-                configuration->distanceTriangles[count][corner * 3u + axis] =
-                        point[axis];
+                points[corner * 3u + axis] = point[axis];
                 minimum[axis] = std::min(minimum[axis], point[axis]);
                 maximum[axis] = std::max(maximum[axis], point[axis]);
             }
         }
-        ++count;
     }
-    trigger[2] = count - trigger[1];
     for (std::size_t axis = 0u; axis < 3u; ++axis) {
         trigger[3u + axis] = minimum[axis];
         trigger[6u + axis] = maximum[axis];
     }
-    return true;
+    tables->triggers.push_back(trigger);
+    tables->triggerMotions.push_back(motion);
+    tables->aroundWallsOffsets.push_back(0u);
+    // The same in small numbers. Within these sizes a place is off by less than
+    // a hundredth of a millimetre, a fraction of what
+    // car_trigger_distance::MeasureRoughly allows for.
+    simulation::CudaSearchRoughTrigger rough;
+    rough.isRough = motion == 0u && !surface.triangles.empty();
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        const double middle = (minimum[axis] + maximum[axis]) * 0.5;
+        if (!(std::fabs(middle) < 1e4) || !(maximum[axis] - minimum[axis] < 50.0)) rough.isRough = 0u;
+    }
+    if (rough.isRough != 0u) {
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            rough.place[axis] = static_cast<float>((minimum[axis] + maximum[axis]) * 0.5);
+            rough.lower[axis] = static_cast<float>(minimum[axis] - rough.place[axis]);
+            rough.upper[axis] = static_cast<float>(maximum[axis] - rough.place[axis]);
+        }
+    }
+    tables->roughTriggers.push_back(rough);
+    tables->roughTriangles.resize(tables->triangles.size());
+    if (rough.isRough != 0u) {
+        for (std::size_t index = tables->triangles.size() - surface.triangles.size();
+             index < tables->triangles.size(); ++index) {
+            for (std::size_t number = 0u; number < 9u; ++number) {
+                tables->roughTriangles[index][number] = static_cast<float>(
+                        tables->triangles[index][number] - rough.place[number % 3u]);
+            }
+        }
+    }
 }
 
 // Where the GPU has each of a car's collision shapes: in the order its tree is
@@ -4300,25 +4371,23 @@ bool DistanceTargetSelects(
 }
 
 // The Distance evaluator's triggers, their triangles and the car shapes,
-// from the loaded map. False when the target is missing or too large.
+// from the loaded map. False when the target is missing.
 bool FillDistanceGeometry(
         const ReplaySimulationSession &session,
         const ReplaySimulationDefinition &definition,
         simulation::CudaSearchEvaluatorConfiguration *configuration,
+        simulation::CudaSearchTriggerTables *tables,
         std::string *error) {
     const bool finish = configuration->values[0] != 0.0;
-    std::uint32_t triggers = 0u;
-    std::uint32_t count = 0u;
     for (const ReplayCheckpointTriggerSurface &surface : session.CheckpointTriggerSurfaces()) {
-        if (DistanceTargetSelects(surface, *configuration) &&
-            !AppendDistanceTrigger(session, surface, configuration, triggers, count, error)) return false;
+        if (DistanceTargetSelects(surface, *configuration)) AppendDistanceTrigger(session, surface, tables);
     }
-    if (count == 0u) {
+    if (tables->triangles.empty()) {
         *error = finish ? "this map has no finish" : "this map has no checkpoint at that map slot";
         return false;
     }
-    configuration->distanceTriggerCount = triggers;
-    configuration->distanceTriangleCount = count;
+    configuration->distanceTriggerCount = static_cast<std::uint32_t>(tables->triggers.size());
+    configuration->distanceTriangleCount = static_cast<std::uint32_t>(tables->triangles.size());
     double radius = 0.0;
     if (!FillDistanceShapes(definition.vehicle, configuration, &radius, error)) return false;
     FillBodySphere(configuration->distanceShapes, configuration->distanceShapeCount,
@@ -4359,6 +4428,7 @@ bool FillCarTriggerExpressions(
         const ReplaySimulationSession &session,
         const ReplaySimulationDefinition &definition,
         simulation::CudaSearchEvaluatorConfiguration *evaluator,
+        simulation::CudaSearchTriggerTables *tables,
         const std::vector<simulation::CudaSearchConditionInstruction> *conditions,
         bool useVulkan, std::string *error) {
     using Opcode = simulation::CudaSearchConditionOpcode;
@@ -4384,8 +4454,6 @@ bool FillCarTriggerExpressions(
         *error = "car-to-trigger collision distance is not available on Vulkan";
         return false;
     }
-    std::uint32_t triggers = evaluator->distanceTriggerCount;
-    std::uint32_t count = evaluator->distanceTriangleCount;
     std::vector<bool> found(selectors.size(), false);
     for (const ReplayCheckpointTriggerSurface &surface : session.CheckpointTriggerSurfaces()) {
         if (surface.triangles.empty()) continue;
@@ -4402,8 +4470,7 @@ bool FillCarTriggerExpressions(
         }
         const bool alreadyBound = evaluator->kind == simulation::CudaSearchEvaluatorKind::Distance &&
                 DistanceTargetSelects(surface, *evaluator);
-        if (wanted && !alreadyBound &&
-            !AppendDistanceTrigger(session, surface, evaluator, triggers, count, error)) return false;
+        if (wanted && !alreadyBound) AppendDistanceTrigger(session, surface, tables);
     }
     if (std::find(found.begin(), found.end(), false) != found.end()) {
         *error = "the map does not have collision geometry for a requested car-to-trigger distance";
@@ -4417,8 +4484,8 @@ bool FillCarTriggerExpressions(
         *error = "the car does not have collision shapes for a car-to-trigger distance";
         return false;
     }
-    evaluator->carTriggerExpressionCount = triggers;
-    evaluator->distanceTriangleCount = count;
+    evaluator->carTriggerExpressionCount = static_cast<std::uint32_t>(tables->triggers.size());
+    evaluator->distanceTriangleCount = static_cast<std::uint32_t>(tables->triangles.size());
     return true;
 }
 
@@ -4922,9 +4989,30 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
             // right; only one that does not needs the search for another.
             const bool checksMap = recordingDecidesMap && !asksForMap &&
                                    !known.has_value();
-            RecordedDrive drive = FindRecordedDrive(
-                    replay, route.validationMode, *session, definition.Value(),
-                    start, checksMap);
+            RecordedDriveQuestion question;
+            question.replayFingerprint = replayFingerprint;
+            question.world = mapInput.World();
+            question.playerMapFile = playerMapFile;
+            question.missingBlocks = prepared.Value().missingBlocks;
+            question.blocks = mapInput.BlockCount();
+            question.triangles = session->StaticCollisionTriangles().size();
+            question.tickDurationMs = start.controlTickMs;
+            question.prestartMs = prestartDurationMs;
+            question.raceClockMs = definition.Value().raceClockMs;
+            question.ghostClockMs = start.ghostClockMs;
+            // (all of the race is looked at anyway where the map does more)
+            question.wholeRace =
+                    checksMap || definition.Value().raceClips.Active() ||
+                    !definition.Value().blockPeriodsMs.empty();
+            std::optional<RecordedDrive> knownDrive =
+                    KnownDrives().Find(question);
+            if (!knownDrive.has_value()) {
+                knownDrive = FindRecordedDrive(
+                        replay, route.validationMode, *session,
+                        definition.Value(), start, checksMap);
+                KnownDrives().Add(std::move(question), *knownDrive);
+            }
+            RecordedDrive drive = *std::move(knownDrive);
             if (checksMap && drive.repeats) {
                 KnownMaps().Add(replayFingerprint,
                                 {mapInput.World(), std::nullopt, true, {}});
@@ -6023,6 +6111,17 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
 
 PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         const PhysicsSandbox &source) noexcept {
+    if (source.impl_ && source.impl_->loaded &&
+        source.impl_->options.backend != SimulationBackend::OptimizedCpu) {
+        return PhysicsSandboxResult<PhysicsSandbox>::Failure(
+                SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
+                             "only optimized CPU sandboxes can be cloned"));
+    }
+    return ClonePhysicsSandbox(source, SimulationBackend::OptimizedCpu);
+}
+
+PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
+        const PhysicsSandbox &source, SimulationBackend backend) noexcept {
     try {
         if (!source.impl_ || !source.impl_->loaded ||
             !source.impl_->session) {
@@ -6030,14 +6129,28 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
                     SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
                                  "source sandbox is not loaded"));
         }
-        if (source.impl_->options.backend !=
-                SimulationBackend::OptimizedCpu) {
+        // (Vulkan and Twin simulate other parts of a map's race)
+        if (source.impl_->options.backend == SimulationBackend::Vulkan ||
+            backend == SimulationBackend::Vulkan ||
+            backend == SimulationBackend::Twin ||
+            !simulation::IsSimulationBackendSupported(backend)) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
-                                 "only optimized CPU sandboxes can be cloned"));
+                                 "the sandbox cannot be copied to this "
+                                 "backend"));
+        }
+        if ((backend == SimulationBackend::Cuda ||
+             backend == SimulationBackend::Hip) &&
+            !IsCudaSupportedRoute(source.impl_->route)) {
+            return PhysicsSandboxResult<PhysicsSandbox>::Failure(
+                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
+                                 "CUDA simulation scope is unsupported",
+                                 CudaScopeError(source.impl_->route,
+                                                source.impl_->identity,
+                                                backend)));
         }
         std::unique_ptr<ReplaySimulationSession> session =
-                source.impl_->session->ClonePrepared();
+                source.impl_->session->ClonePrepared(backend);
         if (!session) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
@@ -6052,6 +6165,7 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
                         source.impl_->validationState.mapFileProvider,
                         source.impl_->validationState.blockTextureCheck},
                 source.impl_->options);
+        impl->options.backend = backend;
         impl->requestedPrestartDurationMs =
                 source.impl_->requestedPrestartDurationMs;
         impl->session = std::move(session);
@@ -6079,6 +6193,11 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         if (!started) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     std::move(started).Error());
+        }
+        if (backend != SimulationBackend::OptimizedCpu ||
+            source.impl_->options.backend != backend) {
+            return PhysicsSandboxResult<PhysicsSandbox>::Success(
+                    std::move(clone));
         }
         PhysicsSandboxResult<PhysicsSandboxState> state =
                 source.CaptureState();
@@ -6947,6 +7066,8 @@ PromotePhysicsSandboxCudaSearchSession(
         if (const auto *scripted = std::get_if<
                     PhysicsSandboxCudaScriptedEvaluator>(
                             &configuration.evaluator)) {
+            const std::size_t most = useVulkan ? simulation::CudaSearchVulkanMaximumScriptedInstructions
+                                               : simulation::CudaSearchMaximumScriptedInstructions;
             std::size_t instructionCount = 0u;
             if (scripted->objectives.empty() ||
                 scripted->objectives.size() >
@@ -6959,14 +7080,14 @@ PromotePhysicsSandboxCudaSearchSession(
             for (const auto &objective : scripted->objectives) {
                 instructionCount += objective.instructions.size();
                 if (objective.instructions.empty() ||
-                    instructionCount >
-                            simulation::CudaSearchMaximumScriptedInstructions ||
+                    instructionCount > most ||
                     !std::isfinite(objective.target) ||
                     static_cast<std::uint32_t>(objective.kind) > 2u) {
                     return PhysicsSandboxResult<
                             PhysicsSandboxCudaSearchSession>::Failure(
                             SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                        "scripted GPU target needs valid objectives and at most 256 total instructions"));
+                                        "scripted GPU target needs valid objectives and at most " + std::to_string(most) +
+                                                " total instructions"));
                 }
             }
             if (configuration.incumbent &&
@@ -7057,7 +7178,8 @@ PromotePhysicsSandboxCudaSearchSession(
             }
             if (!distanceError.empty() ||
                 !FillDistanceGeometry(*source.session, source.definition,
-                                      &internal.evaluator, &distanceError)) {
+                                      &internal.evaluator, &internal.triggerTables,
+                                      &distanceError)) {
                 return PhysicsSandboxResult<
                         PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
@@ -7072,7 +7194,7 @@ PromotePhysicsSandboxCudaSearchSession(
                 }
                 for (std::size_t i = 0u; i < tables.size() && distanceError.empty(); ++i) {
                     // There is no table of the ways to a trigger that moves.
-                    if (internal.evaluator.distanceTriggerMotions[i] != 0u) continue;
+                    if (internal.triggerTables.triggerMotions[i] != 0u) continue;
                     if (!tables[i]) {
                         distanceError = "an around-walls table is missing";
                         break;
@@ -7086,7 +7208,7 @@ PromotePhysicsSandboxCudaSearchSession(
                     // Each table starts on a 16-byte boundary.
                     internal.aroundWallsTables.resize(
                             (internal.aroundWallsTables.size() + 15u) & ~std::size_t{15u});
-                    internal.evaluator.aroundWallsOffsets[i] = internal.aroundWallsTables.size();
+                    internal.triggerTables.aroundWallsOffsets[i] = internal.aroundWallsTables.size();
                     internal.aroundWallsTables.insert(internal.aroundWallsTables.end(),
                                                       bytes.begin(), bytes.end());
                 }
@@ -7167,6 +7289,7 @@ PromotePhysicsSandboxCudaSearchSession(
             std::string geometryError;
             if (!FillOtherCars(source.definition, &internal.evaluator, &geometryError) ||
                 !FillCarTriggerExpressions(*source.session, source.definition, &internal.evaluator,
+                                           &internal.triggerTables,
                                            internal.condition ? &internal.condition->instructions : nullptr,
                                            useVulkan, &geometryError)) {
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
@@ -7200,6 +7323,10 @@ PromotePhysicsSandboxCudaSearchSession(
             return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                     SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                 "car.prev values other than the position, speed and angles are not available on Vulkan"));
+        }
+        if (useVulkan) {
+            std::copy_n(internal.evaluator.scriptedInstructions, simulation::CudaSearchVulkanMaximumScriptedInstructions,
+                        internal.evaluator.vulkanScriptedInstructions);
         }
 
         std::string diagnostic;
