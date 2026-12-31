@@ -798,6 +798,13 @@ public:
         launched_.resize(marks_.size());
         launched_[count_++] = launched;
     }
+    // Waits for the last one: its milliseconds (below 0: not known).
+    double WaitForLast() const {
+        float milliseconds = -1.0f;
+        if (count_ < 2u || cudaEventSynchronize(marks_[count_ - 1u]->Get()) != cudaSuccess ||
+            cudaEventElapsedTime(&milliseconds, marks_[count_ - 2u]->Get(), marks_[count_ - 1u]->Get()) != cudaSuccess) return -1.0;
+        return milliseconds;
+    }
     // (the card has done them all)
     double LongestMilliseconds(std::uint32_t kind = 0u) const {
         double longest = 0.0;
@@ -929,6 +936,7 @@ std::uint32_t CompactOutputEditCapacity(
 }
 
 // How many events the sparse candidates' passes can change at the most. (An insertion has two places while it is merged, with a hold or not.)
+// Each segment that changes has all of a pass, and what gives the controls back after it.
 std::uint32_t SparseEditCapacity(const CudaSearchExecutorConfiguration &configuration) {
     std::uint64_t edits = CompactOutputEditCapacity(configuration);
     for (const CudaSearchModifierConfiguration &modifier : configuration.modifiers) {
@@ -936,6 +944,10 @@ std::uint32_t SparseEditCapacity(const CudaSearchExecutorConfiguration &configur
         for (const CudaSearchChannel *channel : {&modifier.steering, &modifier.accelerate, &modifier.brake}) {
             if (channel->enabled != 0u && channel->maximumHoldMs <= 0) edits += channel->maximumCount;
         }
+    }
+    if (!configuration.mutationSegments.empty()) {
+        // (all of them may be asked to change later)
+        edits = (edits + cuda_search_detail::MostRestoredControls) * configuration.mutationSegments.size();
     }
     return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(edits, 1u, configuration.maximumEventCount));
 }
@@ -1403,6 +1415,56 @@ __device__ void ShuffleIndices(std::uint32_t *indices,
         const std::uint32_t swap = indices[index];
         indices[index] = indices[selected];
         indices[selected] = swap;
+    }
+}
+
+// The first places of a list of count indices after ShuffleIndices, by the
+// same random numbers: what a step puts at one of them is the index it has
+// come to, and nothing comes back from a later place. So the list itself is
+// not needed.
+constexpr std::uint32_t FirstShuffled = 8u;
+__device__ void ShuffleFirstPlaces(std::uint32_t (&first)[FirstShuffled],
+                                   std::uint32_t count,
+                                   DeviceMt19937 &random) {
+    for (std::uint32_t place = 0u; place < FirstShuffled; ++place) {
+        first[place] = place;
+    }
+    if (count <= 1u) {
+        return;
+    }
+    const auto exchange = [&](std::uint32_t index, std::uint32_t selected) {
+        if (selected >= FirstShuffled) {
+            return;
+        }
+        if (index < FirstShuffled) {
+            const std::uint32_t other = first[index];
+            first[index] = first[selected];
+            first[selected] = other;
+        } else {
+            first[selected] = index;
+        }
+    };
+    const std::uint64_t range = count;
+    std::uint32_t index = 1u;
+    if (UINT32_MAX / range < range) {
+        for (; index < count; ++index) {
+            exchange(index, random.UniformU32(0u, index));
+        }
+        return;
+    }
+    if ((range % 2u) == 0u) {
+        exchange(index, random.UniformU32(0u, 1u));
+        ++index;
+    }
+    while (index != count) {
+        const std::uint64_t swapRange =
+                static_cast<std::uint64_t>(index) + 1u;
+        const std::uint64_t position = random.UniformUnsigned(
+                0u, swapRange * (swapRange + 1u) - 1u);
+        exchange(index++, static_cast<std::uint32_t>(
+                position / (swapRange + 1u)));
+        exchange(index++, static_cast<std::uint32_t>(
+                position % (swapRange + 1u)));
     }
 }
 
@@ -2123,6 +2185,9 @@ __device__ std::uint32_t SparseEffectiveChangeCount(
             ? baselineCount - eventCount
             : eventCount - baselineCount;
     for (std::uint32_t index = 0u; index < common; ++index) {
+        if (candidate.IsBaselineAt(index)) {
+            continue;
+        }
         const CudaSearchInputEvent event = candidate.EventAt(index);
         if (!SameEvent(baseline[index], event)) {
             firstChange->At(baseline[index].timeMs, event.timeMs);
@@ -2183,7 +2248,13 @@ __device__ bool ApplySparseModifier(
         if (eligibleCount == 0u) {
             break;
         }
-        ShuffleIndices(eligible, eligibleCount, random);
+        std::uint32_t places[FirstShuffled];
+        const bool few = modifier.maximumCount <= FirstShuffled;
+        if (few) {
+            ShuffleFirstPlaces(places, eligibleCount, random);
+        } else {
+            ShuffleIndices(eligible, eligibleCount, random);
+        }
         const std::uint32_t requested = random.UniformU32(
                 modifier.minimumCount, modifier.maximumCount);
         const std::uint32_t count =
@@ -2192,7 +2263,8 @@ __device__ bool ApplySparseModifier(
                 modifier.timeParameterMs /
                 static_cast<std::int64_t>(tickDurationMs);
         for (std::uint32_t index = 0u; index < count; ++index) {
-            const std::uint32_t ordinal = eligible[index];
+            const std::uint32_t ordinal =
+                    eligible[few ? places[index] : index];
             CudaSearchInputEvent event = candidate->EventAt(ordinal);
             const std::int64_t shiftTicks = random.UniformS64(
                     -maximumShiftTicks, maximumShiftTicks);
@@ -2262,8 +2334,13 @@ __device__ bool ApplySparseModifier(
         }
         break;
     case CudaSearchModifierKind::InputInsertion: {
-        const std::uint32_t snapshotCount =
-                candidate->BeginInsertionBatch();
+        static_cast<void>(candidate->BeginInsertionBatch(
+                (modifier.steering.enabled != 0u
+                         ? modifier.steering.maximumCount : 0u) +
+                (modifier.accelerate.enabled != 0u
+                         ? modifier.accelerate.maximumCount : 0u) +
+                (modifier.brake.enabled != 0u
+                         ? modifier.brake.maximumCount : 0u)));
         auto *operationTimes =
                 reinterpret_cast<std::int32_t *>(eligible);
         std::uint32_t operationCount = 0u;
@@ -2296,7 +2373,7 @@ __device__ bool ApplySparseModifier(
                 DrawSteeringInsertionHold(modifier, tickDurationMs, random, &start, &end);
                 const std::int32_t previous =
                         candidate->InsertionBatchChannelStateAt(
-                                snapshotCount, operationTimes,
+                                operationTimes,
                                 0u, index, 4u, 2u, start,
                                 initialControls.steerValue);
                 const std::int32_t value =
@@ -2314,8 +2391,8 @@ __device__ bool ApplySparseModifier(
                 const CudaSearchInputEvent endEvent =
                         AnalogEvent(
                                 end, 4u,
-                                candidate->SnapshotChannelStateAt(
-                                        snapshotCount, 4u, 2u, end,
+                                candidate->ChannelStateAt(
+                                        4u, 2u, end,
                                         initialControls.steerValue));
                 if (!candidate->AppendInsertionBatchOperation(
                             operationTimes, operationCount++,
@@ -2352,7 +2429,7 @@ __device__ bool ApplySparseModifier(
                                 : initialControls.brake;
                         const bool previous =
                                 candidate->InsertionBatchChannelStateAt(
-                                        snapshotCount, operationTimes,
+                                        operationTimes,
                                         firstOperation, index,
                                         action, 1u, start,
                                         initialState) != 0;
@@ -2361,8 +2438,7 @@ __device__ bool ApplySparseModifier(
                         const CudaSearchInputEvent endEvent =
                                 SwitchEvent(
                                         end, action,
-                                        candidate->SnapshotChannelStateAt(
-                                                snapshotCount,
+                                        candidate->ChannelStateAt(
                                                 action, 1u, end,
                                                 initialState) != 0);
                         if (!candidate->AppendInsertionBatchOperation(
@@ -2384,33 +2460,13 @@ __device__ bool ApplySparseModifier(
                             accelerateOperationCount,
                     &brakeOperationCount) ||
             !candidate->FinishInsertionBatch(
-                    snapshotCount, operationTimes,
+                    operationTimes,
                     steeringOperationCount,
                     accelerateOperationCount,
-                    brakeOperationCount)) {
+                    brakeOperationCount,
+                    (modifier.optionFlags & 2u) != 0u,
+                    initialControls.steerValue)) {
             return false;
-        }
-        if ((modifier.optionFlags & 2u) != 0u) {
-            std::int32_t held = initialControls.steerValue;
-            std::uint32_t source = 0u;
-            std::uint32_t removed = 0u;
-            for (std::uint32_t index = 0u; index < candidate->Count(); ++index) {
-                const CudaSearchInputEvent event = candidate->EventAt(index);
-                while (source < snapshotCount && candidate->SnapshotEventAt(source).timeMs < event.timeMs) ++source;
-                bool originalEvent = false;
-                for (std::uint32_t match = source; match < snapshotCount &&
-                     candidate->SnapshotEventAt(match).timeMs == event.timeMs; ++match) {
-                    originalEvent = originalEvent || SameEvent(candidate->SnapshotEventAt(match), event);
-                }
-                if (event.action == 4u && IsAnalog(event)) {
-                    if (!originalEvent && event.value == held) {
-                        eligible[removed++] = index;
-                        continue;
-                    }
-                    held = event.value;
-                }
-            }
-            candidate->EraseSortedOrdinals(eligible, removed);
         }
         break;
     }
@@ -2436,6 +2492,38 @@ __device__ bool ApplySparseModifier(
                                         return SparseDeletionEligible(
                                                 event, modifier, group);
                                     });
+                    if (requested <= FirstShuffled) {
+                        // (the ranks in the whole list, in order, and none
+                        // of the list moves)
+                        std::uint32_t removed[FirstShuffled];
+                        std::uint32_t count = 0u;
+                        while (count < requested &&
+                               count < initialEligibleCount) {
+                            std::uint32_t rank = random.UniformU32(
+                                    0u, initialEligibleCount - count - 1u);
+                            std::uint32_t place = 0u;
+                            while (place < count && rank >= removed[place]) {
+                                ++rank;
+                                ++place;
+                            }
+                            for (std::uint32_t later = count; later > place;
+                                 --later) {
+                                removed[later] = removed[later - 1u];
+                            }
+                            removed[place] = rank;
+                            ++count;
+                        }
+                        // (never before one that is still to be read)
+                        for (std::uint32_t place = 0u; place < count;
+                             ++place) {
+                            eligible[place] = eligible[removed[place]];
+                        }
+                        if (count != 0u) {
+                            candidate->EraseSortedOrdinals(eligible, count);
+                            sharedIdentityReferences = false;
+                        }
+                        return;
+                    }
                     std::uint32_t eligibleCount =
                             initialEligibleCount;
                     for (std::uint32_t removal = 0u;
@@ -5475,6 +5563,8 @@ __device__ __forceinline__ void GenerateSearchCandidate(
         const std::uint32_t slot,
         const std::uint32_t worker,
         const std::uint32_t workers,
+        const std::uint32_t firstStep,
+        const std::uint32_t endStep,
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         std::uint32_t immutableTailInputCount,
@@ -5516,6 +5606,11 @@ __device__ __forceinline__ void GenerateSearchCandidate(
         bool *activeCandidates,
         std::uint32_t *startTicks,
         const std::uint32_t *cancellation) {
+    // (what an earlier launch has begun: its counts are kept in the slot's)
+    const bool goesOn = sparseMutationPipeline && firstStep != 0u;
+    if (goesOn && statuses[slot] != DeviceCandidateStatus::Success) {
+        return;
+    }
     // (0 as long as the pipeline does not tell)
     startTicks[slot] = 0u;
     FirstChange firstChange;
@@ -5544,12 +5639,15 @@ __device__ __forceinline__ void GenerateSearchCandidate(
     std::uint32_t eventCount = baselineInputCount;
     sparse_events::Candidate sparseCandidate(
             baselineInputs, baselineInputCount,
-            sparseCandidateEvents, slot);
+            sparseCandidateEvents, slot,
+            goesOn ? eventCounts[slot] : 0u,
+            goesOn ? mutationCounts[slot] : 0u);
     const bool fusedSparseRandomInitialization =
-            sparseMutationPipeline && !baseline && modifierCount != 0u &&
+            sparseMutationPipeline && !goesOn && !baseline &&
+            segmentCount == 0u && modifierCount != 0u &&
             modifiers[0].kind ==
                     CudaSearchModifierKind::RandomSteering;
-    if (sparseMutationPipeline &&
+    if (sparseMutationPipeline && !goesOn &&
         !fusedSparseRandomInitialization) {
         sparseCandidate.Initialize();
     }
@@ -5647,8 +5745,40 @@ __device__ __forceinline__ void GenerateSearchCandidate(
             return;
         }
         if (sparseMutationPipeline) {
-            std::uint32_t firstPass = 0u;
-            bool identityReferences = true;
+            const auto full = [&](std::uint32_t events) {
+                statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
+                activeCandidates[slot] = false;
+                eventCounts[slot] = events;
+                mutationCounts[slot] = 0u;
+            };
+            const auto movesPlaces = [](const CudaSearchModifierConfiguration
+                                                &modifier) {
+                return (modifier.kind ==
+                                CudaSearchModifierKind::ExistingEvent &&
+                        modifier.timeParameterMs != 0) ||
+                        modifier.kind ==
+                                CudaSearchModifierKind::SmoothSteering ||
+                        modifier.kind ==
+                                CudaSearchModifierKind::InputInsertion ||
+                        modifier.kind ==
+                                CudaSearchModifierKind::InputDeletion;
+            };
+            // A step is a pass, in each of the segments that change.
+            const std::uint32_t steps = modifierCount *
+                    (segmentCount == 0u ? 1u : changedSegmentCount);
+            const cuda_search_detail::SegmentSelection selection{
+                    candidateId ^
+                            (static_cast<std::uint64_t>(
+                                     modifiers[0].window.seed)
+                             << 32u),
+                    segmentCount, changedSegmentCount};
+            // Every event is at its baseline's place still.
+            bool identityReferences = firstStep < modifierCount;
+            for (std::uint32_t pass = 0u;
+                 identityReferences && pass < firstStep; ++pass) {
+                identityReferences = !movesPlaces(modifiers[pass]);
+            }
+            std::uint32_t step = firstStep;
             if (fusedSparseRandomInitialization) {
                 const CudaSearchModifierConfiguration modifier =
                         modifiers[0];
@@ -5675,46 +5805,83 @@ __device__ __forceinline__ void GenerateSearchCandidate(
                     event.value = value;
                     if (!sparseCandidate.InitializeEditAt(
                                 index, event)) {
-                        statuses[slot] =
-                                DeviceCandidateStatus::CapacityExceeded;
-                        activeCandidates[slot] = false;
-                        eventCounts[slot] = baselineInputCount;
-                        mutationCounts[slot] = 0u;
+                        full(baselineInputCount);
                         return;
                     }
                 }
-                firstPass = 1u;
+                step = 1u;
             }
-            for (std::uint32_t pass = firstPass;
-                 pass < modifierCount; ++pass) {
-                if (!ApplySparseModifier(
-                            modifiers[pass], pass, candidateId,
-                            random, tickDurationMs,
-                            *mutableBoundaryControls,
-                            &sparseCandidate, eligible,
-                            sharedEligibleIndices,
-                            sharedEligibleCount,
-                            identityReferences, smoothWeights)) {
-                    statuses[slot] =
-                            DeviceCandidateStatus::CapacityExceeded;
-                    activeCandidates[slot] = false;
-                    eventCounts[slot] = sparseCandidate.Count();
-                    mutationCounts[slot] = 0u;
-                    return;
+            std::uint32_t segmentIndex = 0u;
+            for (std::uint32_t begun = step;
+                 step < steps && step < endStep; ++step) {
+                const std::uint32_t pass = step % modifierCount;
+                CudaSearchModifierConfiguration modifier = modifiers[pass];
+                bool applies = true;
+                if (segmentCount != 0u) {
+                    if (pass == 0u || step == begun) {
+                        segmentIndex = selection.Place(step / modifierCount);
+                    }
+                    const CudaSearchMutationSegment segment =
+                            segments[segmentIndex];
+                    modifier.window.minimumTimeMs =
+                            max(modifier.window.minimumTimeMs,
+                                segment.minimumTimeMs);
+                    modifier.window.maximumTimeMs =
+                            min(modifier.window.maximumTimeMs,
+                                segment.maximumTimeMs);
+                    applies = modifier.window.minimumTimeMs <=
+                            modifier.window.maximumTimeMs;
                 }
-                const CudaSearchModifierConfiguration modifier =
-                        modifiers[pass];
-                if ((modifier.kind ==
-                             CudaSearchModifierKind::ExistingEvent &&
-                     modifier.timeParameterMs != 0) ||
-                    modifier.kind ==
-                            CudaSearchModifierKind::SmoothSteering ||
-                    modifier.kind ==
-                            CudaSearchModifierKind::InputInsertion ||
-                    modifier.kind ==
-                            CudaSearchModifierKind::InputDeletion) {
+                if (applies) {
+                    if (!ApplySparseModifier(
+                                modifier, pass + segmentIndex * modifierCount,
+                                candidateId, random, tickDurationMs,
+                                *mutableBoundaryControls,
+                                &sparseCandidate, eligible,
+                                sharedEligibleIndices,
+                                sharedEligibleCount,
+                                identityReferences, smoothWeights)) {
+                        full(sparseCandidate.Count());
+                        return;
+                    }
+                    if (movesPlaces(modifier)) {
+                        identityReferences = false;
+                    }
+                }
+                if (segmentCount == 0u || pass + 1u != modifierCount) {
+                    continue;
+                }
+                const std::int64_t end = segments[segmentIndex].maximumTimeMs;
+                if (selection.Contains(segments, end + tickDurationMs)) {
+                    continue;
+                }
+                CudaSearchInputEvent
+                        restored[cuda_search_detail::MostRestoredControls];
+                const std::uint32_t restoredCount =
+                        cuda_search_detail::SegmentControlsToRestore(
+                                baselineInputs, baselineInputCount,
+                                [&](std::uint32_t index) {
+                                    return sparseCandidate.EventAt(index);
+                                },
+                                sparseCandidate.Count(),
+                                *mutableBoundaryControls, end, tickDurationMs,
+                                restored);
+                for (std::uint32_t index = 0u; index < restoredCount;
+                     ++index) {
                     identityReferences = false;
+                    restored[index].value =
+                            cuda::candidate_events::SaturateValue(
+                                    restored[index]);
+                    if (!sparseCandidate.UpsertCanonical(restored[index])) {
+                        full(sparseCandidate.Count());
+                        return;
+                    }
                 }
+            }
+            if (endStep < steps) {
+                eventCounts[slot] = sparseCandidate.Count();
+                mutationCounts[slot] = sparseCandidate.EditCount();
+                return;
             }
             eventCount = sparseCandidate.Count();
             std::uint32_t mutationCount =
@@ -6000,6 +6167,8 @@ __global__ void GenerateSearchCandidatesKernel(
         const std::uint32_t workers,
         const std::uint32_t firstSlot,   // (a launch makes one for each worker: a large batch in one would hold the card for long)
         const std::uint32_t endSlot,
+        const std::uint32_t firstStep,   // (of the passes, of each segment that changes: many would hold the card for long too)
+        const std::uint32_t endStep,
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         std::uint32_t immutableTailInputCount,
@@ -6045,7 +6214,7 @@ __global__ void GenerateSearchCandidatesKernel(
     if (worker >= workers) return;
     for (std::uint32_t slot = firstSlot + worker; slot < endSlot; slot += workers) {
         GenerateSearchCandidate(
-                slot, worker, workers, baselineInputs, baselineInputCount, immutableTailInputCount, modifiers, modifierCount, segments, segmentCount, changedSegmentCount, smoothWeights, mutableBoundaryControls, tickDurationMs, firstCandidateId, candidateCount, baseline, legacyMutationPipeline, baselineInputsCanonical, compactRandomSteeringPipeline, compactEditPipeline, sparseMutationPipeline, directDeletionPipeline, directExistingEventPipeline, eventCapacity, compactInputIndices, compactInputCount, candidateInputValues, candidateBestSamples, randomStateWords, candidateEvents, temporaryEvents, passBaselineEvents, eligibleIndices, sharedEligibleIndices, sharedEligibleCount, candidateEdits, sparseCandidateEvents, eventCounts, mutationCounts, statuses, activeCandidates, startTicks, cancellation);
+                slot, worker, workers, firstStep, endStep, baselineInputs, baselineInputCount, immutableTailInputCount, modifiers, modifierCount, segments, segmentCount, changedSegmentCount, smoothWeights, mutableBoundaryControls, tickDurationMs, firstCandidateId, candidateCount, baseline, legacyMutationPipeline, baselineInputsCanonical, compactRandomSteeringPipeline, compactEditPipeline, sparseMutationPipeline, directDeletionPipeline, directExistingEventPipeline, eventCapacity, compactInputIndices, compactInputCount, candidateInputValues, candidateBestSamples, randomStateWords, candidateEvents, temporaryEvents, passBaselineEvents, eligibleIndices, sharedEligibleIndices, sharedEligibleCount, candidateEdits, sparseCandidateEvents, eventCounts, mutationCounts, statuses, activeCandidates, startTicks, cancellation);
     }
 }
 
@@ -7146,10 +7315,11 @@ __global__ __launch_bounds__(
     if (pool.cold != nullptr) {
         if (coldCount == 0u || (pool.coreWarps != nullptr && *pool.coreTurns < *pool.coreWarps) ||
             (coldCount < pool.coldLeast && *pool.coreGoesOn != 0u && *pool.coreRounds % FOREVERVALIDATOR_CORE_COLD_ROUNDS != 0u)) return;
-        // (few to a warp: such ticks have little in common)
-        pool.blocks = min(coldCount, gridDim.x);
-        // (and no more than a few: a launch has to end in time)
-        coldCount = min(coldCount, pool.blocks * min(pool.coldCars, blockDim.x));
+        // (few to a warp: such ticks have little in common. But where all wait, for the same respawn or finish of the replay, full warps, and
+        // each block takes group after group while there is time: with one a round 100,000 cars waited 200 rounds.)
+        const std::uint32_t few = min(pool.coldCars, blockDim.x);
+        const std::uint32_t cars = coldCount > 4u * gridDim.x * few ? blockDim.x : few;
+        pool.blocks = max(min(coldCount, gridDim.x), (coldCount - 1u) / cars + 1u);
     }
     for (bool first = true;; first = false) {
         if (threadIdx.x == 0u) {
@@ -7158,7 +7328,7 @@ __global__ __launch_bounds__(
             if (pool.blocks == 0u) {
                 block = first ? blockIdx.x : UINT32_MAX;
                 if (!first && paused != 0u) *running = 1u;
-            } else if (!first && paused != 0u) {
+            } else if (!first && paused != 0u && pool.cold == nullptr) {
                 *running = 1u;
                 block = UINT32_MAX;
             } else if (first && pool.order != nullptr &&
@@ -7167,6 +7337,7 @@ __global__ __launch_bounds__(
                 held = 1u;
             } else {
                 held = 0u;
+                if (!first && paused != 0u) *running = 1u;   // (one that the core goes on with)
                 // (others may be left that no block has taken. One that has
                 // only seen candidates with nothing to run goes on)
                 const bool over = (first ? pool.cold != nullptr : worked != 0u) && limits.time != 0u &&
@@ -9000,7 +9171,7 @@ struct CudaSearchExecutor::Impl {
                 candidateStride,
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
-                sparseEditCapacity, madeAtOnce, narrowReferences};
+                sparseEditCapacity, madeAtOnce, narrowReferences, listsTogether};
     }
 
     // The candidates' states carry stunts (CudaSearchStuntState).
@@ -9868,39 +10039,73 @@ struct CudaSearchExecutor::Impl {
     }
 
     // How many candidates a launch goes through that makes their inputs, reads
-    // them, puts them in order (InputPieces), or refines their finish
-    // (FinishPieces): none is to hold the card for long. What a batch took is
+    // them, puts them in order: none is to hold the card for long. What a batch took is
     // measured, and the next one's launches are as large as that allows.
+    // (FinishPieces: those that refine finishes, ForFinishes.)
     enum Pieces : std::uint32_t { InputPieces = 1u, FinishPieces = 2u };
-    std::array<std::uint32_t, 3> piecesHalved{};   // by kind: so often
-    std::uint32_t InputsAtOnce(Pieces kind = InputPieces) const {
+    std::uint32_t piecesHalved = 0u;   // so often
+    // (each pass, in each segment that changes, costs its own time: ten took 90 ms on an RTX 5060 for 16,384. Fewer candidates at once hardly
+    // shorten it below what one takes, so the passes are shared out among launches first.)
+    std::uint32_t InputSteps(bool baseline) const {
+        if (!sparseMutationPipeline || baseline) return 1u;
+        return static_cast<std::uint32_t>(std::max<std::size_t>(
+                configuration.modifiers.size() * (configuration.mutationSegments.empty() ? 1u : configuration.changedSegmentCount), 1u));
+    }
+    std::uint32_t stepsAtOnce = [] {
+        const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PASSES_AT_ONCE");   // (to measure)
+        return said != nullptr ? std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), 1u) : 2u;
+    }();
+    const bool listsTogether = [] {
+        const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_LISTS_TOGETHER");   // (to measure)
+        return said == nullptr || *said != '0';
+    }();
+    std::uint32_t InputsAtOnce() const {
         constexpr std::uint32_t Least = 1024u;
         static_assert(Least % GenerationBlockSize == 0u);
-        std::uint32_t count = std::max<std::uint32_t>(kind == InputPieces ? madeAtOnce : sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
-        // (each pass, or changed segment, costs its own time: ten took 90 ms on an RTX 5060 for 16,384)
-        const std::uint64_t passes = kind == FinishPieces ? 5u : std::max<std::size_t>(configuration.modifiers.size(), configuration.changedSegmentCount);
-        const std::uint64_t fits = std::uint64_t{1500u} * multiprocessorCount / std::max<std::uint64_t>(passes, 3u);
+        std::uint32_t count = std::max<std::uint32_t>(madeAtOnce, GenerationBlockSize);   // (whole blocks)
+        const std::uint64_t passes = sparseMutationPipeline
+                ? std::min(InputSteps(false), stepsAtOnce)
+                : std::max<std::size_t>({configuration.modifiers.size(), configuration.changedSegmentCount, 3u});
+        const std::uint64_t fits = std::uint64_t{1500u} * multiprocessorCount / passes;
         while (count > 2048u && count > fits) count /= 2u;
-        return std::max(std::min(count, Least), count >> std::min(piecesHalved[kind], 31u));
+        return std::max(std::min(count, Least), count >> std::min(piecesHalved, 31u));
     }
     // After a batch, when the card has done it.
     void MeasurePieces() {
         if (!Sliced()) return;
-        for (const Pieces kind : {InputPieces, FinishPieces}) {
-            const double longest = inputLaunches.LongestMilliseconds(kind);
-            if (longest > 1.2 * configuration.launchMilliseconds) {
-                if (InputsAtOnce(kind) > 1024u) ++piecesHalved[kind];
-            } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds && piecesHalved[kind] != 0u) {
-                --piecesHalved[kind];
-            }
+        const double longest = inputLaunches.LongestMilliseconds(InputPieces);
+        if (longest > 1.2 * configuration.launchMilliseconds) {
+            if (stepsAtOnce > 1u && InputSteps(false) > 1u) --stepsAtOnce;
+            else if (InputsAtOnce() > 1024u) ++piecesHalved;
+        } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds) {
+            if (piecesHalved != 0u) --piecesHalved;
+            else if (stepsAtOnce < InputSteps(false)) ++stepsAtOnce;
         }
     }
     template <typename Launch>
-    void ForInputs(std::uint32_t candidateCount, const Launch &launch, Pieces kind = InputPieces) {
-        const std::uint32_t atOnce = InputsAtOnce(kind);
+    void ForInputs(std::uint32_t candidateCount, const Launch &launch) {
+        const std::uint32_t atOnce = InputsAtOnce();
         for (std::uint32_t first = 0u; first < candidateCount; first += std::min(atOnce, candidateCount - first)) {
             launch(first, (std::min(atOnce, candidateCount - first) - 1u) / GenerationBlockSize + 1u);
-            inputLaunches.Mark(kind);
+            inputLaunches.Mark(InputPieces);
+        }
+    }
+
+    // The launches that refine the finishes that the core has not measured: how long one takes is known only by trying (127 ms for 8192 on a very
+    // large map). The first is small, and each goes by the time of the one before it.
+    template <typename Launch>
+    void ForFinishes(std::uint32_t candidateCount, const Launch &launch) {
+        std::uint32_t atOnce = Sliced() ? 512u : candidateCount;   // (2,048 took up to 100 ms on a RX 9070 XT)
+        for (std::uint32_t first = 0u; first < candidateCount;) {
+            const std::uint32_t end = first + std::min(atOnce, candidateCount - first);
+            launch(first, end);
+            inputLaunches.Mark(FinishPieces);
+            first = end;
+            if (first == candidateCount) break;
+            const double milliseconds = inputLaunches.WaitForLast();
+            if (milliseconds < 0.0) continue;   // (not known: as many again)
+            const double fits = 0.7 * configuration.launchMilliseconds / std::max(milliseconds, 0.01);
+            atOnce = static_cast<std::uint32_t>(std::clamp(atOnce * std::min(fits, 8.0), 256.0, double{1u << 20u}));
         }
     }
 
@@ -9910,10 +10115,15 @@ struct CudaSearchExecutor::Impl {
                             bool baseline) {
         const std::uint32_t workers = std::min(GenerationWorkers(candidateCount), InputsAtOnce());
         inputLaunches.Begin();
+        const std::uint32_t steps = InputSteps(baseline);
+        const std::uint32_t together = Sliced() ? stepsAtOnce : steps;
         ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t) {
+        for (std::uint32_t step = 0u; step < steps; step += together) {
+        if (step != 0u) inputLaunches.Mark(InputPieces);
         GenerateSearchCandidatesKernel
                 <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
                 GenerationWorkers(candidateCount), first, first + std::min(InputsAtOnce(), candidateCount - first),
+                step, step + together,
                 baselineInputs.Get(),
                 static_cast<std::uint32_t>(
                         configuration.baselineInputs.size()),
@@ -9959,6 +10169,7 @@ struct CudaSearchExecutor::Impl {
                 activeCandidates.Get(),
                 startTicks.Get(),
                 cancellation.Get());
+        }
         });
         if (compactEditPipeline && materializesCandidateEvents) {
             ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) {
@@ -11188,7 +11399,7 @@ struct CudaSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
-                ForInputs(slotCount, [&](std::uint32_t first, std::uint32_t) {
+                ForFinishes(slotCount, [&](std::uint32_t first, std::uint32_t end) {
                 cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
                          SimulationBlockSize>>>(
@@ -11238,10 +11449,10 @@ struct CudaSearchExecutor::Impl {
                         cancellation.Get(),
                         slotCount,
                         first,
-                        first + std::min(InputsAtOnce(FinishPieces), slotCount - first),
+                        end,
                         poolTaken.Get(),
                         ScriptLaunch());
-                }, FinishPieces);
+                });
             };
             const auto launchForShapes = [&](auto withScripts) {
                 if (eightOrderedEllipsoids) {
@@ -12199,7 +12410,6 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 static_cast<std::uint32_t>(
                         compactInputIndices.size());
         impl->sparseMutationPipeline =
-                preparedConfiguration.mutationSegments.empty() &&
                 !preparedConfiguration.
                          useLegacyMutationPipelineForTesting &&
                 impl->baselineInputsCanonical &&
@@ -12225,7 +12435,6 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 preparedConfiguration.modifiers[0].
                                 timeParameterMs == 0;
         impl->materializesCandidateEvents =
-                !preparedConfiguration.mutationSegments.empty() ||
                 preparedConfiguration.
                         useLegacyMutationPipelineForTesting ||
                 (impl->compactEditPipeline &&
