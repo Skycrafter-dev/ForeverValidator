@@ -957,14 +957,16 @@ public:
                     branchTickMs > UINT32_MAX - config_.tickDurationMs)
                     return fail("invalid Stunts branch clock or mode");
                 replayPlayMode_ = static_cast<std::uint32_t>(EChallengePlayMode::Stunts);
-                const auto held = std::make_unique<CudaRaceState>();
-                const CudaRaceState &encoded = *held;
-                if (EncodeCudaRaceState(branch_->race, held.get()) != CudaStateConversionResult::Success)
-                    return fail("Stunts branch score could not be encoded");
-                stuntsBranch_ = std::make_unique<stunts::CandidateSidecar>();
-                if (!stunts::Resume(*stuntsBranch_, encoded.stunts, encoded.stuntEvents.count,
-                                    branchTickMs + config_.tickDurationMs, config_.tickDurationMs))
-                    return fail("Stunts branch has incompatible score chronology");
+                if (CountsStunts()) {
+                    const auto held = std::make_unique<CudaRaceState>();
+                    const CudaRaceState &encoded = *held;
+                    if (EncodeCudaRaceState(branch_->race, held.get()) != CudaStateConversionResult::Success)
+                        return fail("Stunts branch score could not be encoded");
+                    stuntsBranch_ = std::make_unique<stunts::CandidateSidecar>();
+                    if (!stunts::Resume(*stuntsBranch_, encoded.stunts, encoded.stuntEvents.count,
+                                        branchTickMs + config_.tickDurationMs, config_.tickDurationMs))
+                        return fail("Stunts branch has incompatible score chronology");
+                }
             } else if (!scriptStart_) {
                 recorder_ = SearchRecorder::FromEnvironment(source_.replayName, branchTickMs, nullptr);
             }
@@ -1441,6 +1443,14 @@ private:
     // On a Stunts map the recording's own finish (an input event) ends the count of the points, so also the attempt. The
     // finish time is of the car that crosses the line, as in the exact engines: sooner or later than the recording's.
     bool RecordedFinishEnds() const { return config_.evaluator.kind != CudaSearchEvaluatorKind::FinishTime; }
+
+    // On a Stunts map: whether this search needs the points counted. Counting takes longer than the rest of a tick.
+    bool CountsStunts() const {
+        const auto ticks = source_.timeline.begin() + static_cast<std::ptrdiff_t>(source_.branchCursor);
+        return scriptStart_ != nullptr || ReadsStuntPoints(config_.evaluator, config_.condition) ||
+               (RecordedFinishEnds() && std::any_of(ticks, ticks + static_cast<std::ptrdiff_t>(timelineTickCount_),
+                                                    [](const ReplayControlTick &tick) { return tick.actions.finishRace; }));
+    }
 
     static bool GatesReadWheels(const CudaSearchEvaluatorConfiguration &evaluator) {
         const auto *gates = reinterpret_cast<const experimental::gate_entry::Gate *>(evaluator.customVolumeVertices);

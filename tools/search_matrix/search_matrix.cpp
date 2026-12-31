@@ -581,6 +581,15 @@ std::vector<Kind> Kinds() {
     custom("custom-trigger", [](const Context &) {
         return Scripted(Objective::Min, {I(Op::CarTriggerDistance, Val::Speed, -1.0)}); }, Drive::OneByOneWithChecks);
 
+    // Stunt points that only a program asks for.
+    asks("custom-points", "mid", [](const Context &x, Configuration &c) -> std::string {
+        c.evaluator = Scripted(Objective::Max, {I(Op::StuntPoints), Scalar(Val::Speed), I(Op::Add)});
+        c.condition = Condition({Number(1.0)});
+        return x.map.first.stuntsScore ? "" : "not a stunts map"; }, Drive::OneByOne);
+    asks("condition-points", "mid", [](const Context &x, Configuration &c) -> std::string {
+        c.condition = Condition({I(Op::StuntPoints), Number(-1.0), I(Op::Greater)});
+        return x.map.first.stuntsScore ? "" : "not a stunts map"; }, Drive::OneByOne);
+
     // Conditions.
     const auto rule = [&](std::string name, std::function<PhysicsSandboxCudaConditionProgram(const Context &)> make, bool everyMap = false) {
         add(std::move(name), "mid", [make](const Context &x, Configuration &c) { c.condition = make(x); },
