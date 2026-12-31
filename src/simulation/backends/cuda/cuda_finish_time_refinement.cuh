@@ -22,6 +22,17 @@ struct Refinement {
     bool failed = false;
     bool rejected = false;
     forevervalidator::FinishTimeEstimate estimate{};
+    // What a launch leaves to the next one: the attempt itself (its kept car says from which tick), or the search within the substep that finishes.
+    enum Left : std::uint32_t { Nothing = 0u, Attempt = 1u, Substep = 2u };
+    std::uint32_t left = Nothing;
+    double startNs = 0.0;   // (of that substep)
+    double lower = 0.0;
+    double upper = 0.0;
+};
+
+// Whether a launch has lasted long enough: asked after each of the search's tries, 24 of them for a tick of 10 ms.
+struct NeverOver {
+    __device__ bool operator()() const { return false; }
 };
 
 // What a search's batch knows of its own finishes while they are measured. An attempt that is certainly after one with a lower number can be neither the
@@ -113,6 +124,7 @@ __device__ inline physics::Status ProbeFinishSubstep(
     return physics::Status::Success;
 }
 
+// The search for the finish within the substep that begins with preSubstep: goes on from what output knows (lower, upper).
 template <
         bool TrackCollisionDiagnostics = true,
         bool ReuseWheelPassInvariants = false,
@@ -122,38 +134,32 @@ template <
         bool WarpCoherentAcceleration = false,
         typename Scratch,
         typename Scripts = const race_scripts::NoRaceScripts,
-        typename Earlier = NoEarlierFinishes>
-__device__ inline bool RefineTransition(
+        typename Earlier = NoEarlierFinishes,
+        typename Over = NeverOver>
+__device__ inline void RefineSubstep(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         const CudaCandidatePhysicsState &preSubstep,
         CudaCandidatePhysicsState &probe,   // (for the tries: nothing of it is read)
-        float fullDt,
-        double substepStartNs,
         Scratch &scratch,
-        forevervalidator::FinishTimeEstimate *estimate,
+        Refinement &output,
         std::uint64_t targetResolutionNs = 1u,
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
-        bool *rejected = nullptr,
         Scripts &scripts = race_scripts::NoRaceScripts{},
-        const Earlier &earlier = Earlier{}) {
-    double lower = substepStartNs;
-    double upper =
-            lower + static_cast<double>(fullDt) * 1000000000.0;
-    const auto reject = [&]() {
-        if (rejected != nullptr) {
-            *rejected = true;
-        }
-        return true;
-    };
+        const Earlier &earlier = Earlier{},
+        const Over &over = Over{}) {
+    const double substepStartNs = output.startNs;
+    double lower = output.lower;
+    double upper = output.upper;
+    output.left = Refinement::Nothing;
     const auto late = [&]() {
         return lower >= static_cast<double>(incumbentUpperNs) || lower >= static_cast<double>(earlier.Bound());
     };
     if (late()) {
-        return reject();
+        output.rejected = true;
+        return;
     }
-    earlier.Finishes(static_cast<std::uint64_t>(ceil(upper)));
     for (;;) {
         const std::uint64_t intervalLower =
                 static_cast<std::uint64_t>(floor(lower));
@@ -181,7 +187,8 @@ __device__ inline bool RefineTransition(
         if (!(partialDt > 0.0f)) {
             lower = static_cast<double>(candidateNs);
             if (late()) {
-                return reject();
+                output.rejected = true;
+                return;
             }
             continue;
         }
@@ -201,7 +208,8 @@ __device__ inline bool RefineTransition(
                         scene, configuration, probe,
                         partialDt, scratch, scripts);
         if (status != physics::Status::Success) {
-            return false;
+            output.failed = true;
+            return;
         }
         if (probe.race.progress.raceCompleted) {
             upper = static_cast<double>(candidateNs);
@@ -210,21 +218,30 @@ __device__ inline bool RefineTransition(
             lower = static_cast<double>(candidateNs);
         }
         if (late()) {
-            return reject();
+            output.rejected = true;
+            return;
+        }
+        if (over()) {
+            output.lower = lower;
+            output.upper = upper;
+            output.left = Refinement::Substep;
+            return;
         }
     }
     // (at the very time it can still win with fewer inputs)
     if (upper > static_cast<double>(incumbentUpperNs)) {
-        return reject();
+        output.rejected = true;
+        return;
     }
-    estimate->lowerBoundNs =
+    output.estimate.lowerBoundNs =
             static_cast<std::uint64_t>(floor(lower));
-    estimate->upperBoundNs =
+    output.estimate.upperBoundNs =
             static_cast<std::uint64_t>(ceil(upper));
-    estimate->estimatedNs = estimate->upperBoundNs;
-    return estimate->lowerBoundNs < estimate->upperBoundNs &&
-           estimate->upperBoundNs - estimate->lowerBoundNs <=
-                   targetResolutionNs;
+    output.estimate.estimatedNs = output.estimate.upperBoundNs;
+    output.present = output.estimate.lowerBoundNs < output.estimate.upperBoundNs &&
+                     output.estimate.upperBoundNs - output.estimate.lowerBoundNs <=
+                             targetResolutionNs;
+    output.failed = !output.present;
 }
 
 // ReplayFinishTimeAtTickStart: for a finish that no substep passed.
@@ -250,7 +267,8 @@ template <
         bool WarpCoherentAcceleration = false,
         typename Scratch,
         typename Scripts = const race_scripts::NoRaceScripts,
-        typename Earlier = NoEarlierFinishes>
+        typename Earlier = NoEarlierFinishes,
+        typename Over = NeverOver>
 __device__ inline physics::Status StepAndRefine(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -263,7 +281,8 @@ __device__ inline physics::Status StepAndRefine(
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
         Scripts &scripts = race_scripts::NoRaceScripts{},
-        const Earlier &earlier = Earlier{}) {
+        const Earlier &earlier = Earlier{},
+        const Over &over = Over{}) {
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
@@ -338,11 +357,17 @@ __device__ inline physics::Status StepAndRefine(
             }
             if (!wasFinished &&
                 candidate.race.progress.raceCompleted) {
-                const double substepStartNs =
+                output.startNs =
                         static_cast<double>(tickStartNs) +
                         elapsed * 1000000000.0;
-                bool rejected = false;
-                output.present = RefineTransition<
+                output.lower = output.startNs;
+                output.upper =
+                        output.lower + static_cast<double>(substepDt) * 1000000000.0;
+                if (!(output.lower >= static_cast<double>(incumbentUpperNs) ||
+                      output.lower >= static_cast<double>(earlier.Bound()))) {
+                    earlier.Finishes(static_cast<std::uint64_t>(ceil(output.upper)));
+                }
+                RefineSubstep<
                         TrackCollisionDiagnostics,
                         ReuseWheelPassInvariants,
                         TrustedInputs,
@@ -352,12 +377,8 @@ __device__ inline physics::Status StepAndRefine(
                         // (the car goes no further: its place is free, and a
                         // third state would be 4 KB more of every stack)
                         scene, configuration, preSubstep, candidate,
-                        substepDt, substepStartNs, scratch,
-                        &output.estimate, targetResolutionNs,
-                        incumbentUpperNs,
-                        &rejected, scripts, earlier);
-                output.rejected = rejected;
-                output.failed = !output.present && !output.rejected;
+                        scratch, output, targetResolutionNs,
+                        incumbentUpperNs, scripts, earlier, over);
                 if constexpr (Scripts::Runs) scripts.candidate = &candidate;
                 return status;
             }
