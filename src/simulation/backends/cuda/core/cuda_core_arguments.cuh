@@ -188,6 +188,7 @@ struct CoreArguments {
     std::uint32_t moverCount, moverTicks;
     std::uint32_t moverFirstMs, moverStepMs, moverRows;
     float moverReach;
+    bool distancesLater;   // (DistancesLater)
 };
 __device__ __forceinline__ bool HasForks(const CoreArguments &a) { return FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 && a.forks != nullptr; }
 static_assert(sizeof(CoreArguments) <= 4096u);

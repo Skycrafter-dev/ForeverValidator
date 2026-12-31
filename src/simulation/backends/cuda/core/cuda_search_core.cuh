@@ -247,6 +247,7 @@ struct CoreLook {
     const DistanceCheckObserver &observer;
     CudaCandidatePhysicsState &judged;
     const Car &car;
+    DistancesLater *later;   // (null: all checks are measured at once)
     __device__ __forceinline__ void Place(const CudaCandidatePhysicsState &state) const {
         judged.body.current.position = state.body.current.position;
         judged.body.current.linearSpeed = state.body.current.linearSpeed;
@@ -258,7 +259,7 @@ struct CoreLook {
         judged.body.current.rotation = state.body.current.rotation;
 #pragma unroll
         for (std::uint32_t w = 0u; w < 4u; ++w) judged.vehicle.wheels.values[w].currentPose.translation.y = state.vehicle.wheels.values[w].currentPose.translation.y;
-        observer(judged);
+        if (later != nullptr) observer.Look(judged, *later); else observer(judged);
     }
 };
 
@@ -712,6 +713,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     double checkDistance = 1e300;
     std::uint32_t checks = 0u;
     DistanceCheckObserver observer;
+    const bool looksLater = !CoreScripted && !CoreClips && a.distancesLater;
+    DistancesLater later;
     std::uint32_t windowsMet = 0u;   // (the wide core's: the conditions' windows met so far)
     [[maybe_unused]] CheckpointProgressBefore progressBefore{};   // (with scripts, which may take checkpoints too: before the tick)
     double previousValues[CoreRich ? CudaSearchMaximumPreviousValues : 1u];
@@ -731,8 +734,25 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         cuda::core::SaveScripts(scriptsAtHand);
 #endif
     };
+    // The nearest check of the ticks so far, for which nobody had to know how near it was, becomes the attempt's best. Before anything of the car's race changes.
+    const auto settle = [&]() {
+        if (!later.kept.there) return;
+        const double distance = observer.Settle(judged, later.kept);
+        bool reported = false;
+        DeviceSample sample = EvaluateState(*a.evaluator, judged, judged.body.current.position, judged.body.current.position, static_cast<double>(later.kept.timeMs - a.tickDurationMs),
+                                            static_cast<double>(later.kept.timeMs), 0u, &reported, &distance);
+        sample.candidateId = a.firstCandidateId + slot;
+        sample.candidateSlot = slot;
+        sample.evaluationTick = later.kept.evaluationTick;
+        sample.eventCount = eventCount;
+        sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + later.kept.evaluationTick;
+        sample.mutation = true;
+        if (StrictlyBetter(sample, localBest, maximize)) localBest = sample;
+        later.kept.there = false;
+    };
     // The attempt's run is over: what it found counts if it has met its conditions.
     const auto finishes = [&]() {
+        if (looksLater) settle();
         if (CoreRich && windowCount != 0u && !ConditionWindowsMet(*a.evaluator, windowsMet)) ends(DeviceSample{}); else ends(localBest);
     };
     std::uint32_t forkAt = UINT32_MAX;   // where it leaves its record to another attempt
@@ -742,6 +762,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool movers = CoreRich && !CoreScripted && a.moverCount != 0u;
     std::uint32_t pauses = 0u;          // (or one that waits for a later launch: CoreWaited, CoreRefused)
     const auto save = [&]() {
+        if (looksLater) settle();
         constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
         std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
         made += tickIndex - firstTick;
@@ -806,6 +827,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     const auto load = [&]([[maybe_unused]] bool again = false) {   // (again: some ticks were made after the record was written, which do not count)
         tickIndex = firstTick = its[1];
+        later.kept.there = later.here.there = false;
         {
             CudaSearchInputEvent event{}; std::uint32_t index = 0u, bits = 0u;
             MoveCoreRest<false>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
@@ -977,6 +999,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     checks = 0u;
                     checkDistance = 1e300;
                     car.looks = 0u;
+                    later.here.there = false;
                     if (car.judging && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
                         car.looks = 1u;
                         observer = {a.evaluator, car.Own(configuration), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
@@ -998,7 +1021,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         ++said[0]; said[1] += __popc(__ballot_sync(Everyone, car.goes != 0u)); said[2] += __popc(__ballot_sync(Everyone, car.has != 0u)); said[3] += between ? 1u : 0u;
 #endif
         nearlist::Arrive(near, steps);
-        const CoreLook<decltype(car)> look{observer, judged, car};
+        const CoreLook<decltype(car)> look{observer, judged, car, looksLater ? &later : nullptr};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         bool gone = car.goes && !car.has;
         if constexpr (CoreRich && !CoreScripted) if (movers && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
@@ -1034,6 +1057,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
             bool reached = false;   // (the target's checkpoint)
             if (car.triggers.Took()) {   // (rare)
+                if (looksLater) {
+                    if (later.here.there) checkDistance = fmin(checkDistance, observer.Settle(judged, later.here));
+                    later.here.there = false;
+                    settle();
+                }
                 car.raceCompleted = car.triggers.Race().progress.raceCompleted;
                 if (kind == CudaSearchEvaluatorKind::Distance) {
                     // (such a tick is measured at its end, as in the present kernel)
@@ -1133,7 +1161,13 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 if (kind == CudaSearchEvaluatorKind::CheckpointEvent || StrictlyBetter(sample, localBest, maximize)) localBest = sample;
                 if (stays) car.targetDone = true; else ends(localBest);
             } else if (publicTime >= a.evaluationStartTimeMs) {
-                if (car.judging) {
+                if (looksLater && car.judging && later.here.there) {   // (better than all before it)
+                    later.kept = later.here;
+                    later.kept.evaluationTick = evaluationIndex;
+                    later.kept.timeMs = publicTime;
+                } else if (looksLater && car.judging && checks != 0u && !(checkDistance < 1e300)) {   // (no better)
+                } else if (car.judging) {
+                    if (looksLater) { if (later.kept.known || checks == 0u) settle(); else later.kept.there = false; }
                     look.Place(state);
                     bool reported = car.evaluatorReported != 0u;
                     DeviceSample sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),
