@@ -4820,7 +4820,9 @@ __device__ __noinline__ DistanceBetween DistanceRoughlyAtCheck(
     namespace metric = ::forevervalidator::experimental::car_trigger_distance;
     constexpr float Less = 1.0f - 1e-5f;
     constexpr float More = 1.0f + 1e-5f;
-    constexpr DistanceBetween Unknown{-INFINITY, INFINITY};
+    // (not INFINITY: MSVC spells it as a double too large for a float, which no constant may be)
+    constexpr float Endless = std::numeric_limits<float>::infinity();
+    constexpr DistanceBetween Unknown{-Endless, Endless};
     const CudaVehicleCollisionShape *shapes =
             cuda::tuning::Section<CudaVehicleCollisionShape>(
                     configuration, configuration->collisionShapes);
@@ -7953,6 +7955,11 @@ __global__ void FinalizeSearchBatchKernel(
 }  // namespace
 
 #if defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS)
+
+namespace {
+// (this file makes no sessions, and nothing is kept for one)
+bool GiveUpIdleMemory() { return false; }
+}  // namespace
 
 const void *CudaScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
     constexpr auto Handling = CudaHandlingSpecialization::Generic;
