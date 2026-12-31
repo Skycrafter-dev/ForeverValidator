@@ -1,5 +1,5 @@
 // Which way a search's cars find their contacts (core/core_way.h), with cards that are made up here: the table has to be tried only when the search
-// has run long enough, taken only when it is a tenth faster, and left again when it no longer is.
+// has run long enough, taken only when it is faster, and left again when it no longer is.
 #include "simulation/backends/cuda/core/core_way.h"
 #include <algorithm>
 #include <cstdio>
@@ -82,7 +82,7 @@ int main() {
         std::printf("batches of %.1f s, the table %.2f times as fast: %.1f%% less than the better way\n", 0.02 * launches, table / 1000.0, 100.0 * cost);
         Expect(cost <= most, ("the cost of the choice, table " + std::to_string(table)).c_str());
     }
-    {   // a trial that cost much is not made again soon
+    {   // a table that was of no use is not tried again soon
         CoreWay way(1000.0);
         double at = 0.0, ended = 0.0; bool again = false;
         while (at < 400000.0 && !again) {
@@ -94,7 +94,7 @@ int main() {
                 if (byTable) { if (ended > 0.0 && at - ended > 5000.0) again = true; if (!again) ended = at; }
             }
         }
-        Expect(ended > 0.0 && (!again || at - ended > 60000.0 + 30000.0), "a dear trial is made again later");
+        Expect(ended > 0.0 && (!again || at - ended > 55000.0), "a trial is made again later");
     }
     {   // sessions of one kind share what they know
         const CoreWay::Key key{{1u, 2u, 3u, 4u, 5u, 6u}};

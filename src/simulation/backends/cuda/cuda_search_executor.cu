@@ -11001,7 +11001,11 @@ struct CudaSearchExecutor::Impl {
                     std::fprintf(stderr, "\n");
                 }
 #if FOREVERVALIDATOR_CORE_MAP
-                if (coreWay != nullptr) std::fprintf(stderr, "the way to the contacts: %s, at the last decision the table was %.2f times as fast\n", coreWay->Name(), coreWay->Gain());
+                if (coreWay != nullptr) {
+                    std::fprintf(stderr, "the way to the contacts: %s, at the last decision the table was %.2f times as fast (round by round", coreWay->Name(), coreWay->Gain());
+                    for (const double one : coreWay->Trial()) std::fprintf(stderr, " %.2f", one);
+                    std::fprintf(stderr, ")\n");
+                }
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
                     std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card, the longest filling %.1f ms), made anew %u times%s\n",
