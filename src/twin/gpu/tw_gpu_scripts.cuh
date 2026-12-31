@@ -10,9 +10,21 @@
 #include "tw_race.h"
 #include "tw_state.h"
 
+// 1: a lane keeps its car and its scripts' memory in the thread's own memory, which the cards interleave: one line holds a word of
+// every lane of a warp, where each lane's own place in the card's memory (0) is a line for each of them.
+#ifndef TW_GPU_SCRIPTS_AT_HAND
+#if defined(__HIPCC__)
+#define TW_GPU_SCRIPTS_AT_HAND 0   // (scratch sizes: tw_gpu_session.cu ScratchSizeSafe)
+#else
+#define TW_GPU_SCRIPTS_AT_HAND 1
+#endif
+#endif
+
 namespace tw::gpu::dev {
 
 struct DevPacks;
+
+constexpr std::size_t kScriptLaneRoom = 20u * 1024u;
 
 // What a lane's car has that TwinState has not, for the judge, after a tick.
 struct ScriptedCar {
@@ -40,6 +52,9 @@ __device__ bool TouchesFinish(const ScriptRun &run, std::uint32_t lane, model::T
 // TwinStages::TickEnd. finishedInStep: a substep of the tick completed the race.
 __device__ void EndScriptTick(const ScriptRun &run, std::uint32_t lane, model::TwinState &s, const model::RespTick &tick, race::TwRaceEvents &ev,
                               bool finishedInStep);
+// A lane between two launches of a batch (LaneRows::slice): its car to the card's memory, and from there.
+__device__ void SaveScripts(const ScriptRun &run, std::uint32_t lane);
+__device__ void LoadScripts(const ScriptRun &run, std::uint32_t lane, const DevPacks &packs);
 __device__ ScriptedCar CarOfScripts(const ScriptRun &run, std::uint32_t lane);
 
 }  // namespace tw::gpu::dev

@@ -144,7 +144,7 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
             !DetectNear(P.w, P.w.car, pos, Rpost, absorb, vel, *kept, contacts))
             DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
     } else if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for a car with spheres and its measurements (stats, repeat)
-        if (P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1)
+        if (P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1 && P.w.slots == nullptr)
             Detect(P.w, s.pos, Rpost, s.absorb, contacts);
         else
             DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);

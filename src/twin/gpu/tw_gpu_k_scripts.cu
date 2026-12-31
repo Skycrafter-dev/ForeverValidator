@@ -21,37 +21,101 @@ struct ScriptsG {
     std::uint32_t startWordCount;
     collide::CarShapes shapes;                     // the car's before any script
     const scripts::CudaControlTick *ticks;             // the session's timeline
+    const model::CarForceConsts *numbers;          // the car's at the start, but for the last member (kCarNumbersBytes)
 };
 
 namespace dev {
 namespace {
 
-// A lane's car. The scripts' words follow it.
+// A lane's car. In the thread's own memory (ScriptRun::mine) or first in the lane's place of ScriptRun::lanes, where it is
+// otherwise between two launches. There the car's own numbers follow it, and the scripts' words these.
 struct alignas(64) ScriptLane {
+    static constexpr std::uint32_t kStackWords = 1024u, kMemoryWords = 1024u;   // of scripts that have them at hand (AtHand)
     scripts::Run run;
     scripts::ScriptCar car;
     race::TwRaceMap race;            // of the car's own: TwinState::placedRot
     model::TwinRaceClips clips;
     CarShapesG shapes;
-    DevPacks packs;
     model::TwinState afterStep;
     std::uint32_t respawnsAfterStep;
     std::uint32_t completed;         // the race, as the tick began
-    alignas(16) unsigned char numbers[(scripts::kCarNumbersBytes + 15u) / 16u * 16u];   // CarForceConsts but for its last member
-
-    __device__ model::CarForceConsts &Car() { return *reinterpret_cast<model::CarForceConsts *>(numbers); }
-    __device__ std::uint32_t *Words() { return reinterpret_cast<std::uint32_t *>(this + 1); }
+    std::uint32_t ownNumbers;        // the car's numbers are not those of the start any more
+    const model::CarForceConsts *numbers;   // where they are
+    const DevPacks *packs;           // the kernel's
+#if TW_GPU_SCRIPTS_AT_HAND
+    std::uint32_t memory[scripts::CudaRaceScriptPlaces::Memory + kMemoryWords];
+    std::uint32_t stack[kStackWords];   // (nothing of it lasts from one event to the next)
+#endif
 };
+#if TW_GPU_SCRIPTS_AT_HAND
+static_assert(sizeof(ScriptLane) <= kScriptLaneRoom, "kScriptLaneRoom");
+constexpr std::size_t kSavedBytes = offsetof(ScriptLane, stack);
+#endif
+constexpr std::size_t kNumbersRoom = (scripts::kCarNumbersBytes + 63u) / 64u * 64u;
 
+__device__ __forceinline__ unsigned char *PlaceOf(const ScriptRun &run, std::uint32_t lane) { return run.lanes + static_cast<std::size_t>(lane) * run.laneBytes; }
 __device__ __forceinline__ ScriptLane &LaneOf(const ScriptRun &run, std::uint32_t lane) {
-    return *reinterpret_cast<ScriptLane *>(run.lanes + static_cast<std::size_t>(lane) * run.laneBytes);
+    return *reinterpret_cast<ScriptLane *>(run.mine != nullptr ? static_cast<unsigned char *>(run.mine) : PlaceOf(run, lane));
+}
+__device__ __forceinline__ model::CarForceConsts &NumbersOf(const ScriptRun &run, std::uint32_t lane) {
+    return *reinterpret_cast<model::CarForceConsts *>(PlaceOf(run, lane) + sizeof(ScriptLane));
+}
+__device__ __forceinline__ std::uint32_t *WordsOf(const ScriptRun &run, std::uint32_t lane) {
+    return reinterpret_cast<std::uint32_t *>(PlaceOf(run, lane) + sizeof(ScriptLane) + kNumbersRoom);
+}
+__device__ __forceinline__ const CarShapesG &ShapesIn(const scripts::ScriptMap &map, const ScriptLane &l) {
+    return map.changesShapes != 0u ? l.shapes : l.packs->w.car;
 }
 
-// The car's numbers as the scripts have left them.
-__device__ __noinline__ void MakeNumbers(const scripts::ScriptMap &map, ScriptLane &l) {
-    scripts::MakeCar(map, l.run, l.car, l.Car());
-    if (map.changesShapes != 0u) ShapesOf(l.car.shapes, l.shapes);
+__device__ __forceinline__ void CopyQuads(void *to, const void *from, std::size_t bytes) {
+    uint4 *const d = static_cast<uint4 *>(to);
+    const uint4 *const s = static_cast<const uint4 *>(from);
+    const std::uint32_t n = static_cast<std::uint32_t>((bytes + 15u) / 16u);
+#pragma unroll 8
+    for (std::uint32_t i = 0u; i < n; ++i) d[i] = s[i];
 }
+
+// What in the lane points into it, or to what the launch has.
+__device__ void Attach(const ScriptRun &run, std::uint32_t lane, const DevPacks &packs, ScriptLane &l) {
+    const scripts::ScriptMap &map = run.map->map;
+    l.packs = &packs;
+    l.numbers = l.ownNumbers != 0u ? &NumbersOf(run, lane) : run.map->numbers;
+    l.clips.cars = l.numbers;
+    l.race.spawns = &l.car.place;
+    l.run.candidate = &l.car.state;
+#if TW_GPU_SCRIPTS_AT_HAND
+    if (map.places.memoryWords <= ScriptLane::kMemoryWords) {
+        l.run.state = reinterpret_cast<decltype(l.run.state)>(l.memory);
+        l.run.memory = l.memory + scripts::CudaRaceScriptPlaces::Memory;
+    }
+    if (map.places.stackWords <= ScriptLane::kStackWords) l.run.stack = l.stack;
+#else
+    (void)map;
+#endif
+}
+
+// The car's numbers as the scripts have left them: a copy of its own once they are not the start's.
+struct LaneNumbers {
+    const ScriptRun &run;
+    std::uint32_t lane;
+    ScriptLane &l;
+
+    __device__ const model::CarForceConsts &Now() const { return *l.numbers; }
+    __device__ __noinline__ void Make(const scripts::ScriptMap &map, const scripts::Run &, scripts::ScriptCar &) {
+        if (scripts::Made(map, l.run, l.car, *l.numbers)) {
+            l.car.changed = 0u;
+            return;
+        }
+        model::CarForceConsts &own = NumbersOf(run, lane);
+        if (l.ownNumbers == 0u) {
+            CopyQuads(&own, l.numbers, scripts::kCarNumbersBytes);
+            l.ownNumbers = 1u;
+            l.numbers = l.clips.cars = &own;
+        }
+        scripts::MakeCar(map, l.run, l.car, own);
+        if (map.changesShapes != 0u) ShapesOf(l.car.shapes, l.shapes);
+    }
+};
 
 struct Places {
     static constexpr bool kChanges = true;
@@ -97,15 +161,15 @@ __device__ __noinline__ bool DetectPlaced(const DevWorld &w, const scripts::Scri
 }
 
 __device__ void DetectNow(const scripts::ScriptMap &map, const ScriptLane &l, const model::TwinState &s, const model::M3 &R, GpuContacts &out) {
-    const DevWorld &w = l.packs.w;
-    const CarShapesG &shapes = l.packs.shapes != nullptr ? *l.packs.shapes : w.car;
+    const DevWorld &w = l.packs->w;
+    const CarShapesG &shapes = ShapesIn(map, l);
     const bool placed = l.clips.blocks != nullptr && map.configuration->scripts.changesBlocks != 0u;
     if (placed) {
         if (DetectPlaced(w, map, l, shapes, s, R, false, out)) return;
     } else if (l.clips.blocks != nullptr && DetectMoving(w, *l.clips.blocks, shapes, s, R, out)) {
         return;
     }
-    if (l.packs.shapes != nullptr) DetectSized(w, shapes, s.pos, R, s.absorb, out);
+    if (map.changesShapes != 0u) DetectSized(w, shapes, s.pos, R, s.absorb, out);
     else DetectAt(w, s.pos, R, s.absorb, out);
     if (!placed) return;
     // A block that a script took away is still in the package: MovingCollision::TouchesGone.
@@ -121,7 +185,7 @@ __device__ void MoveCar(const ScriptRun &run, ScriptLane &l, model::TwinState &s
                         GpuContacts &contacts, std::uint32_t *lost) {
     const scripts::ScriptMap &map = run.map->map;
     model::CarForceOut f;
-    ForcesIntegrateOf(l.Car(), map.cars[l.run.setup].fakeTextureRed, l.packs.water, l.race, s, in, h, f);
+    ForcesIntegrateOf(*l.numbers, map.cars[l.run.setup].fakeTextureRed, l.packs->water, l.race, s, in, h, f);
     scripts::Shift(l.car.state.body.current.linearCorrectionSpeed, h, s);
     std::memcpy(&Rw, f.poseRot, sizeof Rw);
     R = race::TwBodyRot(l.race, s);
@@ -142,27 +206,35 @@ __device__ void BeginScripts(const ScriptRun &run, std::uint32_t lane, const Dev
     l.car.takenSetup = scripts::kNothing;
     l.car.shapes = g.shapes;
     l.race = *packs.race;
-    l.race.spawns = &l.car.place;
     l.race.spawnCount = 1u;
     l.clips = *packs.clips;
-    l.clips.cars = &l.Car();
     l.clips.carCount = 1u;
     l.clips.models = nullptr;
-    l.clips.shapes = nullptr;   // (packs.shapes)
+    l.clips.shapes = nullptr;   // (ShapesIn)
     l.clips.scales = nullptr;   // (ScriptedCar::scale)
     l.clips.magnets = 0u;
-    l.packs = packs;
-    l.packs.k = &l.Car();
-    l.packs.race = &l.race;
-    l.packs.clips = &l.clips;
-    l.packs.shapes = map.changesShapes != 0u ? &l.shapes : nullptr;
-    std::uint32_t *const words = l.Words();
+    l.run = scripts::exact::race_scripts::Open(l.car.state, map.configuration, map.scene, map.places, WordsOf(run, lane));
+    l.ownNumbers = 1u;
+    Attach(run, lane, packs, l);
+    std::uint32_t *const words = reinterpret_cast<std::uint32_t *>(l.run.state);   // (the memory is behind the state)
     for (std::uint32_t i = 0u; i < g.startWordCount; ++i) words[i] = g.startWords[i];
-    l.run = scripts::exact::race_scripts::Open(l.car.state, map.configuration, map.scene, map.places, words);
     scripts::exact::race_scripts::Restore(l.run);
-    MakeNumbers(map, l);
+    // The numbers from the setup's; those of the start, which every lane reads, if they are the same.
+    model::CarForceConsts &own = NumbersOf(run, lane);
+    scripts::MakeCar(map, l.run, l.car, own);
+    if (map.changesShapes != 0u) ShapesOf(l.car.shapes, l.shapes);
+    {
+        const std::uint32_t *const mine = reinterpret_cast<const std::uint32_t *>(&own), *const start = reinterpret_cast<const std::uint32_t *>(g.numbers);
+        std::uint32_t differs = 0u;
+#pragma unroll 8
+        for (std::uint32_t i = 0u; i < scripts::kCarNumbersBytes / 4u; ++i) differs |= mine[i] ^ start[i];
+        if (differs == 0u) {
+            l.ownNumbers = 0u;
+            l.numbers = l.clips.cars = g.numbers;
+        }
+    }
     s = model::TwinState{};
-    scripts::GiveState(l.car, l.Car(), s);
+    scripts::GiveState(l.car, *l.numbers, s);
     s.tickMs = l.car.state.world.tickTimeMs;
     s.raceClips.raceStarted = l.car.state.raceClips.raceStarted;
     s.acceptedEvents = static_cast<std::uint16_t>(l.car.state.race.progress.totalCheckpointEventCount);
@@ -187,8 +259,7 @@ __device__ void BeginScriptTick(const ScriptRun &run, std::uint32_t lane, std::u
         list[i].value = input.value;
     }
     heard.count = count;
-    ev.respawned = scripts::BeforePhysics(g.map, l.run, l.car, l.Car(), now, heard, s, ev);
-    if (g.map.changesShapes != 0u) ShapesOf(l.car.shapes, l.shapes);
+    ev.respawned = scripts::BeforePhysics(g.map, l.run, l.car, LaneNumbers{run, lane, l}, now, heard, s, ev);
     scripts::GiveInputs(l.car, s.tickMs, in);
     if (l.clips.blocks == nullptr || l.clips.blocks->triggerSurfaceCount == 0u) return;
     // (as MeetMovingTriggers, which would tell Twin's own race)
@@ -196,7 +267,7 @@ __device__ void BeginScriptTick(const ScriptRun &run, std::uint32_t lane, std::u
     moving::Shape car[8];
     moving::Near near[kNear];
     const Places places{l.run, g.map};
-    const CarShapesG &shapes = l.packs.shapes != nullptr ? *l.packs.shapes : l.packs.w.car;
+    const CarShapesG &shapes = ShapesIn(g.map, l);
     const int found = FindNear(*l.clips.blocks, shapes, s, race::TwBodyRot(l.race, s), true, car, near, lost, places);
     std::uint32_t triggers[kNear];
     int hits = 0;
@@ -204,7 +275,7 @@ __device__ void BeginScriptTick(const ScriptRun &run, std::uint32_t lane, std::u
         if (hits < kNear) triggers[hits++] = trigger;
         else ++*lost;
     });
-    for (int i = 0; i < hits; ++i) scripts::MeetTrigger(g.map, l.run, l.car, l.Car(), triggers[i], s, ev);
+    for (int i = 0; i < hits; ++i) scripts::MeetTrigger(g.map, l.run, l.car, *l.numbers, triggers[i], s, ev);
 }
 
 __device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::TwinState &s, model::CarTickIn &in, float h, bool askFinish,
@@ -212,7 +283,7 @@ __device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::T
     const scripts::ScriptMap &map = run.map->map;
     ScriptLane &l = LaneOf(run, lane);
     if (l.car.changed != 0u) {
-        MakeNumbers(map, l);
+        LaneNumbers{run, lane, l}.Make(map, l.run, l.car);
         scripts::GiveFeedback(l.car, in);
     }
     model::M3 Rw, R;
@@ -229,10 +300,10 @@ __device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::T
     l.car.state.body.current.linearCorrectionSpeed = {};
     model::RespOut out;
     if (all) {
-        scripts::RespondToAll(map, l.run, l.car, l.Car(), Rw, contacts.c, contacts.n, s, ev, tick, out);
+        scripts::RespondToAll(map, l.run, l.car, *l.numbers, Rw, contacts.c, contacts.n, s, ev, tick, out);
         return true;
     }
-    Respond(l.Car(), s, R, Rw, contacts.c, contacts.n, tick, out);
+    Respond(*l.numbers, s, R, Rw, contacts.c, contacts.n, tick, out);
     for (std::uint32_t i = 0u; i < out.triggerCount; ++i) {
         const race::TwTriggerHit hit = HitOf(contacts.c[out.trigger[i]]);
         race::TwRaceOnTriggerHits(l.race, s, &hit, 1u, ev);
@@ -259,14 +330,29 @@ __device__ void EndScriptTick(const ScriptRun &run, std::uint32_t lane, model::T
     const ScriptsG &g = *run.map;
     ScriptLane &l = LaneOf(run, lane);
     l.afterStep = s;
-    l.respawnsAfterStep = scripts::AfterPhysics(l.run, l.car, l.Car(), tick, s);
-    scripts::GiveState(l.car, l.Car(), s);
+    l.respawnsAfterStep = scripts::AfterPhysics(l.run, l.car, *l.numbers, tick, s);
+    scripts::GiveState(l.car, *l.numbers, s);
     auto &c = l.car.state;
     const bool finished = c.race.progress.raceCompleted && l.completed == 0u;
     ev.raceCompleted = finished ? 1u : 0u;
     if (finished && !finishedInStep) race::TwStoreFinish(s, static_cast<std::uint64_t>(s.tickMs) * 1000000u - 1u);   // (ReplayFinishTimeAtTickStart)
     if (g.map.configuration->blockClock != scripts::CudaBlockClock::Still) scripts::exact::race_clips::MoveBlocks(g.map.configuration, c.raceClips, s.tickMs);
     if (l.clips.blocks != nullptr) s.raceClips.blockTicks = model::BlockTicksOf(*l.clips.blocks, c.raceClips.blockClockMs);
+}
+
+__device__ void SaveScripts(const ScriptRun &run, std::uint32_t lane) {
+#if TW_GPU_SCRIPTS_AT_HAND
+    CopyQuads(PlaceOf(run, lane), run.mine, kSavedBytes);
+#else
+    (void)run;
+    (void)lane;
+#endif
+}
+__device__ void LoadScripts(const ScriptRun &run, std::uint32_t lane, const DevPacks &packs) {
+#if TW_GPU_SCRIPTS_AT_HAND
+    CopyQuads(run.mine, PlaceOf(run, lane), kSavedBytes);
+#endif
+    Attach(run, lane, packs, LaneOf(run, lane));
 }
 
 __device__ ScriptedCar CarOfScripts(const ScriptRun &run, std::uint32_t lane) {
@@ -282,7 +368,7 @@ __device__ ScriptedCar CarOfScripts(const ScriptRun &run, std::uint32_t lane) {
 struct ScriptPacks::Dev {
     DevBuffer configuration, scene, cars, actorOfTrigger, firstSurface;
     struct Start {
-        DevBuffer car, words, ticks, map;
+        DevBuffer car, words, ticks, numbers, map;
     };
     Start starts[2];   // every SetStart's alternately
     int now = 0;
@@ -307,7 +393,7 @@ bool ScriptPacks::Upload(const HostScripts &host, std::string *error) {
     map.cars = static_cast<const model::CarForceConsts *>(d->cars.ptr);
     map.actorOfTrigger = static_cast<const std::uint32_t *>(d->actorOfTrigger.ptr);
     map.firstSurface = static_cast<const std::uint32_t *>(d->firstSurface.ptr);
-    d->laneBytes = sizeof(dev::ScriptLane) + (map.places.words * std::size_t{4u} + 63u) / 64u * 64u;
+    d->laneBytes = sizeof(dev::ScriptLane) + dev::kNumbersRoom + (map.places.words * std::size_t{4u} + 63u) / 64u * 64u;
     dev_ = std::move(d);
     return SetStart(host, error);
 }
@@ -315,13 +401,15 @@ bool ScriptPacks::Upload(const HostScripts &host, std::string *error) {
 bool ScriptPacks::SetStart(const HostScripts &host, std::string *error) {
     Dev &d = *dev_;
     if (host.wordCount > d.map.places.stack) return *error = "twin gpu: the scripts' state at the start is too long", false;
+    if (host.numbers.size() != scripts::kCarNumbersBytes) return *error = "twin gpu: the car's numbers at the scripts' start are missing", false;
     // into the buffers that no batch in flight reads, as SearchEngine::SetStarts
     Dev::Start &to = d.starts[1 - d.now];
     if (!to.car.Put(host.car, sizeof(scripts::CudaCandidatePhysicsState), error) || !to.words.Put(host.words, sizeof(std::uint32_t) * host.wordCount, error) ||
-        !to.ticks.Put(host.ticks, sizeof(scripts::CudaControlTick) * host.tickCount, error))
+        !to.numbers.Put(host.numbers.data(), host.numbers.size(), error) || !to.ticks.Put(host.ticks, sizeof(scripts::CudaControlTick) * host.tickCount, error))
         return false;
     const ScriptsG g{d.map, static_cast<const scripts::CudaCandidatePhysicsState *>(to.car.ptr), static_cast<const std::uint32_t *>(to.words.ptr),
-                     host.wordCount, *host.shapes, static_cast<const scripts::CudaControlTick *>(to.ticks.ptr)};
+                     host.wordCount, *host.shapes, static_cast<const scripts::CudaControlTick *>(to.ticks.ptr),
+                     static_cast<const model::CarForceConsts *>(to.numbers.ptr)};
     if (!to.map.Put(&g, sizeof g, error) || !Check(cudaStreamSynchronize(nullptr), "scripts H2D", error)) return false;
     d.now = 1 - d.now;
     return true;

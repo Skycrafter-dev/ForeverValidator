@@ -21,77 +21,101 @@ struct DistanceTriangle {   // relative to its trigger's origin
     float n[3], d;          // the plane: unit normal (0: too thin a triangle), offset
     float lo[3], hi[3];
 };
-// Made once per evaluator (BuildDistanceFast), for triggers and shapes that stay as they are.
+struct DistanceTrigger {
+    double origin[3];           // its box's middle
+    float lo[3], hi[3];         // from there
+    float room;                 // the bounds' room for rounding, m
+    std::int32_t slot;          // -1: a finish
+    std::uint32_t first, count; // its triangles, here
+    std::uint32_t trigger;      // the evaluator's
+};
+struct DistanceGroup {   // triggers near each other (TriggerGroups)
+    float lo[3], hi[3], room;
+    std::uint32_t first, count;
+};
+// Made once per evaluator (BuildDistanceFast), for triggers and shapes that stay as they are. The triggers, their groups and
+// their triangles follow it.
 struct DistanceFast {
-    std::uint32_t triggers, shapes, anySlot;
+    std::uint32_t triggers, shapes, anySlot, groups;
     float reach;                                             // no shape reaches farther from the car's place (nor FV's radius)
     float shape[CudaSearchMaximumDistanceShapes][4];         // centre, largest radius
-    double origin[CudaSearchMaximumDistanceTriggers][3];     // the trigger's box's middle
-    float lo[CudaSearchMaximumDistanceTriggers][3], hi[CudaSearchMaximumDistanceTriggers][3];
-    float room[CudaSearchMaximumDistanceTriggers];           // the bounds' room for rounding, m
-    std::int32_t slot[CudaSearchMaximumDistanceTriggers];    // -1: a finish
-    std::uint32_t first[CudaSearchMaximumDistanceTriggers], count[CudaSearchMaximumDistanceTriggers];
-    DistanceTriangle triangles[CudaSearchMaximumDistanceTriangles];
-};
+    std::uint32_t unused;
 
-// False: something this bound was not made for (a trigger that moves, a triangle of two triggers, odd shapes): FV's measurement.
-__host__ inline bool BuildDistanceFast(const CudaSearchEvaluatorConfiguration &e, DistanceFast *out) {
-    DistanceFast &f = *out;
-    std::memset(static_cast<void *>(&f), 0, sizeof f);
+    __host__ __device__ const DistanceTrigger *Triggers() const { return reinterpret_cast<const DistanceTrigger *>(this + 1); }
+    __host__ __device__ const DistanceGroup *Groups() const { return reinterpret_cast<const DistanceGroup *>(Triggers() + triggers); }
+    __host__ __device__ const DistanceTriangle *Triangles() const {
+        return reinterpret_cast<const DistanceTriangle *>(Groups() + groups);
+    }
+};
+static_assert(sizeof(DistanceFast) % alignof(DistanceTrigger) == 0u);
+
+// Empty: something this bound was not made for (a trigger that moves, a triangle of two triggers, odd shapes): FV's measurement.
+__host__ inline std::vector<unsigned char> BuildDistanceFast(const CudaSearchEvaluatorConfiguration &e) {
+    DistanceFast f{};
     if (TW_GPU_FAST_DISTANCE == 0 || e.kind != CudaSearchEvaluatorKind::Distance || e.aroundWalls != nullptr || e.distanceTriggerCount == 0u ||
-        e.distanceTriggerCount > CudaSearchMaximumDistanceTriggers || e.distanceShapeCount == 0u ||
+        e.distanceShapeCount == 0u ||
         e.distanceShapeCount > CudaSearchMaximumDistanceShapes) {
-        return false;
+        return {};
     }
     const auto finite = [](double v) { return v > -1e6 && v < 1e6; };
     f.triggers = e.distanceTriggerCount;
     f.shapes = e.distanceShapeCount;
     f.anySlot = e.values[0] == 0.0 && e.values[3] < 0.0 ? 1u : 0u;
-    if (!finite(e.values[6]) || e.values[6] < 0.0) return false;
+    if (!finite(e.values[6]) || e.values[6] < 0.0) return {};
     double reach = e.values[6];
     for (std::uint32_t s = 0u; s < f.shapes; ++s) {
         const double *p = e.distanceShapes[s];
         for (int k = 0; k < 10; ++k)
-            if (!finite(p[k])) return false;
+            if (!finite(p[k])) return {};
         const double norm = p[3] * p[3] + p[4] * p[4] + p[5] * p[5] + p[6] * p[6];
-        if (norm < 1.0 - 1e-5 || norm > 1.0 + 1e-5 || p[7] < 1e-3 || p[8] < 1e-3 || p[9] < 1e-3) return false;
+        if (norm < 1.0 - 1e-5 || norm > 1.0 + 1e-5 || p[7] < 1e-3 || p[8] < 1e-3 || p[9] < 1e-3) return {};
         const double largest = std::fmax(std::fmax(p[7], p[8]), p[9]);
         for (int k = 0; k < 3; ++k) f.shape[s][k] = static_cast<float>(p[k]);
         f.shape[s][3] = static_cast<float>(largest * (1.0 + 2e-5));
         reach = std::fmax(reach, std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) + largest);
     }
-    if (reach > 100.0) return false;
+    if (reach > 100.0) return {};
     f.reach = static_cast<float>(reach * (1.0 + 2e-5));
-    bool taken[CudaSearchMaximumDistanceTriangles] = {};
-    for (std::uint32_t i = 0u; i < f.triggers; ++i) {
+    const ::forevervalidator::experimental::TriggerGroups grouped =
+            ::forevervalidator::experimental::TriggerGroups::Of(e.distanceTriggers, 3u, f.triggers);
+    f.groups = static_cast<std::uint32_t>(grouped.firsts.size() - 1u);
+    std::vector<DistanceTrigger> triggers(f.triggers);
+    std::vector<DistanceGroup> groups(f.groups);
+    std::vector<DistanceTriangle> triangles;
+    std::vector<unsigned char> taken(e.distanceTriangleCount);
+    for (std::uint32_t at = 0u; at < f.triggers; ++at) {
+        const std::uint32_t i = grouped.order[at];
+        DistanceTrigger &own = triggers[at];
         const double *t = e.distanceTriggers[i];
-        if (e.distanceTriggerMotions[i] != 0u) return false;
+        if (e.distanceTriggerMotions[i] != 0u) return {};
         for (int k = 0; k < 9; ++k)
-            if (!finite(t[k])) return false;
-        if (t[1] < 0.0 || t[2] < 0.0 || t[1] + t[2] > static_cast<double>(CudaSearchMaximumDistanceTriangles)) return false;
-        f.slot[i] = t[0] < 0.0 ? -1 : static_cast<std::int32_t>(t[0]);
-        f.first[i] = static_cast<std::uint32_t>(t[1]);
-        f.count[i] = static_cast<std::uint32_t>(t[2]);
+            if (!finite(t[k])) return {};
+        if (t[1] < 0.0 || t[2] < 0.0 || t[1] + t[2] > static_cast<double>(e.distanceTriangleCount)) return {};
+        own.trigger = i;
+        own.slot = t[0] < 0.0 ? -1 : static_cast<std::int32_t>(t[0]);
+        own.first = static_cast<std::uint32_t>(triangles.size());
+        own.count = static_cast<std::uint32_t>(t[2]);
         double size = 0.0;   // the farthest any coordinate is from the origin
         for (int k = 0; k < 3; ++k) {
-            f.origin[i][k] = 0.5 * (t[3 + k] + t[6 + k]);
-            f.lo[i][k] = static_cast<float>(t[3 + k] - f.origin[i][k]);
-            f.hi[i][k] = static_cast<float>(t[6 + k] - f.origin[i][k]);
+            own.origin[k] = 0.5 * (t[3 + k] + t[6 + k]);
+            own.lo[k] = static_cast<float>(t[3 + k] - own.origin[k]);
+            own.hi[k] = static_cast<float>(t[6 + k] - own.origin[k]);
             size = std::fmax(size, 0.5 * std::fabs(t[6 + k] - t[3 + k]));
         }
-        for (std::uint32_t n = f.first[i]; n < f.first[i] + f.count[i]; ++n) {
-            if (taken[n]) return false;
-            taken[n] = true;
+        const std::uint32_t first = static_cast<std::uint32_t>(t[1]);
+        for (std::uint32_t n = first; n < first + own.count; ++n) {
+            if (taken[n] != 0u) return {};
+            taken[n] = 1u;
             double a[3][3];
             for (int c = 0; c < 3; ++c) {
                 for (int k = 0; k < 3; ++k) {
                     const double v = e.distanceTriangles[n][3 * c + k];
-                    if (!finite(v)) return false;
-                    a[c][k] = v - f.origin[i][k];
+                    if (!finite(v)) return {};
+                    a[c][k] = v - own.origin[k];
                     size = std::fmax(size, std::fabs(a[c][k]));
                 }
             }
-            DistanceTriangle &q = f.triangles[n];
+            DistanceTriangle &q = triangles.emplace_back();
             double u[3], v[3], longest = 0.0;
             for (int k = 0; k < 3; ++k) {
                 u[k] = a[1][k] - a[0][k];
@@ -112,10 +136,37 @@ __host__ inline bool BuildDistanceFast(const CudaSearchEvaluatorConfiguration &e
                 q.d = static_cast<float>(sum);
             }
         }
-        if (size > 1e4) return false;
-        f.room[i] = static_cast<float>(2e-3 + 4e-6 * (size + reach + 10.0));
+        if (size > 1e4) return {};
+        own.room = static_cast<float>(2e-3 + 4e-6 * (size + reach + 10.0));
     }
-    return true;
+    for (std::uint32_t g = 0u; g < f.groups; ++g) {
+        DistanceGroup &group = groups[g];
+        group.first = grouped.firsts[g];
+        group.count = grouped.firsts[g + 1u] - group.first;
+        double farthest = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            double lo = 1e300, hi = -1e300;
+            for (std::uint32_t at = group.first; at < group.first + group.count; ++at) {
+                const double *t = e.distanceTriggers[triggers[at].trigger];
+                lo = std::fmin(lo, t[3 + k]);
+                hi = std::fmax(hi, t[6 + k]);
+            }
+            group.lo[k] = static_cast<float>(lo);
+            group.hi[k] = static_cast<float>(hi);
+            farthest = std::fmax(farthest, std::fmax(std::fabs(lo), std::fabs(hi)));
+        }
+        group.room = static_cast<float>(2e-3 + 4e-6 * (farthest + reach + 10.0));
+    }
+    std::vector<unsigned char> packed(sizeof f);
+    std::memcpy(packed.data(), &f, sizeof f);
+    const auto append = [&](const auto &rows) {
+        const auto *const bytes = reinterpret_cast<const unsigned char *>(rows.data());
+        packed.insert(packed.end(), bytes, bytes + rows.size() * sizeof(rows[0]));
+    };
+    append(triggers);
+    append(groups);
+    append(triangles);
+    return packed;
 }
 
 // The distance of a point to a box, single precision.
@@ -155,12 +206,14 @@ __device__ __forceinline__ double PairDistance(const CudaSearchEvaluatorConfigur
     return UnitTriangleDistance(corners, radii);
 }
 
-// distance_target::TriggerDistance where that is below `cutoff`, else a number not below it (or 1e300). x: the car's place from
+// distance_target::TriggerDistance of f's trigger where that is below `cutoff`, else a number not below it (or 1e300). x: the car's place from
 // the trigger's origin.
-__device__ __noinline__ double TriggerDistanceWithin(const CudaSearchEvaluatorConfiguration &e, const DistanceFast &f, std::uint32_t trigger,
+__device__ __noinline__ double TriggerDistanceWithin(const CudaSearchEvaluatorConfiguration &e, const DistanceFast &f, const DistanceTrigger &trigger,
                                                      const float x[3], const distance_target::Vec &p, const GmQuat &rotation, double cutoff) {
-    const float room = f.room[trigger];
-    const std::uint32_t first = f.first[trigger], count = f.count[trigger], pairs = count * f.shapes;
+    const float room = trigger.room;
+    const std::uint32_t first = static_cast<std::uint32_t>(e.distanceTriggers[trigger.trigger][1]);
+    const std::uint32_t count = trigger.count, pairs = count * f.shapes;
+    const DistanceTriangle *const triangles = f.Triangles() + trigger.first;
     float centers[CudaSearchMaximumDistanceShapes][3];
     for (std::uint32_t s = 0u; s < f.shapes; ++s) {   // Rotate
         const float *v = f.shape[s];
@@ -173,7 +226,7 @@ __device__ __noinline__ double TriggerDistanceWithin(const CudaSearchEvaluatorCo
     // no less than FV's distance of a pair (infinity: surely behind)
     const auto least = [&](std::uint32_t pair) {
         const std::uint32_t s = pair / count;
-        const DistanceTriangle &q = f.triangles[first + pair - s * count];
+        const DistanceTriangle &q = triangles[pair - s * count];
         const float *c = centers[s];
         const float plane = q.n[0] * c[0] + q.n[1] * c[1] + q.n[2] * c[2] - q.d;
         const float gap = fmaxf(fabsf(plane), BoxGap(c, q.lo, q.hi));
@@ -207,23 +260,37 @@ __device__ __noinline__ double TriggerDistanceWithin(const CudaSearchEvaluatorCo
 __device__ inline double CarDistanceWithin(const CudaSearchEvaluatorConfiguration &e, const DistanceFast &f, const CudaCheckpointSlots &passed,
                                            const GmVec3 &position, const GmQuat &rotation, double cutoff) {
     const distance_target::Vec p{position.x, position.y, position.z};
+    const DistanceTrigger *const triggers = f.Triggers();
+    const DistanceGroup *const groups = f.Groups();
     bool open = false;
     for (std::uint32_t i = 0u; f.anySlot != 0u && i < f.triggers; ++i)
-        open = open || f.slot[i] < 0 || !distance_target::SlotPassed(passed, static_cast<std::uint32_t>(f.slot[i]));
+        open = open || triggers[i].slot < 0 || !distance_target::SlotPassed(passed, static_cast<std::uint32_t>(triggers[i].slot));
     double best = 1e300;
     float bound = NotBelow(cutoff);
+    const float place[3] = {position.x, position.y, position.z};
+    std::uint32_t group = 0u;   // (one loop for groups and triggers: the lanes measure together)
     for (std::uint32_t i = 0u; i < f.triggers; ++i) {
-        if (open && f.slot[i] >= 0 && distance_target::SlotPassed(passed, static_cast<std::uint32_t>(f.slot[i]))) continue;
-        const float x[3] = {static_cast<float>(p.x - f.origin[i][0]), static_cast<float>(p.y - f.origin[i][1]),
-                            static_cast<float>(p.z - f.origin[i][2])};
-        if (BoxGap(x, f.lo[i], f.hi[i]) * (1.0f - 1e-5f) - f.reach - f.room[i] >= bound) continue;
-        const double *t = e.distanceTriggers[i];
+        for (; group < f.groups && groups[group].first == i; ++group) {
+            const DistanceGroup &around = groups[group];
+            if (f.groups == 1u || BoxGap(place, around.lo, around.hi) * (1.0f - 1e-5f) - f.reach - around.room < bound) {
+                ++group;
+                break;
+            }
+            i += around.count;
+        }
+        if (i == f.triggers) break;
+        const DistanceTrigger &trigger = triggers[i];
+        if (open && trigger.slot >= 0 && distance_target::SlotPassed(passed, static_cast<std::uint32_t>(trigger.slot))) continue;
+        const float x[3] = {static_cast<float>(p.x - trigger.origin[0]), static_cast<float>(p.y - trigger.origin[1]),
+                            static_cast<float>(p.z - trigger.origin[2])};
+        if (BoxGap(x, trigger.lo, trigger.hi) * (1.0f - 1e-5f) - f.reach - trigger.room >= bound) continue;
+        const double *t = e.distanceTriggers[trigger.trigger];
         // TriggerPlace::BoxDistance
         const double dx = fmax(fmax(t[3] - p.x, 0.0), p.x - t[6]);
         const double dy = fmax(fmax(t[4] - p.y, 0.0), p.y - t[7]);
         const double dz = fmax(fmax(t[5] - p.z, 0.0), p.z - t[8]);
         const double coarse = sqrt(dx * dx + dy * dy + dz * dz) - e.values[6] * FarthestScale({1.0f, 1.0f, 1.0f});
-        best = fmin(best, coarse > 4.0 ? coarse : TriggerDistanceWithin(e, f, i, x, p, rotation, fmin(best, cutoff)));
+        best = fmin(best, coarse > 4.0 ? coarse : TriggerDistanceWithin(e, f, trigger, x, p, rotation, fmin(best, cutoff)));
         bound = fminf(bound, NotBelow(best));
     }
     return best;

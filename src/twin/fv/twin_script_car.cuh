@@ -95,6 +95,7 @@ struct ScriptCar {
     CudaVehicleTuning taken;           // the tuning that the car's numbers have been made of
     std::uint32_t takenSetup;          // and its setup; kNothing: none yet
     std::uint32_t takenMaterials;      // with materials that a script wrote
+    std::uint32_t takenWritten;        // which of its numbers scripts had written then (RaceScriptRun::written)
     std::uint32_t changed;             // the car's numbers have to be made again
     std::uint32_t failed;              // a script made a car that Twin has no numbers for
 };
@@ -252,8 +253,21 @@ __device__ __forceinline__ bool SameNumbers(const CudaVehicleTuning &a, const Cu
     for (std::uint32_t i = 0u; i < sizeof(CudaVehicleTuning) / 4u; ++i) differs |= x[i] ^ y[i];
     return differs == 0u;
 }
+// As bits.
+__device__ __forceinline__ std::uint32_t Differs(float a, float b) {
+    std::uint32_t x, y;
+    std::memcpy(&x, &a, sizeof x);
+    std::memcpy(&y, &b, sizeof y);
+    return x ^ y;
+}
+__device__ __forceinline__ std::uint32_t Differs(const float a[3], const GmVec3 &b) { return Differs(a[0], b.x) | Differs(a[1], b.y) | Differs(a[2], b.z); }
 
 }  // namespace detail
+
+// The car's configuration for what only reads it: the one that all cars share, while no script has written into this car's own.
+__device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Configuration(const Run &run) {
+    return run.written == 0u && !run.materialsWritten && run.packed->shapeCount == 0u ? run.first + run.setup : run.car;
+}
 
 // The car as Twin has it, for the scripts. What only the exact engines have stays as it was. `k`: its numbers.
 __device__ __noinline__ inline void TakeState(const TwinState &twin, const CarForceConsts &k, ScriptCar &car) {
@@ -301,6 +315,30 @@ __device__ __noinline__ inline void GiveState(ScriptCar &car, const CarForceCons
     s.spawnInitialized = c.race.playerSpawnLocation.present ? 1u : 0u;
 }
 
+// Whether MakeCar would leave `k`, which it made before, as it is: so it is at nearly every tick. All that MakeCar reads of the
+// car is compared here, or cannot have changed.
+__device__ __noinline__ inline bool Made(const ScriptMap &map, const Run &run, const ScriptCar &car, const CarForceConsts &k) {
+    using detail::Differs;
+    const auto &packed = *run.packed;
+    if (car.takenSetup != run.setup || map.changesShapes != 0u || packed.shapeCount != 0u) return false;
+    if (packed.materialCount != 0u && (run.materialsWritten || car.takenMaterials != 0u)) return false;
+    if (packed.facts.firstCurve < 32u && (run.written >> packed.facts.firstCurve) != 0u) return false;
+    if ((run.written != 0u || car.takenWritten != 0u) && !detail::SameNumbers(run.car->tuning, car.taken)) return false;
+    const CudaCandidatePhysicsState &c = car.state;
+    const CHmsDynaParams &body = c.body.parameters;
+    std::uint32_t differs = Differs(k.mass, body.mass) | Differs(k.inertiaInvBody[0], body.bodyInertiaLike.basisX.x) |
+                            Differs(k.inertiaInvBody[1], body.bodyInertiaLike.basisY.y) | Differs(k.inertiaInvBody[2], body.bodyInertiaLike.basisZ.z) |
+                            Differs(k.com, body.localCenterOfMass) | Differs(k.angularDampingScale, body.angularDampingScale) |
+                            Differs(k.bodyMaxAngularSpeed, c.body.maxAngularSpeed.present ? fv::AngularSpeedLimit(c.body.maxAngularSpeed.value) : 0.0f) |
+                            Differs(k.linearSpeedCap, c.vehicle.linearSpeedCap) | Differs(k.engine.rpmMax, c.vehicle.engine.engineInputMax);
+    if (run.first->raceClips.gravityVaries != 0u) differs |= Differs(k.gravity, c.raceClips.gravity);
+    for (int w = 0; w < 4; ++w) {
+        const auto &wheel = c.vehicle.wheels.values[w];
+        differs |= Differs(k.wheel[w].rest, wheel.restPose.translation) | Differs(k.wheel[w].forcePoint, wheel.forceApplicationPoint);
+    }
+    return differs == 0u;
+}
+
 // The numbers of the car as the scripts have left it. `k`: kCarNumbersBytes of it are the car's own. Its fake texture is the
 // one of ScriptMap::cars.
 __device__ __noinline__ inline void MakeCar(const ScriptMap &map, const Run &run, ScriptCar &car, CarForceConsts &k) {
@@ -329,6 +367,7 @@ __device__ __noinline__ inline void MakeCar(const ScriptMap &map, const Run &run
         car.taken = now.tuning;
     }
     car.takenSetup = run.setup;
+    car.takenWritten = run.written;
     if (packed.materialCount != 0u && (run.materialsWritten || car.takenMaterials != 0u)) {
         const VehicleMaterialDefinition *const materials = exact::tuning::Section<VehicleMaterialDefinition>(run.car, now.materials);
         for (std::uint32_t i = 0u; i < k.materialCount; ++i) {
@@ -414,12 +453,23 @@ __device__ inline void TellProgress(const ScriptMap &map, const ReplayRaceProgre
     if (now.raceCompleted && !before.raceCompleted) events.raceCompleted = 1u;
 }
 
+// A car's numbers in a place of its own.
+struct OwnNumbers {
+    CarForceConsts &k;
+    __device__ const CarForceConsts &Now() const { return k; }
+    __device__ void Make(const ScriptMap &map, const Run &run, ScriptCar &car) {
+        if (Made(map, run, car, k)) car.changed = 0u;
+        else MakeCar(map, run, car, k);
+    }
+};
+
 // Everything of a tick before its physics: race::TwRaceTickBegin for a map with scripts. Returns how often the car went back
 // to a checkpoint.
-__device__ __noinline__ inline std::uint32_t BeforePhysics(const ScriptMap &map, Run &run, ScriptCar &car, CarForceConsts &k, const CudaControlTick &tick,
-                                                           const ReplayScriptInputs &inputs, TwinState &s, race::TwRaceEvents &events) {
+template <class Numbers>
+__device__ __noinline__ std::uint32_t BeforePhysics(const ScriptMap &map, Run &run, ScriptCar &car, Numbers numbers, const CudaControlTick &tick,
+                                                    const ReplayScriptInputs &inputs, TwinState &s, race::TwRaceEvents &events) {
     CudaCandidatePhysicsState &c = car.state;
-    TakeState(s, k, car);
+    TakeState(s, numbers.Now(), car);
     c.world.schemePeriodMs = tick.periodMs;
     c.world.tickTimeMs = tick.timeMs;
     c.vehicle.mobil.absorbContactEnabled = true;
@@ -431,8 +481,8 @@ __device__ __noinline__ inline std::uint32_t BeforePhysics(const ScriptMap &map,
     c.body.write = c.body.current;       // the car as the tick found it, for the frame after it
     c.body.temporary = c.body.current;
     s.tickMs = tick.timeMs;
-    MakeCar(map, run, car, k);
-    GiveState(car, k, s);
+    numbers.Make(map, run, car);
+    GiveState(car, numbers.Now(), s);
     TellProgress(map, before, c.race.progress, events.cpLastSlot, s, events);
     s.raceClips.raceStarted = c.raceClips.raceStarted;
     return respawned;
@@ -643,7 +693,7 @@ __device__ __noinline__ inline std::uint32_t AfterPhysics(Run &run, ScriptCar &c
     contacts.bodyContactCount = tick.bodyContacts;
     contacts.bodyContactNormalSum = {tick.bodyNormalSum[0], tick.bodyNormalSum[1], tick.bodyNormalSum[2]};
     exact::vehicle::force_detail::UpdateTurbo(c.vehicle, s.tickMs);
-    exact::vehicle::AfterContacts(c, run.car);
+    exact::vehicle::AfterContacts(c, Configuration(run));
     const std::uint32_t respawned = exact::race_scripts::Stepped(run);
     c.incrementalRespawnCount += respawned;
     return respawned;

@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "host_car.h"
 #include "tw_collide.h"
 #include "tw_step.h"
 
@@ -121,6 +122,11 @@ struct TickTable {
     void *(*newBatch)(const void *instance, const BatchPolicy &policy);
     void (*destroyBatch)(void *batch);
     void (*runBatch)(void *batch, const BatchCallbacks &callbacks, BatchStats *stats);
+    // Up to 16 cars with an owner each (step/host_car.h) through one tick, side by side (batch/host_cars.h). newHostCars: null if
+    // the stage has no lanes.
+    void *(*newHostCars)(const void *instance);
+    void (*destroyHostCars)(void *cars);
+    void (*tickHostCars)(void *cars, int count, step::HostCar *const *list);
     // Hash over the ISA-sensitive kernels on fixed synthetic data (lane
     // math at every width, exact-fast test incl. AVX-512 packets): equal in
     // every variant of a correct build.

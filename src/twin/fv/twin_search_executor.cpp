@@ -308,6 +308,12 @@ public:
     virtual bool Begin(std::string *diagnostic) = 0;           // back to the branch state
     virtual bool Step(const ReplayControlTick &tick) = 0;       // one 10 ms tick
     virtual void Read(EvaluationView *view) = 0;                // the stepped state
+    // Everything the next ticks depend on, and back to it; null: this engine cannot.
+    struct Place {
+        virtual ~Place() = default;
+    };
+    virtual std::unique_ptr<Place> Save() const { return nullptr; }
+    virtual void Resume(const Place &) {}
 };
 
 // FV optimized_cpu (the debug delegate) or reference (the verifier).
@@ -593,7 +599,24 @@ public:
         if (recordedFinish_) view->state->race.progress.raceCompleted = true;
         view->stuntsScore = score_.score.stuntsScore;
     }
+    std::unique_ptr<Place> Save() const override {
+        auto place = std::make_unique<Kept>();
+        place->state = state_;
+        place->score = score_;
+        return place;
+    }
+    void Resume(const Place &place) override {
+        state_ = static_cast<const Kept &>(place).state;
+        score_ = static_cast<const Kept &>(place).score;
+        events_ = {};
+        recordedFinish_ = false;
+        control_ = 0u;
+    }
 private:
+    struct Kept final : Place {
+        tw::model::TwinState state{};
+        stunts::CandidateSidecar score{};
+    };
     std::shared_ptr<const experimental::twin::TwinWorld> world_;
     tw::model::TwinState start_;
     tw::model::TwinState state_{};
@@ -624,9 +647,19 @@ public:
         if (diagnostic) *diagnostic = "twin search: the state of the map's scripts could not be restored";
         return false;
     }
-    bool Step(const ReplayControlTick &tick) override {
+    bool Step(const ReplayControlTick &tick) override { return AfterPhysics(tick, physics_.Step(tick)); }
+    // One tick of up to 16 cars side by side, the same as Step of each (null: none).
+    static void StepTogether(const tw::isa::TickTable &table, void *lanes, TwinScriptPhysics *const *cars, const ReplayControlTick *const *ticks,
+                             int count, bool *works) {
+        tw::fv::ScriptPhysics *list[16];
+        for (int l = 0; l < count; ++l) list[l] = cars[l] != nullptr ? &cars[l]->physics_ : nullptr;
+        tw::fv::ScriptPhysics::StepTogether(table, lanes, list, ticks, count, works);
+        for (int l = 0; l < count; ++l)
+            if (cars[l] != nullptr) works[l] = cars[l]->AfterPhysics(*ticks[l], works[l]);
+    }
+    bool AfterPhysics(const ReplayControlTick &tick, bool worked) {
         control_ = TwinPhysics::ToTwinControl(tick);
-        if (!physics_.Step(tick) || physics_.State().tickMs != tick.timeMs) return false;
+        if (!worked || physics_.State().tickMs != tick.timeMs) return false;
         recordedFinish_ = endsAtRecordedFinish_ && seed_ && tick.actions.finishRace;
         if (!seed_) return true;
         const tw::step::Events &events = physics_.Events();
@@ -662,8 +695,24 @@ public:
         if (recordedFinish_) state.race.progress.raceCompleted = true;
         if (seed_) view->stuntsScore = score_.score.stuntsScore;
     }
+    std::unique_ptr<Place> Save() const override {
+        auto place = std::make_unique<Kept>();
+        place->car = physics_.Save();
+        place->score = score_;
+        return place;
+    }
+    void Resume(const Place &place) override {
+        physics_.Resume(*static_cast<const Kept &>(place).car);
+        score_ = static_cast<const Kept &>(place).score;
+        control_ = 0u;
+        recordedFinish_ = false;
+    }
 
 private:
+    struct Kept final : Place {
+        std::shared_ptr<const tw::fv::ScriptPhysics::Place> car;
+        stunts::CandidateSidecar score{};
+    };
     std::shared_ptr<const experimental::twin::TwinWorld> world_;
     std::shared_ptr<const tw::fv::ScriptStart> start_;
     tw::fv::ScriptPhysics physics_;
@@ -774,6 +823,7 @@ private:
 class TwinSearchExecutorImpl final : public TwinSearchExecutor {
 public:
     ~TwinSearchExecutorImpl() override {
+        PassAroundWallsOn(true);
         if (checkBranching_) {
             std::fprintf(stderr, "twin search check: %llu candidates run again from the branch, %llu different\n",
                          static_cast<unsigned long long>(checked_.load()),
@@ -789,6 +839,7 @@ public:
             return false;
         };
         config_ = std::move(configuration);
+        config_.triggerTables.PointAtThem(&config_.evaluator);
         source_ = std::move(source);
         setupTimes_.clear();
         setupMark_ = Clock::now();
@@ -825,6 +876,8 @@ public:
         if (kind == CudaSearchEvaluatorKind::Distance && !config_.aroundWallsTables.empty()) {
             // around walls on the host copy of the tables (EvaluateTick fills their corners)
             aroundWalls_ = config_.aroundWallsTables.data();
+            aroundWallsToPass_.assign(config_.evaluator.distanceTriggerCount, 0u);
+            aroundWallsPassed_ = Clock::now();
             config_.evaluator.aroundWalls = aroundWalls_;
         }
         if (const std::optional<ReplaySimulationStateView> state = source_.session->CurrentState()) race_ = state->race;
@@ -953,6 +1006,7 @@ public:
         }
         if (!delegate_ && !OneByOne() && source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic))
             return false;
+        if (!delegate_ && OneByOne() && source_.options.branchAtFirstChange) BuildTrail();
         if (!delegate_) ReportFirstChanges("first");
         SetupStage("snapshots");
         if (!delegate_ && !InitGpu(diagnostic)) return false;
@@ -1086,11 +1140,14 @@ public:
             if (overlap) old = TakeBaseline();
 #endif
             config_ = configuration;
+            config_.triggerTables.PointAtThem(&config_.evaluator);
             source_ = source;
             program_ = std::move(program);
             for (auto &worker : workers_) worker->generator.Fit();
             if (config_.evaluator.kind == CudaSearchEvaluatorKind::Distance && !config_.aroundWallsTables.empty()) {
                 aroundWalls_ = config_.aroundWallsTables.data();
+                aroundWallsToPass_.assign(config_.evaluator.distanceTriggerCount, 0u);
+                aroundWallsPassed_ = Clock::now();
                 config_.evaluator.aroundWalls = aroundWalls_;
             }
             if (const std::optional<ReplaySimulationStateView> state = source_.session->CurrentState()) race_ = state->race;
@@ -1102,6 +1159,7 @@ public:
             const auto t2 = Clock::now();
             if (!OneByOne() && source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic))
                 return false;
+            if (OneByOne() && source_.options.branchAtFirstChange) BuildTrail();
             ReportFirstChanges("promoted");
             const auto t3 = Clock::now();
             auto tGen = t3;
@@ -1133,7 +1191,7 @@ public:
                     const std::vector<CudaSearchConditionInstruction> none;
                     const std::vector<CudaSearchConditionInstruction> &condition =
                             config_.condition ? config_.condition->instructions : none;
-                    if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator,
+                    if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator, TriggerTables(),
                                           offsetof(CudaSearchEvaluatorConfiguration, aroundWalls), aroundWalls_,
                                           aroundWalls_ != nullptr ? config_.aroundWallsTables.size() : 0u, condition.data(),
                                           sizeof(CudaSearchConditionInstruction) * condition.size(), &error)) {
@@ -1265,6 +1323,7 @@ public:
 
 private:
     class TickJudge;
+    struct ScriptLane;
 
     struct Worker {
         explicit Worker(const twin_search::MutationProgram &program) : generator(program) {}
@@ -1273,6 +1332,11 @@ private:
         std::unique_ptr<CandidatePhysics> physics;
         EvaluationView view;
         std::vector<ReplayControlTick> ticks;
+        // One candidate at a time (Simulate): the baseline's ticks this worker has already run, what the judge saw
+        // after each and every kTrailStride-th place to go on from. A candidate starts at its first change.
+        std::uint64_t trailOf = 0u;                                   // trailRevision_ that they belong to
+        std::vector<EvaluationView> trailViews;
+        std::vector<std::unique_ptr<CandidatePhysics::Place>> trailPlaces;
         StageTimes times;
         // Twin mode: one batch runner per worker; its evaluator feeds `judge`.
         std::unique_ptr<experimental::twin::TwinBatchRunner> runner;
@@ -1288,8 +1352,13 @@ private:
         const tw::isa::TickTable *batchTable = nullptr;
         void *batch = nullptr;
         std::optional<experimental::twin::internal::CollisionCachePtr> cache;   // the batch path's serial jobs
+        // a map with scripts: the candidates that this worker takes through their ticks side by side (RunScriptLanes)
+        std::vector<std::unique_ptr<ScriptLane>> scriptLanes;
+        void *hostCars = nullptr;
+        bool trailWhole = false;                                 // FillTrail
         ~Worker() {
             if (batch != nullptr) batchTable->destroyBatch(batch);
+            if (hostCars != nullptr) batchTable->destroyHostCars(hostCars);
         }
     };
 
@@ -1853,7 +1922,24 @@ private:
         std::uint64_t mark = Tsc();
         w.times.physics += mark - t0;
         SlotStatus status = SlotStatus::Success;
-        for (std::uint32_t t = 0u; t < timelineTickCount_; ++t) {
+        std::uint32_t begin = 0u, same = 0u;
+        if (capture == nullptr && !trailTicks_.empty()) {
+            RenewTrail(w);
+            const std::uint32_t most = std::min(timelineTickCount_, static_cast<std::uint32_t>(trailTicks_.size()));
+            while (same < most && SameTick(w.ticks[same], trailTicks_[same])) ++same;
+            const std::size_t places = std::min<std::size_t>(same / kTrailStride, w.trailPlaces.size());
+            for (; begin < places * kTrailStride; ++begin) {
+                const TickJudge::Verdict verdict = judge.OnTick(begin, w.trailViews[begin]);
+                if (verdict == TickJudge::Verdict::Continue) continue;
+                w.sharedPrefixTicks += begin + 1u;
+                w.times.evaluation += Tsc() - mark;
+                *out = judge.Best();
+                return verdict == TickJudge::Verdict::Unsupported ? SlotStatus::Unsupported : SlotStatus::Success;
+            }
+            w.sharedPrefixTicks += begin;
+            if (places != 0u) w.physics->Resume(*w.trailPlaces[places - 1u]);
+        }
+        for (std::uint32_t t = begin; t < timelineTickCount_; ++t) {
             if ((t & 63u) == 0u && cancel && cancel()) {
                 status = SlotStatus::Cancelled;
                 break;
@@ -1871,6 +1957,7 @@ private:
             }
             if (capture && t == capture->tick)
                 capture->clone = static_cast<FvPhysics &>(*w.physics).Session().CaptureRuntimeClone();
+            if (t < same && t == w.trailViews.size()) AddToTrail(w);
             const TickJudge::Verdict verdict = judge.OnTick(t, w.view);
             if (verdict == TickJudge::Verdict::Continue) continue;
             if (verdict == TickJudge::Verdict::Unsupported) status = SlotStatus::Unsupported;
@@ -1879,6 +1966,191 @@ private:
         w.times.evaluation += Tsc() - mark;
         *out = judge.Best();
         return status;
+    }
+
+    void RenewTrail(Worker &w) const {
+        if (w.trailOf == trailRevision_) return;
+        w.trailViews.clear();
+        w.trailPlaces.clear();
+        w.trailWhole = false;
+        w.trailOf = trailRevision_;
+    }
+    // The next tick of the baseline, which the worker's physics has just made.
+    static void AddToTrail(Worker &w) {
+        EvaluationView seen;
+        *seen.state = *w.view.state;
+        seen.wheelRestPoses = w.view.wheelRestPoses;
+        seen.otherCars = w.view.otherCars;
+        seen.clips = w.view.clips;
+        seen.finish = w.view.finish;
+        seen.stuntsScore = w.view.stuntsScore;
+        w.trailViews.push_back(std::move(seen));
+        if (w.trailViews.size() % kTrailStride == 0u) w.trailPlaces.push_back(w.physics->Save());
+    }
+    // All of the baseline's ticks that candidates may begin after (up to one that fails, where they fail too).
+    void FillTrail(Worker &w) {
+        RenewTrail(w);
+        if (w.trailWhole) return;
+        w.trailWhole = true;
+        const std::uint32_t most = std::min(timelineTickCount_, static_cast<std::uint32_t>(trailTicks_.size()));
+        std::uint32_t t = static_cast<std::uint32_t>(w.trailPlaces.size()) * kTrailStride;
+        if (t >= most || !w.physics->Begin(nullptr)) return;
+        if (t != 0u) w.physics->Resume(*w.trailPlaces.back());
+        for (; t < most; ++t) {
+            if (!w.physics->Step(trailTicks_[t])) return;
+            ++w.times.ticks;
+            if (t != w.trailViews.size()) continue;
+            w.physics->Read(&w.view);
+            AddToTrail(w);
+        }
+    }
+
+    // ---- a map with scripts: candidates side by side -------------------------------------------
+    // What Simulate does with one, for 16 of them a tick at a time: the scripts and the judge see each candidate alone, the
+    // physics between runs wide (batch/host_cars.h). The same results.
+    static constexpr int kScriptLanes = 16;
+    struct ScriptLane {
+        std::unique_ptr<TwinScriptPhysics> physics;
+        EvaluationView view;
+        std::vector<ReplayControlTick> ticks;
+        std::optional<TickJudge> judge;
+        SlotResult *result = nullptr;   // null: free
+        std::uint32_t tick = 0u;
+    };
+    bool ScriptLanesRun(std::uint32_t count, bool baseline) const {
+        return scriptStart_ != nullptr && !baseline && count >= 4u && lanes_ > 1 && twinWorld_->Internal().isa != nullptr;
+    }
+    // Up to the first tick that is the candidate's own; false: it has its result already.
+    bool BeginScriptLane(Worker &w, ScriptLane &lane, std::uint64_t id, std::uint32_t slot, const DeviceSample &incumbent) {
+        lane.judge.emplace(*this, id, slot, false, static_cast<std::uint32_t>(lane.result->events.size()), incumbent);
+        lane.tick = 0u;
+        if (!lane.physics->Begin(nullptr)) {
+            lane.result->status = SlotStatus::Unsupported;
+            return false;
+        }
+        lane.physics->Read(&lane.view);
+        lane.judge->Start(*lane.view.state);
+        std::uint32_t same = 0u;
+        const std::uint32_t most = std::min<std::uint32_t>(timelineTickCount_, static_cast<std::uint32_t>(w.trailPlaces.size()) * kTrailStride);
+        while (same < most && SameTick(lane.ticks[same], trailTicks_[same])) ++same;
+        const std::uint32_t places = same / kTrailStride;
+        for (; lane.tick < places * kTrailStride; ++lane.tick) {
+            const typename TickJudge::Verdict verdict = lane.judge->OnTick(lane.tick, w.trailViews[lane.tick]);
+            if (verdict == TickJudge::Verdict::Continue) continue;
+            w.sharedPrefixTicks += lane.tick + 1u;
+            lane.result->status = verdict == TickJudge::Verdict::Unsupported ? SlotStatus::Unsupported : SlotStatus::Success;
+            return false;
+        }
+        w.sharedPrefixTicks += lane.tick;
+        if (places != 0u) lane.physics->Resume(*w.trailPlaces[places - 1u]);
+        lane.result->status = SlotStatus::Success;
+        return lane.tick < timelineTickCount_;
+    }
+    void RunScriptLanes(Worker &w, std::uint64_t first, std::uint32_t count, std::atomic<std::uint32_t> &next, const DeviceSample &incumbent,
+                        const std::function<bool()> &cancel, std::vector<SlotResult> &slots) {
+        if (w.hostCars == nullptr) {
+            const auto &world = twinWorld_->Internal();
+            w.batchTable = world.isa;
+            w.hostCars = world.isa->newHostCars(world.isaInstance.get());
+        }
+        if (w.hostCars == nullptr) {   // (another collision stage: one by one)
+            for (std::uint32_t slot = next++; slot < count; slot = next++) RunSlot(w, first, slot, false, incumbent, cancel, &slots[slot]);
+            return;
+        }
+        while (w.scriptLanes.size() < static_cast<std::size_t>(kScriptLanes)) {
+            auto lane = std::make_unique<ScriptLane>();
+            lane->physics = std::make_unique<TwinScriptPhysics>(twinWorld_, scriptStart_, stuntsBranch_.get(), RecordedFinishEnds());
+            lane->view.wheelRestPoses = w.view.wheelRestPoses;
+            lane->view.otherCars = w.view.otherCars;
+            lane->view.clips = w.view.clips;
+            w.scriptLanes.push_back(std::move(lane));
+        }
+        std::uint64_t mark = Tsc();
+        const auto took = [&](std::uint64_t &time) {
+            const std::uint64_t now = Tsc();
+            time += now - mark;
+            mark = now;
+        };
+        if (!trailTicks_.empty()) FillTrail(w);
+        took(w.times.physics);
+        TwinScriptPhysics *cars[kScriptLanes];
+        const ReplayControlTick *ticks[kScriptLanes] = {};
+        bool works[kScriptLanes];
+        const auto ends = [&](ScriptLane &lane) {
+            lane.result->best = lane.judge->Best();
+            lane.result = nullptr;
+        };
+        for (std::uint32_t round = 0u;; ++round) {
+            std::uint32_t busy = 0u;
+            const bool cancelled = (round & 63u) == 0u && cancel && cancel();
+            for (int l = 0; l < kScriptLanes; ++l) {
+                ScriptLane &lane = *w.scriptLanes[l];
+                if (cancelled && lane.result != nullptr) {
+                    lane.result->status = SlotStatus::Cancelled;
+                    ends(lane);
+                }
+                while (lane.result == nullptr) {
+                    const std::uint32_t slot = next < count ? next++ : count;
+                    if (slot >= count) break;
+                    SlotResult &result = slots[slot];
+                    const bool drawn = DrawSlot(w, first + slot, false, cancel, &result);
+                    mark = Tsc();
+                    if (!drawn) continue;
+                    BuildTicks(result.events, &lane.ticks);
+                    lane.result = &result;
+                    if (!BeginScriptLane(w, lane, first + slot, slot, incumbent)) ends(lane);
+                    took(w.times.evaluation);
+                }
+                cars[l] = lane.result != nullptr ? lane.physics.get() : nullptr;
+                if (cars[l] == nullptr) continue;
+                ticks[l] = &lane.ticks[lane.tick];
+                ++busy;
+            }
+            if (busy == 0u) return;
+            TwinScriptPhysics::StepTogether(*w.batchTable, w.hostCars, cars, ticks, kScriptLanes, works);
+            w.times.ticks += busy;
+            took(w.times.physics);
+            for (int l = 0; l < kScriptLanes; ++l) {
+                if (cars[l] == nullptr) continue;
+                ScriptLane &lane = *w.scriptLanes[l];
+                if (!works[l]) {
+                    lane.result->status = SlotStatus::Unsupported;
+                    ends(lane);
+                    continue;
+                }
+                lane.physics->Read(&lane.view);
+                const typename TickJudge::Verdict verdict = lane.judge->OnTick(lane.tick, lane.view);
+                if (verdict == TickJudge::Verdict::Unsupported) lane.result->status = SlotStatus::Unsupported;
+                if (verdict != TickJudge::Verdict::Continue || ++lane.tick == timelineTickCount_) ends(lane);
+            }
+            took(w.times.evaluation);
+        }
+    }
+
+    // The timeline that Simulate's candidates share up to their first change.
+    static constexpr std::uint32_t kTrailStride = 8u;
+    void BuildTrail() {
+        ++trailRevision_;
+        trailTicks_.clear();
+        twin_search::CandidateGenerator generator(program_);
+        twin_search::GeneratedCandidate baseline;
+        generator.Generate(0u, true, &baseline);
+        if (!baseline.active || baseline.status == twin_search::CandidateStatus::CapacityExceeded) return;
+        BuildTicks(baseline.events, &trailTicks_);
+        // (what all threads keep stays within half a gigabyte)
+        const std::size_t perTick = sizeof(EvaluationView) + 2u * sizeof(CudaCandidatePhysicsState) + 65536u / kTrailStride;
+        const std::size_t most = (std::size_t{512} << 20) / std::max(1u, threads_) / perTick;
+        if (trailTicks_.size() > most) trailTicks_.resize(most);
+    }
+    static bool SameTick(const ReplayControlTick &a, const ReplayControlTick &b) {
+        if (std::memcmp(&a.controls, &b.controls, sizeof a.controls) != 0 ||
+            a.stuntsInput.lastChangeTimeMs != b.stuntsInput.lastChangeTimeMs ||
+            a.scriptInputs.count != b.scriptInputs.count) return false;
+        for (std::uint32_t i = 0u; i < a.scriptInputs.count; ++i) {
+            if (a.scriptInputs.inputs[i].kind != b.scriptInputs.inputs[i].kind ||
+                a.scriptInputs.inputs[i].value != b.scriptInputs.inputs[i].value) return false;
+        }
+        return true;   // (the rest is the timeline's)
     }
 
     // Twin mode: the worker's batch runner, its evaluator wired to the
@@ -2141,14 +2413,13 @@ private:
         return SlotStatus::Success;
     }
 
-    void RunSlot(Worker &w, std::uint64_t first, std::uint32_t slot, bool baseline, const DeviceSample &incumbent,
-                 const std::function<bool()> &cancel, SlotResult *r) {
-        const std::uint64_t id = first + slot;
+    // The candidate itself; false: there is nothing to simulate.
+    bool DrawSlot(Worker &w, std::uint64_t id, bool baseline, const std::function<bool()> &cancel, SlotResult *r) {
         const std::uint64_t g0 = Tsc();
         if (cancel && cancel()) {
             r->status = SlotStatus::Cancelled;
             r->active = false;
-            return;
+            return false;
         }
         w.generator.Generate(id, baseline, &w.candidate);
         r->mutationCount = w.candidate.mutationCount;
@@ -2158,9 +2429,15 @@ private:
             r->status = SlotStatus::CapacityExceeded;
             r->active = false;
         }
+        w.times.generation += Tsc() - g0;
+        return r->active;
+    }
+
+    void RunSlot(Worker &w, std::uint64_t first, std::uint32_t slot, bool baseline, const DeviceSample &incumbent,
+                 const std::function<bool()> &cancel, SlotResult *r) {
+        const std::uint64_t id = first + slot;
+        if (!DrawSlot(w, id, baseline, cancel, r)) return;
         const std::uint64_t g1 = Tsc();
-        w.times.generation += g1 - g0;
-        if (!r->active) return;
         BuildTicks(r->events, &w.ticks);
         w.times.evaluation += Tsc() - g1;
         const std::uint32_t eventCount = static_cast<std::uint32_t>(r->events.size());
@@ -2761,8 +3038,9 @@ private:
             }
             const std::vector<CudaSearchConditionInstruction> none;
             const std::vector<CudaSearchConditionInstruction> &condition = config_.condition ? config_.condition->instructions : none;
-            if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator, offsetof(CudaSearchEvaluatorConfiguration, aroundWalls),
-                                  aroundWalls_, aroundWalls_ != nullptr ? config_.aroundWallsTables.size() : 0u, condition.data(),
+            if (!gpu_->SetTargets(&config_.evaluator, sizeof config_.evaluator, TriggerTables(),
+                                  offsetof(CudaSearchEvaluatorConfiguration, aroundWalls), aroundWalls_,
+                                  aroundWalls_ != nullptr ? config_.aroundWallsTables.size() : 0u, condition.data(),
                                   sizeof(CudaSearchConditionInstruction) * condition.size(), &error)) {
                 gpu_.reset();
                 return fail(error);
@@ -3107,6 +3385,16 @@ private:
             std::fill(slots.begin(), slots.end(), SlotResult{});
             RunGpuBatchOnce(first, count, baseline, incumbent, cancel, slots);
         }
+    }
+
+    // What the evaluator's distance pointers point to, for SetTargets.
+    std::vector<tw::gpu::TargetTable> TriggerTables() const {
+        std::vector<tw::gpu::TargetTable> tables;
+        const auto *const evaluator = reinterpret_cast<const unsigned char *>(&config_.evaluator);
+        config_.triggerTables.Visit(config_.evaluator, [&](const auto &pointer, const void *data, std::size_t bytes) {
+            tables.push_back({static_cast<std::size_t>(reinterpret_cast<const unsigned char *>(&pointer) - evaluator), data, bytes});
+        });
+        return tables;
     }
 
     // The tables' corners the device marked missed: filled on the host copy (the session's threads), the device's copy
@@ -4151,6 +4439,11 @@ private:
                 result.evaluationCurrentTimeSeconds = clock_.currentSeconds;   // (a batch run ahead: when it was judged)
             } else if (twinWorld_ && batchPath_ && !recording && !checkBranching_) {
                 RunTwinBatch(first, count, baseline, incumbent, cancel, slots);
+            } else if (ScriptLanesRun(count, baseline)) {
+                std::atomic<std::uint32_t> next{0u};
+                if (threads_ == 1u) RunScriptLanes(*workers_[0], first, count, next, incumbent, cancel, slots);
+                else if (!pool_->Run([&](std::uint32_t t) { RunScriptLanes(*workers_[t], first, count, next, incumbent, cancel, slots); }))
+                    throw std::bad_alloc();
             } else if (threads_ == 1u) {
                 for (std::uint32_t slot = 0; slot < count; ++slot) {
                     RunSlot(*workers_[0], first, slot, baseline, incumbent, cancel, &slots[slot]);
@@ -4345,6 +4638,7 @@ private:
             if (result.status != CudaSearchStatus::Success && result.diagnostic.empty()) {
                 result.diagnostic = std::string("twin search batch status: ") + CudaSearchStatusName(result.status);
             }
+            PassAroundWallsOn(false);
             metrics_.selectionMilliseconds += Ms(a0, Clock::now());
             metrics_.wallMilliseconds = Ms(w0, Clock::now());
             result.kernelMilliseconds = metrics_.wallMilliseconds;
@@ -4422,8 +4716,25 @@ private:
                 }
             }
             std::memset(words, 0, wordCount * 4u);
-            if (filled && config_.aroundWallsFilled) config_.aroundWallsFilled(trigger, bytes);
+            if (filled) aroundWallsToPass_[trigger] = 1u;
         }
+    }
+    // Hands the tables with newly filled corners back to the caller (aroundWallsFilled copies a whole
+    // table: megabytes, so not after each corner): at a batch's end once a second, and at the end.
+    void PassAroundWallsOn(bool last) noexcept {
+        if (aroundWallsToPass_.empty() || !config_.aroundWallsFilled) return;
+        const auto now = Clock::now();
+        if (!last && now - aroundWallsPassed_ < std::chrono::seconds(1)) return;
+        try {
+            for (std::size_t trigger = 0u; trigger < aroundWallsToPass_.size(); ++trigger) {
+                if (aroundWallsToPass_[trigger] == 0u) continue;
+                aroundWallsToPass_[trigger] = 0u;
+                config_.aroundWallsFilled(static_cast<std::uint32_t>(trigger),
+                                          aroundWalls_ + config_.evaluator.aroundWallsOffsets[trigger]);
+            }
+        } catch (...) {   // (the caller's tables stay less filled: its next search fills them again)
+        }
+        aroundWallsPassed_ = Clock::now();
     }
 
     CudaSearchExecutorConfiguration config_;
@@ -4441,6 +4752,10 @@ private:
     bool gpuTargets_ = false;           // the GPU judges with FV's evaluator code (tw_gpu_judge.cuh)
     unsigned char *aroundWalls_ = nullptr;
     mutable std::shared_mutex aroundWallsMutex_;
+    mutable std::vector<std::uint8_t> aroundWallsToPass_;   // per trigger: corners filled since handed on
+    Clock::time_point aroundWallsPassed_{};
+    std::vector<ReplayControlTick> trailTicks_;   // BuildTrail
+    std::uint64_t trailRevision_ = 0u;
     std::vector<std::unique_ptr<Worker>> workers_;
     std::unique_ptr<FvPhysics> verifier_;
     // Twin mode (not delegate): the world and the imported branch state.

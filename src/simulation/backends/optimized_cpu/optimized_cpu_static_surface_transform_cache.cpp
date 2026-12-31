@@ -418,16 +418,26 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
     const GmVec3 ahead = {way(packetMinimum.x, lastPacketCorner_.x),
                           way(packetMinimum.y, lastPacketCorner_.y),
                           way(packetMinimum.z, lastPacketCorner_.z)};
-    const GmVec3 minimum = {
+    GmVec3 minimum = {
         packetMinimum.x - margin + std::min(ahead.x, 0.0f),
         packetMinimum.y - margin + std::min(ahead.y, 0.0f),
         packetMinimum.z - margin + std::min(ahead.z, 0.0f),
     };
-    const GmVec3 maximum = {
+    GmVec3 maximum = {
         packetMaximum.x + margin + std::max(ahead.x, 0.0f),
         packetMaximum.y + margin + std::max(ahead.y, 0.0f),
         packetMaximum.z + margin + std::max(ahead.z, 0.0f),
     };
+    if (nextIsDense_) {
+        const auto widen = [](float &lower, float &upper) {
+            constexpr float Grid = OptimizedCpuNearRegions::Grid;
+            lower = std::floor(lower / Grid) * Grid;
+            upper = std::ceil(upper / Grid) * Grid;
+        };
+        widen(minimum.x, maximum.x);
+        widen(minimum.y, maximum.y);
+        widen(minimum.z, maximum.z);
+    }
     set.Reset(minimum, maximum);
     const GmBoxAligned region = {
         {(minimum.x + maximum.x) * 0.5f,
@@ -473,13 +483,25 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TryKeptNearRegion(
             return true;
         }
     }
+    // Among sparse ones it is faster to collect one than to look for it.
+    if (nextIsDense_) {
+        const std::size_t dense = nearRegions_.FindDense(lanes);
+        if (dense != OptimizedCpuNearRegions::None) {
+            nearRegions_[nearRegionInUse_].triangles.Revise();
+            nearRegionInUse_ = dense;
+            return true;
+        }
+    }
     return false;
 }
 
 OptimizedCpuStaticSurfaceTransformGroup::NearRegion &
-OptimizedCpuStaticSurfaceTransformGroup::TakeNextNearRegion(
-        void) const noexcept {
+OptimizedCpuStaticSurfaceTransformGroup::TakeNextNearRegion(void) const {
     nearRegions_[nearRegionInUse_].triangles.Revise();
+    if (nextIsDense_) {
+        nearRegionInUse_ = nearRegions_.TakeDense();
+        return nearRegions_[nearRegionInUse_];
+    }
     if (regionsSinceReturn_ < RegionsAfterReturn) {
         ++regionsSinceReturn_;
         nearRegionInUse_ = nextFirstNearRegion_;
@@ -492,9 +514,9 @@ OptimizedCpuStaticSurfaceTransformGroup::TakeNextNearRegion(
 
 void OptimizedCpuStaticSurfaceTransformGroup::ForgetNearRegions(
         void) const noexcept {
-    for (NearRegion &region : nearRegions_) {
-        region.triangles.Clear();
-    }
+    nearRegions_.Clear();
+    nextIsDense_ = false;
+    nearRegionInUse_ = 0u;
 }
 
 bool OptimizedCpuStaticSurfaceTransformGroup::HasNearTrianglesFor(
@@ -513,8 +535,8 @@ bool OptimizedCpuStaticSurfaceTransformGroup::HasNearTrianglesFor(
             nearRegions_[nearRegionInUse_].triangles.Revise();
             return false;
         }
-        NearRegion &region = TakeNextNearRegion();
         try {
+            NearRegion &region = TakeNextNearRegion();
             // The suspension moves the shapes a little against each other.
             region.boxReach = lanes.boxReach + 0.1f;
             CollectNearTriangles(
@@ -523,8 +545,13 @@ bool OptimizedCpuStaticSurfaceTransformGroup::HasNearTrianglesFor(
             if (nearContacts_.size() <= region.triangles.Size()) {
                 nearContacts_.resize(region.triangles.Size() + 1u);
             }
+            if (nearRegions_.IsDense(nearRegionInUse_)) {
+                nearRegions_.KeepDense(nearRegionInUse_);
+            }
+            nextIsDense_ = region.triangles.Size() >=
+                    OptimizedCpuNearRegions::LeastTriangles;
         } catch (const std::bad_alloc &) {
-            region.triangles.Clear();
+            nearRegions_[nearRegionInUse_].triangles.Clear();
             return false;
         }
     }

@@ -133,6 +133,11 @@ bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::Car
         if (!d->normals.Put(normals.data(), sizeof(float) * normals.size(), error)) return false;
         d->w.normals = static_cast<const float *>(d->normals.ptr);
     }
+    if (!h.slots.empty()) {
+        if (!d->slots.Put(h.slots.data(), sizeof(std::uint32_t) * h.slots.size(), error)) return false;
+        d->w.slots = static_cast<const std::uint32_t *>(d->slots.ptr);
+        d->w.triRoot = h.triRoot;
+    }
     if (std::getenv("TW_GPU_DETECT_STATS") != nullptr) {
         if (!d->stats.Alloc(sizeof(unsigned long long) * kDetectStats, error) ||
             !Check(cudaMemset(d->stats.ptr, 0, sizeof(unsigned long long) * kDetectStats), "stats", error))
@@ -150,7 +155,7 @@ bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::Car
     d->w.root = h.root;
     const char *repeat = std::getenv("TW_GPU_DETECT_REPEAT");
     d->w.repeat = repeat != nullptr ? std::max(1, std::atoi(repeat)) : 1;
-    d->bytes = d->qnodes.bytes + d->rankBox.bytes + d->rank.bytes + d->plane.bytes + d->iso.bytes + d->verts.bytes + d->normals.bytes + d->outRec.bytes;
+    d->bytes = d->qnodes.bytes + d->rankBox.bytes + d->rank.bytes + d->plane.bytes + d->iso.bytes + d->verts.bytes + d->normals.bytes + d->outRec.bytes + d->slots.bytes;
     dev_ = std::move(d);
     return true;
 }

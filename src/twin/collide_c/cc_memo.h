@@ -27,6 +27,8 @@ struct Memo {
     std::uint32_t n = 0;                  // entries (FV order); arrays are capacities, padded to 16
     std::vector<std::uint64_t> keys;      // refill scratch: (fvOrder, tri)
     std::vector<float> lo[3], hi[3];      // triangle AABBs (padding: empty boxes)
+    std::vector<float> blo[3], bhi[3];   // AVX-512, many entries: a box around every 16 of them, so many (else 0):
+    std::uint32_t blocks = 0;
     std::vector<std::uint32_t> fv;        // TriInfo::fvOrder
     std::vector<std::uint32_t> tri;       // refill scratch (BVH path): world triangle ids
     std::vector<cq::Ref> ref;             // instance, global model triangle, model, world triangle id (local)
@@ -94,6 +96,7 @@ private:
 
 // fv: refill through the FV-ordered tree (else the BVH and a sort); fast (with fv, AVX-512): every entry's
 // planes at the refill (16 per pass) instead of lazily.
+constexpr std::uint32_t kBlocksFrom = 64u;   // entries (Memo::blocks)
 void Refill(const world::WorldPackView &view, const Bvh4 &bvh, const float *modelAbs, const Box3 &box, const float origin[3], Memo *memo,
             const FvBvh *fv = nullptr, const exact::FastTri *fast = nullptr);
 

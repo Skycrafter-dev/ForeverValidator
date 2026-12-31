@@ -608,6 +608,8 @@ struct LaneJobs {
     unsigned long long substeps, ticks;
     unsigned long long *tailJob;   // TailRec::job, ticks (null: none)
     std::uint32_t *tailTicks;
+    ScriptRun scripts;             // kScripts: JudgeConfig::scripts, with the thread's own place
+    const DevPacks *packs;
 
     __device__ const model::CarForceConsts &Car(const DevPacks &P) const {
         if constexpr (TW_GPU_CONST_CAR != 0) return *reinterpret_cast<const model::CarForceConsts *>(gCarK);
@@ -616,7 +618,7 @@ struct LaneJobs {
     // The precise finish is only the finish time target's (CudaSearchEvaluatorKind's value is the same).
     __device__ bool Refines() const { return kScripts || c->kind == static_cast<std::uint32_t>(JudgeKind::FinishTime); }
     // kScripts
-    __device__ const ScriptRun &Scripts() const { return c->scripts; }
+    __device__ const ScriptRun &Scripts() const { return scripts; }
     __device__ std::uint32_t TickOf(std::uint32_t j, std::uint32_t t) const { return jobs[j].firstTick + t; }
     __device__ std::uint32_t InputsOf(std::uint32_t j, std::uint32_t t) const { return c->scripts.inputsAt[jobs[j].controls + t]; }
     __device__ JobRef Ref(std::uint32_t j) const {
@@ -639,6 +641,7 @@ struct LaneJobs {
         v.finished = finished ? 1u : 0u;
         const uint4 *w = reinterpret_cast<const uint4 *>(&v);
         for (int q = 0; q < kSaveQuads; ++q) __stcg(p.at(q), w[q]);
+        if constexpr (kScripts) SaveScripts(scripts, lane);
     }
     __device__ void Load(std::uint32_t j, const ParkSlot &p) {
         LaneSaved v;
@@ -651,6 +654,7 @@ struct LaneJobs {
         finished = v.finished != 0u;
         firstTick = jobs[j].firstTick;
         verdict = kJudgeContinue;
+        if constexpr (kScripts) LoadScripts(scripts, lane, *packs);
     }
     __device__ void Begin(std::uint32_t j) { Begin(j, starts[jobs[j].start]); }
     __device__ void Begin(std::uint32_t j, const model::TwinState &start) {
@@ -665,7 +669,7 @@ struct LaneJobs {
         if (c->targets != 0u) {
             Remember(start, previous);
             if constexpr (kScripts) {
-                const ScriptedCar car = CarOfScripts(c->scripts, lane);
+                const ScriptedCar car = CarOfScripts(scripts, lane);
                 fvjudge::RememberValues<true>(*c, start, previous, &car);
             } else {
                 fvjudge::RememberValues(*c, start, previous);
@@ -703,7 +707,7 @@ struct LaneJobs {
         return verdict == kJudgeContinue;
     }
     __device__ bool ScriptTick(std::uint32_t j, std::uint32_t t, model::TwinState &s, const race::TwRaceEvents &ev, const model::RespTick &contacts) {
-        const ScriptedCar car = CarOfScripts(c->scripts, lane);
+        const ScriptedCar car = CarOfScripts(scripts, lane);
         if (car.failed || c->targets == 0u) {
             verdict = kJudgeUnsupported;
             return false;
@@ -769,6 +773,13 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     J.ticks = 0u;
     J.tailJob = tail.job;
     J.tailTicks = tail.ticks;
+    constexpr bool kAtHand = TW_GPU_SCRIPTS_AT_HAND != 0 && kMap == kMapScripts;
+    alignas(64) unsigned char mine[kAtHand ? kScriptLaneRoom : 64u];   // (for the whole kernel, as shift)
+    if constexpr (kMap == kMapScripts) {
+        J.scripts = c.scripts;
+        J.scripts.mine = kAtHand ? mine : nullptr;
+        J.packs = &packs;
+    }
     const std::uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u && tail.warp[2u * warp] == 0u) tail.warp[2u * warp] = GlobalTimer();
     if (tail.count != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) *tail.count = J.count;
@@ -911,7 +922,7 @@ struct SearchEngine::Dev {
     DevBuffer packs;   // the world's DevPacks (the lane runner reads them through a pointer)
     DevBuffer tables;                         // SetTargets
     struct Targets {
-        DevBuffer evaluator, condition, fast;
+        DevBuffer evaluator, condition, fast, triggers;
         bool hasFast = false;   // BuildDistanceFast
         std::size_t conditionBytes = 0u;
     };
@@ -1218,7 +1229,7 @@ double LaunchMs() {
 #if defined(__HIPCC__)
 #define TW_GPU_SCRIPT_LANE_CAP 0
 #else
-#define TW_GPU_SCRIPT_LANE_CAP 128
+#define TW_GPU_SCRIPT_LANE_CAP (TW_GPU_SCRIPTS_AT_HAND != 0 ? 512 : 128)
 #endif
 #endif
 
@@ -1596,9 +1607,9 @@ std::uint64_t *SearchEngine::TemporalSeeds(int set, std::size_t rows, bool own, 
     return static_cast<std::uint64_t *>(js.hTemporalSeeds.p);
 }
 
-bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes, std::size_t tablesField,
-                              const unsigned char *tables, std::size_t tableBytes, const void *condition, std::size_t conditionBytes,
-                              std::string *error) {
+bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes, const std::vector<TargetTable> &triggers,
+                              std::size_t tablesField, const unsigned char *tables, std::size_t tableBytes, const void *condition,
+                              std::size_t conditionBytes, std::string *error) {
     if (!dev_) return *error = "SearchEngine: not initialized", false;
     Dev &d = *dev_;
     if (tablesField + sizeof(void *) > evaluatorBytes) return *error = "SearchEngine: tables field out of the evaluator", false;
@@ -1608,12 +1619,29 @@ bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes,
     std::memcpy(copy.data() + tablesField, &device, sizeof device);
     // into the buffers the sets in flight do not read, grown only when too small, the copies waited for: as SetStarts
     Dev::Targets &t = d.targets[1 - d.targetsAt];
+    const auto padded = [](std::size_t bytes) { return (bytes + 15u) & ~std::size_t{15u}; };
+    std::size_t triggerBytes = 0u;
+    for (const TargetTable &table : triggers) triggerBytes += padded(table.bytes);
+    if (t.triggers.bytes < triggerBytes && !t.triggers.Alloc(triggerBytes, error)) return false;
+    std::vector<unsigned char> placed(triggerBytes);
+    std::size_t at = 0u;
+    for (const TargetTable &table : triggers) {
+        if (table.field + sizeof(void *) > evaluatorBytes) return *error = "SearchEngine: table field out of the evaluator", false;
+        const void *const there = table.bytes != 0u ? static_cast<const unsigned char *>(t.triggers.ptr) + at : nullptr;
+        std::memcpy(copy.data() + table.field, &there, sizeof there);
+        if (table.bytes != 0u) std::memcpy(placed.data() + at, table.data, table.bytes);
+        at += padded(table.bytes);
+    }
+    if (triggerBytes != 0u &&
+        !Check(cudaMemcpy(t.triggers.ptr, placed.data(), triggerBytes, cudaMemcpyHostToDevice), "triggers H2D", error))
+        return false;
     t.hasFast = false;
     if (evaluatorBytes == sizeof(fvjudge::CudaSearchEvaluatorConfiguration) && tableBytes == 0u) {
-        const auto fast = std::make_unique<fvjudge::DistanceFast>();
-        if (fvjudge::BuildDistanceFast(*reinterpret_cast<const fvjudge::CudaSearchEvaluatorConfiguration *>(copy.data()), fast.get())) {
-            if ((t.fast.bytes < sizeof *fast && !t.fast.Alloc(sizeof *fast, error)) ||
-                !Check(cudaMemcpy(t.fast.ptr, fast.get(), sizeof *fast, cudaMemcpyHostToDevice), "distance H2D", error))
+        const std::vector<unsigned char> fast =
+                fvjudge::BuildDistanceFast(*static_cast<const fvjudge::CudaSearchEvaluatorConfiguration *>(evaluator));
+        if (!fast.empty()) {
+            if ((t.fast.bytes < fast.size() && !t.fast.Alloc(fast.size(), error)) ||
+                !Check(cudaMemcpy(t.fast.ptr, fast.data(), fast.size(), cudaMemcpyHostToDevice), "distance H2D", error))
                 return false;
             t.hasFast = true;
         }
