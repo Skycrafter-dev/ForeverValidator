@@ -24,7 +24,7 @@ namespace forevervalidator::simulation::hip::core {
 namespace nl = ::nearlist;
 
 // What ends a car's way here (0: nothing).
-enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves, NoBlockYet };
+enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves, NoBlockYet };   // (EventHere: with the substeps that were left, << 8)
 
 // (no constructor runs: it is copied in member by member, and stays in registers)
 union LaneState {
@@ -55,6 +55,41 @@ template <typename State>
 __device__ __noinline__ bool RespondAnyhow(const HipPackedSceneHeader *scene, const HipPackedStaticConfigurationHeader &numbers, State &state, nl::Touches &touches, HipCarKept &kept) {
     const nl::Answer its = nl::AnswerOf(numbers, state.body.parameters, exact::Divide(1.0f, state.body.parameters.mass));
     return nl::RespondTogether(scene, its, state, touches, kept);
+}
+#endif
+
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+// Whether one of the car's contacts is a waypoint that it passes now, which asks a script. (OnTriggerContact: what the contacts before that one do cannot make it one.)
+template <typename State>
+__device__ __forceinline__ bool PassesWaypoint(const HipPackedSceneHeader *scene, const State &state, const nl::Touches &touches) {
+    const ReplayRaceProgress &at = state.race.progress;
+    bool passes = false;
+    for (std::uint32_t index = 0u; index < touches.collisionCount && !passes; ++index) {
+        const nl::Touch *const t = touches.Place(index);
+        if ((t->what >> 12u & 1u) == 0u) continue;
+        const HipSceneActor &actor = collision::detail::SceneSection<HipSceneActor>(scene, scene->actors)[t->actor];
+        if (!actor.hasCheckpoint) continue;
+        const auto role = static_cast<BlockRaceRole>(actor.checkpointRole);
+        const auto &passed = state.race.checkpointSlotsPassed;
+        if (role == BlockRaceRole::Checkpoint) passes = !at.raceGivenUp && actor.checkpointSlot < passed.count && at.currentLapCheckpointCount < passed.count && !passed.Get(actor.checkpointSlot);
+        else if (role == BlockRaceRole::FinishLine || role == BlockRaceRole::StartFinishLine) passes = !race::IsOver(at) && at.currentLapCheckpointCount >= at.requiredCheckpointCount;
+    }
+    return passes;
+}
+
+// The answer in such a substep: the present kernel's own, for the script looks at all of the car in the middle of it, and may change it.
+template <typename State>
+__device__ __noinline__ bool RespondWithScripts(const HipPackedSceneHeader *scene, ScriptRun &run, State &state, const nl::Touches &found, HipCarKept &kept) {
+    struct Contacts : nl::Touches {
+        std::uint32_t replacementOverflowCount = 0u;
+        float replacementSumX = 0.0f, replacementSumY = 0.0f, replacementSumZ = 0.0f;
+        __device__ __forceinline__ Contacts(const nl::Touches &its) : nl::Touches(its) {}
+    } contacts(found);
+    if (kept.wheels < 16u) nl::ForgetNormals(state, kept.wheels);   // (else nothing is left out)
+    if (collision::Respond<false, true, true, true, true>(scene, run.car, state, contacts, run) != collision::Status::Success) return false;
+    dynamics::PostCollision<true>(state.body, contacts);
+    if (kept.wheels < 16u) kept.wheels = 15u;
+    return true;
 }
 #endif
 
@@ -97,8 +132,9 @@ struct Lane {
     std::uint32_t evaluatorReported : 1;
     std::uint32_t raceCompleted : 1;
     std::uint32_t targetDone : 1;
+    std::uint32_t measures : 1;               // the time of its finish, which is in this tick, is being measured
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
-    __device__ __forceinline__ void Empty() { left = first = held = has = goes = finishes = looks = judging = waits = stops = hasNextEvent = evaluatorReported = raceCompleted = targetDone = 0u; }
+    __device__ __forceinline__ void Empty() { left = first = held = has = goes = finishes = looks = judging = waits = stops = hasNextEvent = evaluatorReported = raceCompleted = targetDone = measures = 0u; }
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const HipPackedStaticConfigurationHeader *Own([[maybe_unused]] const HipPackedStaticConfigurationHeader *constant) const {
@@ -345,10 +381,17 @@ struct Lane {
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && (!defined(FOREVERVALIDATOR_CORE_WIDE) || defined(FOREVERVALIDATOR_CORE_OTHERS))
         if (!nl::RespondTogether(scene, answer, state, touches, kept, answers)) { left = 0u; has = 0u; why = ResponseLeaves; }
         // (a finish: the present kernel keeps what its refinement needs)
-        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
 #else
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+            if (PassesWaypoint(scene, state, touches)) {
+                HipCarKept itsKept = kept;
+                const bool answered = RespondWithScripts(scene, scripts, state, touches, itsKept);
+                kept = itsKept;
+                if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
+                else if (finishes != 0u && state.race.progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
+            } else {
             const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
 #else   // (race clips change the car's numbers: from the car as it is, unless what is at hand is surely that)
             const char *const base = reinterpret_cast<const char *>(&drive);
@@ -359,12 +402,15 @@ struct Lane {
                 const bool answered = RespondAnyhow(scene, *Own(configuration), state, itsTouches, itsKept);
                 kept = itsKept;
                 if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
-                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
             } else
 #endif
             if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
-            else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+            else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+            }
+#endif
         }
 #endif
         __syncwarp();

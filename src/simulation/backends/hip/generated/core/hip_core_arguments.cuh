@@ -144,6 +144,8 @@ struct CoreArguments {
     DeviceSample *candidateBestSamples;
     std::uint32_t *finishCheckpointTicks;
     HipCandidatePhysicsState *finishCheckpointStates;
+    hip::finish::Refinement *finishRefinements;   // (null: the refinement's kernel measures every finish)
+    unsigned long long *finishBests;               // (EarlierFinishes)
     const HipSearchInputEvent *baselineInputs;
     const HipSearchInputEvent *candidateEvents;
     const std::int32_t *candidateInputValues;

@@ -4156,6 +4156,14 @@ struct BaselineSnapshots {
     std::uint32_t lastTick = 0u;
     const std::uint32_t *startTicks = nullptr;
     const std::uint32_t *order = nullptr;
+    // With scripts, what they had done by then: HipRaceScriptState and the
+    // memory, for each snapshot.
+    const std::uint32_t *scripts = nullptr;
+    std::uint32_t scriptWords = 0u;
+
+    __device__ const std::uint32_t *ScriptsAt(std::uint32_t snapshot, const std::uint32_t *atBranch) const {
+        return snapshot == 0u || scripts == nullptr ? atBranch : scripts + static_cast<std::size_t>(snapshot) * scriptWords;
+    }
     // What the baseline's programs remembered at each (TemporalHistory and
     // the lines behind it; null: they remember nothing).
     const std::uint64_t *histories = nullptr;
@@ -6662,6 +6670,9 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     if (!resumed && finishCheckpointTicks != nullptr) {
         finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     }
+    if constexpr (Scripted) {
+        if (!resumed) scriptLaunch.start = snapshots.ScriptsAt(snapshot, scriptLaunch.start);
+    }
     auto scripts = hip::race_scripts::OpenLaunch<Scripted>(
             state, configurationData, sceneData, scriptLaunch, slot, !resumed);
     // (over, unless this slice ends with it still running)
@@ -7242,7 +7253,7 @@ __global__ void RefineSearchFinishTimesKernel(
     const auto refines = [&](std::uint32_t slot) {
         DeviceSample &sample = candidateBestSamples[slot + 1u];
         if (!activeCandidates[slot] || !sample.valid ||
-            statuses[slot] != DeviceCandidateStatus::Success) {
+            statuses[slot] != DeviceCandidateStatus::Success || sample.preciseFinish) {   // (precise: the core has measured it)
             return false;
         }
         finishRefinements[slot] = {};
@@ -8223,6 +8234,7 @@ struct HipSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> snapshotWords;
     DeviceAllocation<std::uint64_t> snapshotHistories;   // (TemporalWords() for each)
     DeviceAllocation<std::uint32_t> snapshotRunning;
+    DeviceAllocation<std::uint32_t> snapshotScripts;   // (BaselineSnapshots::scripts)
     std::uint32_t snapshotCount = 0u;
     // Recorded, or tried: not again for this baseline.
     bool snapshotsTried = false;
@@ -8714,6 +8726,7 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(snapshotWords);
         ADD_BYTES(snapshotHistories);
         ADD_BYTES(snapshotRunning);
+        ADD_BYTES(snapshotScripts);
         ADD_BYTES(poolTaken);
         ADD_BYTES(aheadFacts);
         ADD_BYTES(poolLanes);
@@ -10089,6 +10102,9 @@ struct HipSearchExecutor::Impl {
         a.candidateBestSamples = candidateBestSamples.Get();
         a.finishCheckpointTicks = finishCheckpointTicks.Get();
         a.finishCheckpointStates = finishCheckpointStates.Get();
+        static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
+        a.finishRefinements = measures ? finishRefinements.Get() : nullptr;
+        a.finishBests = finishBests.Get();
         a.baselineInputs = baselineInputs.Get();
         a.candidateEvents = candidateEvents.Get();
         a.candidateInputValues = candidateInputValues.Get();
@@ -10250,7 +10266,7 @@ struct HipSearchExecutor::Impl {
     // (0: only at the branch). Up to the first tick judged, no program has
     // read anything of the attempt.
     std::uint32_t LastStartTick() const {
-        if (Scripted() || timelineTickCount < 2u) {
+        if (timelineTickCount < 2u) {
             return 0u;
         }
         if (!ProgramsReadSearch()) return timelineTickCount - 1u;
@@ -10273,9 +10289,13 @@ struct HipSearchExecutor::Impl {
         snapshots.lastTick = lastStartTick;
         snapshots.startTicks = startTicks.Get();
         snapshots.order = laneOrder.Get();
+        snapshots.scripts = snapshotScripts.Get();
+        snapshots.scriptWords = SnapshotScriptWords();
         snapshots.histories = snapshotHistories.Get();
         return snapshots;
     }
+    // Of a candidate's scripts what lasts (HipRaceScriptPlaces).
+    std::uint32_t SnapshotScriptWords() const { return Scripted() ? HipRaceScriptPlaces::Memory + scriptMemoryWords : 0u; }
 
     // The candidates that drive: of those that are alike only one.
     const bool *DrivingCandidates() const {
@@ -10402,13 +10422,22 @@ struct HipSearchExecutor::Impl {
         });
     }
 
+    void ReleaseSnapshots() {
+        snapshotCount = 0u;
+        snapshotWords.Reset();
+        snapshotHistories.Reset();
+        snapshotRunning.Reset();
+        snapshotScripts.Reset();
+    }
     // Memory for the baseline's snapshots; false: none are kept (the
     // candidates then begin at the branch).
     bool ReserveSnapshots() {
         constexpr std::uint32_t LeastInterval = 2u;
-        constexpr std::uint32_t MostSnapshots = 256u;
+        std::uint32_t MostSnapshots = 256u;
         snapshotCount = 0u;
         if (FOREVERVALIDATOR_SEARCH_SNAPSHOTS == 0) return false;
+        // (fewer of them for scripts with much memory)
+        while (MostSnapshots > 16u && std::size_t{MostSnapshots} * SnapshotScriptWords() * sizeof(std::uint32_t) > std::size_t{64u} << 20u) MostSnapshots /= 2u;
         snapshotInterval = std::max(
                 LeastInterval, (lastStartTick + MostSnapshots) / MostSnapshots);
         const std::uint32_t records = lastStartTick / snapshotInterval + 1u;
@@ -10418,11 +10447,10 @@ struct HipSearchExecutor::Impl {
                     static_cast<std::size_t>(records) *
                     SimulationRecordWords()) ||
             !snapshotHistories.Allocate(static_cast<std::size_t>(records) * TemporalWords()) ||
+            (Scripted() && !snapshotScripts.Allocate(static_cast<std::size_t>(records) * SnapshotScriptWords())) ||
             !snapshotRunning.Allocate(records)) {
             static_cast<void>(hipGetLastError());
-            snapshotWords.Reset();
-            snapshotHistories.Reset();
-            snapshotRunning.Reset();
+            ReleaseSnapshots();
             return false;
         }
         processorRecords = 0u;
@@ -10550,6 +10578,14 @@ struct HipSearchExecutor::Impl {
             if (error == hipSuccess && record != records) {
                 error = LaunchSimulation(launch, record != first, limits,
                                          snapshotRunning.Get() + record);
+                if (Scripted() && error == hipSuccess) {
+                    // (the baseline is the launch's only candidate)
+                    error = hipMemcpyAsync(
+                            snapshotScripts.Get() + record * std::size_t{SnapshotScriptWords()},
+                            scriptWords.Get(),
+                            SnapshotScriptWords() * sizeof(std::uint32_t),
+                            hipMemcpyDeviceToDevice);
+                }
                 if (error == hipSuccess && TemporalWords() != 0u) {   // (the baseline has the first place)
                     error = hipMemcpyAsync(
                             snapshotHistories.Get() + static_cast<std::size_t>(record) * TemporalWords(),
@@ -10690,6 +10726,9 @@ struct HipSearchExecutor::Impl {
                 scriptStackWords = std::min(
                         scriptStackWords * 4u,
                         configuration.scripts->stackWords);
+                // (they have the smaller memory; the next ones are made with the batch)
+                ReleaseSnapshots();
+                snapshotsTried = false;
                 if (!scriptWords.Allocate(
                             ScriptWords(configuration.maximumBatchSize))) {
                     if (slotCount > candidateCount) {
@@ -10958,6 +10997,7 @@ struct HipSearchExecutor::Impl {
         constexpr bool byCore = false, presentAlone = false;
 #endif
         error = hipMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
+        if (error == hipSuccess && finishBests.Bytes() != 0u) error = hipMemsetAsync(finishBests.Get(), 0xff, finishBests.Bytes());   // (none yet)
         if (pooled) {
             simulation.pool.taken = poolTaken.Get();
             simulation.pool.blocks = simulationBlocks;
@@ -11074,7 +11114,6 @@ struct HipSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
-                hipMemsetAsync(finishBests.Get(), 0xff, finishBests.Bytes());   // (none yet)
                 ForInputs(slotCount, [&](std::uint32_t first, std::uint32_t) {
                 hipMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
