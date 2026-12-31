@@ -469,11 +469,13 @@ bool SparseInsertionBatch() {
 
     std::uint32_t batchedReferences[capacity]{};
     std::uint32_t batchedSnapshotReferences[capacity]{};
-    HipSearchInputEvent batchedEdits[capacity]{};
-    HipSearchInputEvent batchedScratch[capacity]{};
+    // (as few places as its passes need: two for each of the five insertions, and the edit made before them)
+    constexpr std::uint32_t edits = 11u;
+    HipSearchInputEvent batchedEdits[edits]{};
+    HipSearchInputEvent batchedScratch[edits]{};
     sparse_candidate_events::Storage batchedStorage{
             batchedReferences, batchedSnapshotReferences,
-            batchedEdits, batchedScratch, 1u, capacity};
+            batchedEdits, batchedScratch, 1u, capacity, edits};
     sparse_candidate_events::Candidate batched(
             baseline, 11u, batchedStorage, 0u);
     batched.Initialize();

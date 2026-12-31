@@ -879,6 +879,18 @@ std::uint32_t CompactOutputEditCapacity(
                     insertedEdits));
 }
 
+// How many events the sparse candidates' passes can change at the most. (An insertion has two places while it is merged, with a hold or not.)
+std::uint32_t SparseEditCapacity(const CudaSearchExecutorConfiguration &configuration) {
+    std::uint64_t edits = CompactOutputEditCapacity(configuration);
+    for (const CudaSearchModifierConfiguration &modifier : configuration.modifiers) {
+        if (modifier.kind != CudaSearchModifierKind::InputInsertion) continue;
+        for (const CudaSearchChannel *channel : {&modifier.steering, &modifier.accelerate, &modifier.brake}) {
+            if (channel->enabled != 0u && channel->maximumHoldMs <= 0) edits += channel->maximumCount;
+        }
+    }
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(edits, 1u, configuration.maximumEventCount));
+}
+
 __device__ bool IsAnalog(const CudaSearchInputEvent &event) {
     return event.valueKind == 2u;
 }
@@ -4836,7 +4848,7 @@ __device__ __forceinline__ void GenerateSearchCandidate(
             eligibleIndices == nullptr
             ? nullptr
             : eligibleIndices +
-                      static_cast<std::uint64_t>(slot) * eventCapacity;
+                      static_cast<std::uint64_t>(sparseMutationPipeline ? worker : slot) * eventCapacity;
     DeviceMt19937 random(randomStateWords, worker, workers);
     std::uint32_t eventCount = baselineInputCount;
     sparse_events::Candidate sparseCandidate(
@@ -7437,6 +7449,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t compactInputCount = 0u;
     std::uint32_t sharedEligibleCount = 0u;
     std::uint32_t editCapacity = 0u;
+    std::uint32_t sparseEditCapacity = 0u;   // (sparse_events::Storage)
     std::uint32_t eraseCapacity = 0u;
     std::size_t editStorageBytes = 0u;
     std::uint32_t multiprocessorCount = 0u;
@@ -7935,7 +7948,7 @@ struct CudaSearchExecutor::Impl {
                 scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
-        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes();
+        const std::size_t making = randomStateWords.Bytes() + sparseSnapshotReferences.Bytes() + sparseScratchEdits.Bytes() + (sparseMutationPipeline ? eligibleIndices.Bytes() : 0u);
         bytesPerMade = making / GenerationWorkers(configuration.maximumBatchSize) + 1u;
         bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
@@ -8107,7 +8120,8 @@ struct CudaSearchExecutor::Impl {
                 sparseScratchEdits.Get(),
                 candidateStride,
                 static_cast<std::uint32_t>(
-                        configuration.maximumEventCount)};
+                        configuration.maximumEventCount),
+                sparseEditCapacity};
     }
 
     // The candidates' states carry stunts (CudaSearchStuntState).
@@ -8662,15 +8676,15 @@ struct CudaSearchExecutor::Impl {
             !nextPassBaselineEvents.Allocate(
                     needsPassBaselineEvents ? eventSlots : 0u) ||
             !nextEligibleIndices.Allocate(
-                    needsEligibleIndices ? eventSlots : 0u) ||
+                    !needsEligibleIndices ? 0u : sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !nextSparseReferences.Allocate(
                     sparseMutationPipeline ? eventSlots : 0u) ||
             !nextSparseSnapshotReferences.Allocate(
                     sparseMutationPipeline ? scratchSlots : 0u) ||
             !nextSparseEdits.Allocate(
-                    sparseMutationPipeline ? eventSlots : 0u) ||
+                    sparseMutationPipeline ? candidates * sparseEditCapacity : 0u) ||
             !nextSparseScratchEdits.Allocate(
-                    sparseMutationPipeline ? scratchSlots : 0u) ||
+                    sparseMutationPipeline ? static_cast<std::size_t>(GenerationWorkers(candidateCount)) * sparseEditCapacity : 0u) ||
             !nextEditBacking.Allocate(
                     editStorageAliasesTemporary
                             ? 0u : nextEditStorageBytes) ||
@@ -11178,6 +11192,10 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 ? CompactOutputEditCapacity(
                           preparedConfiguration)
                 : 0u;
+        // (what the passes can change at the most; each edit is one event's)
+        impl->sparseEditCapacity = impl->sparseMutationPipeline
+                ? SparseEditCapacity(preparedConfiguration)
+                : 0u;
         impl->eraseCapacity = impl->compactEditPipeline
                 ? static_cast<std::uint32_t>(
                           preparedConfiguration.baselineInputs.size())
@@ -11430,7 +11448,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->passBaselineEvents.Allocate(
                     impl->needsPassBaselineEvents ? eventSlots : 0u) ||
             !impl->eligibleIndices.Allocate(
-                    impl->needsEligibleIndices ? eventSlots : 0u) ||
+                    !impl->needsEligibleIndices ? 0u : impl->sparseMutationPipeline ? scratchSlots : eventSlots) ||
             !impl->sharedEligibleIndices.Allocate(
                     sharedEligibleIndices.size()) ||
             !impl->sparseReferences.Allocate(
@@ -11438,9 +11456,9 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->sparseSnapshotReferences.Allocate(
                     impl->sparseMutationPipeline ? scratchSlots : 0u) ||
             !impl->sparseEdits.Allocate(
-                    impl->sparseMutationPipeline ? eventSlots : 0u) ||
+                    impl->sparseMutationPipeline ? candidates * impl->sparseEditCapacity : 0u) ||
             !impl->sparseScratchEdits.Allocate(
-                    impl->sparseMutationPipeline ? scratchSlots : 0u) ||
+                    impl->sparseMutationPipeline ? static_cast<std::size_t>(Impl::GenerationWorkers(preparedConfiguration.maximumBatchSize)) * impl->sparseEditCapacity : 0u) ||
             !impl->editBacking.Allocate(
                     impl->editStorageAliasesTemporary
                             ? 0u
