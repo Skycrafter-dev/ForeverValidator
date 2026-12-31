@@ -37,24 +37,21 @@ public:
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
     static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
-    // The most memory that a table may take on a card with so much free: half of what an allocation may take there (GpuAllocationFitsBudget). A session whose batch grows and finds too little gives the table up.
-    static std::size_t Limit(std::size_t available, std::size_t total) {
-        const std::size_t unused = CardFreeMemory(available), kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
-        return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), unused > kept ? (unused - kept) / 2u : std::size_t{0});
-    }
+    // The most memory that a table may take on a card with so much free. (Half of it and not an eighth: a table of a whole race, made anew three times in a batch and four times slower than none.)
+    static std::size_t Limit(std::size_t available) { return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u); }
 
     // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
     bool Make(const void *scene, const nearlist::Built &near, const nearlist::Car &car, const std::vector<GmVec3> &path) {
         std::size_t available = 0u, total = 0u;
         if (hipMemGetInfo(&available, &total) != hipSuccess || path.empty()) return false;
-        limit = Limit(available, total);
-        // All of the map, or as wide a part of it round the run as takes no more than half of the memory.
+        limit = Limit(available);
+        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory.
         const nearlist::MapAround around(scene, near);
         const double most = path.size() > 1u ? Said("FOREVERVALIDATOR_CORE_MAP_ASIDE", 1.0e6) : 600.0; double region[6]; bool found = false;
         for (const double aside : {1.0e6, 256.0, 128.0, 64.0}) {
             const std::size_t its = around.Region(path, std::min(aside, most), region); double all = 1.0; bool sane = true;
             for (int a = 0; a < 3; ++a) { sane = sane && region[a] >= -1.0e6 && region[3 + a] <= 1.0e6; all *= (region[3 + a] - region[a]) / nearlist::BlockSize; }
-            if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / 2.0) { found = true; break; }
+            if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / 3.0) { found = true; break; }
         }
         if (!found) return false;
         plan.Prepare(scene, near, car, region);
@@ -472,7 +469,7 @@ private:
         ~Making() { Now() = false; }
         static bool &Now() { static thread_local bool now = false; return now; }
     };
-    static std::size_t LimitNow() { std::size_t available = 0u, total = 0u; return hipMemGetInfo(&available, &total) == hipSuccess ? CoreMap::Limit(available, total) : 0u; }
+    static std::size_t LimitNow() { std::size_t available = 0u, total = 0u; return hipMemGetInfo(&available, &total) == hipSuccess ? CoreMap::Limit(available) : 0u; }
     static std::mutex &Mutex() { static std::mutex *const mutex = new std::mutex; return *mutex; }
     static std::vector<One> &All() { static std::vector<One> *const all = new std::vector<One>; return *all; }   // (never freed: at the program's end there may be no card any more)
     CoreMap *mine = nullptr;
