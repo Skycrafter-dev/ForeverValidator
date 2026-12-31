@@ -7482,6 +7482,11 @@ struct CudaSearchExecutor::Impl {
     // for it: the scene as its contact search wants it, the triangles near
     // each block's cars, and the candidates it leaves to the present kernel.
     bool usesCore = false;
+    std::uint32_t coreScratchShare = FOREVERVALIDATOR_CORE_SCRATCH_SHARE;   // (ShareScratch)
+    std::unique_ptr<CudaPackedStaticConfigurationHeader> coreLater;   // of a session that had no memory for the core
+    std::chrono::steady_clock::time_point coreTriedAt;
+    bool coreWaited = false;         // (Mend: it waited for that memory already)
+    bool batchBuffersLost = false;   // (ResizeBatchCapacity, inPlace)
     bool gearedDrive = false;   // every car's (force model 6)
     SimulationKernelMetrics coreKernelMetrics, coreTableMetrics;   // (the second: the kernel that asks the map table)
     std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
@@ -7527,8 +7532,15 @@ struct CudaSearchExecutor::Impl {
         return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
     }
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
-    bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) const {
+    // The warps that a launch for so many has (coreNear: some 300 KB each).
+    std::size_t CoreWarps(std::size_t candidates) const {
+        const std::uint32_t warps = CoreLanes(candidates) / CoreBlockSize;
+        return std::max(static_cast<std::size_t>(CoreBlocks(warps)) * coreStep, static_cast<std::size_t>(CoreTableBlocks(warps)));
+    }
+    bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order, DeviceAllocation<nearlist::Back> &backs) const {
         const std::size_t lanes = CoreLanes(candidates);
+        // (as many as before: their memory stays)
+        if (CoreWarps(candidates) != coreNear.Count() && !backs.Allocate(CoreWarps(candidates))) return false;
         return cold.Allocate(lanes + 10u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
     // (with stunts, twice: as the record was saved, and as they are)
@@ -7624,7 +7636,7 @@ struct CudaSearchExecutor::Impl {
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
-            !coreNear.Allocate(std::max(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep, static_cast<std::size_t>(CoreTableBlocks(UINT32_MAX)))) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
+            !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7632,9 +7644,14 @@ struct CudaSearchExecutor::Impl {
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
             coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            // (once more when there is more of it: Mend)
+            if (coreLater == nullptr) coreLater = std::make_unique<CudaPackedStaticConfigurationHeader>(packed);
+            coreTriedAt = std::chrono::steady_clock::now();
             return refuse("memory");
         }
         usesCore = true;
+        coreLater.reset();
+        ShareScratch();
 #if FOREVERVALIDATOR_CORE_MAP
         if (!tabled) return;
         CoreMapUse::Key key;
@@ -8053,11 +8070,50 @@ struct CudaSearchExecutor::Impl {
         std::uint32_t most = ResidentBlocks();
 #if FOREVERVALIDATOR_SEARCH_CORE
         // (the core has no use for it, and leaves few ticks to the present kernel. It is by far the most of a session's memory: 1.6 GB on a RTX 5060)
-        if (usesCore) most = std::max(1u, most / FOREVERVALIDATOR_CORE_SCRATCH_SHARE);
+        if (usesCore) most = std::max(1u, most / coreScratchShare);
 #endif
         return static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(blocks, most) *
                 SimulationBlockSize);
+    }
+
+#if FOREVERVALIDATOR_SEARCH_CORE
+    // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
+    // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts).
+    void ShareScratch() {
+        coreScratchShare = FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
+        std::size_t available = 0u, total = 0u;
+        if (cudaMemGetInfo(&available, &total) != cudaSuccess) return;
+        available = CardFreeMemory(available);
+        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
+        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u), room = available > kept ? available - kept : 0u;
+        while (coreScratchShare < 16u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > room / 8u) coreScratchShare *= 2u;
+    }
+#endif
+
+    // What a session that ran short of memory lacks, once there is more: whether it can run. (Without the core a batch of whole races took
+    // 38 s in place of 0.4: worth up to 2 s of waiting for what others may only take for a moment, once.)
+    bool Mend(const std::function<bool()> &cancellationRequested) {
+        if (batchBuffersLost && !ResizeBatchCapacity(configuration.maximumBatchSize, nullptr)) return false;
+#if FOREVERVALIDATOR_SEARCH_CORE
+        if (coreLater != nullptr && (!coreWaited || std::chrono::steady_clock::now() - coreTriedAt >= std::chrono::seconds(2))) {
+            const CudaPackedStaticConfigurationHeader packed = *coreLater;
+            int device = 0;
+            cudaDeviceProp properties{};
+            for (std::uint32_t tries = coreWaited ? 1u : 9u; tries != 0u && !usesCore; --tries) {
+                if (cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&properties, device) == cudaSuccess) PrepareCore(packed, properties);
+                if (usesCore || tries == 1u || (cancellationRequested && cancellationRequested())) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            coreWaited = !usesCore;
+            coreTriedAt = std::chrono::steady_clock::now();
+            if (usesCore) {
+                ahead.Drop();
+                UpdateResidentBytes();
+            }
+        }
+#endif
+        return true;
     }
 
     // How many times the GPU's fill of blocks a launch of so many is.
@@ -8312,6 +8368,7 @@ struct CudaSearchExecutor::Impl {
                 grown = ResizeBatchCapacity(candidateCount, diagnostic);
             }
 #endif
+            if (!grown && !batchBuffersLost) grown = ResizeBatchCapacity(candidateCount, diagnostic, true);
             if (!grown) return false;
         } else if (diagnostic != nullptr) {
             diagnostic->clear();
@@ -8324,7 +8381,7 @@ struct CudaSearchExecutor::Impl {
     std::uint64_t BatchBytes(std::uint32_t candidateCount) const {
         std::uint64_t bytes = std::uint64_t{candidateCount} * bytesPerSlot + std::uint64_t{GenerationWorkers(candidateCount)} * bytesPerMade + std::uint64_t{ScratchLanes(candidateCount)} * LaneBytes(collisionShapeCount);
 #if FOREVERVALIDATOR_SEARCH_CORE
-        if (usesCore) bytes += CoreLanes(candidateCount) * (CoreRecordWords() + 4u) * sizeof(std::uint32_t);
+        if (usesCore) bytes += CoreLanes(candidateCount) * (CoreRecordWords() + 4u) * sizeof(std::uint32_t) + CoreWarps(candidateCount) * sizeof(nearlist::Back);
 #endif
         return bytes;
     }
@@ -8352,9 +8409,12 @@ struct CudaSearchExecutor::Impl {
         return configuration.maximumBatchSize / candidateCount * candidateCount;
     }
 
+    // inPlace: where the new buffers do not fit beside the old ones, those go first (nothing in them outlasts a batch), and come again when the
+    // new ones do not fit then either.
     bool ResizeBatchCapacity(
             std::uint32_t candidateCount,
-            std::string *diagnostic) {
+            std::string *diagnostic,
+            bool inPlace = false) {
         ahead.Drop();
         const std::uint64_t eventSlots64 =
                 static_cast<std::uint64_t>(candidateCount) *
@@ -8495,10 +8555,12 @@ struct CudaSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextPoolLanes, nextAheadFacts;
 #if FOREVERVALIDATOR_SEARCH_CORE
         DeviceAllocation<std::uint32_t> nextCoreCold, nextCoreRecords, nextCarOrder;
+        DeviceAllocation<nearlist::Back> nextCoreNear;
 #endif
         DeviceAllocation<std::uint32_t> nextScriptWords;
         DeviceAllocation<std::uint64_t> nextTemporalHistories;
-        if (!nextCandidateBestSamples.Allocate(winnerSlots) ||
+        const auto refused = [&]() -> bool {
+            return !nextCandidateBestSamples.Allocate(winnerSlots) ||
             !nextFinishRefinements.Allocate(
                     configuration.evaluator.kind ==
                                     CudaSearchEvaluatorKind::FinishTime
@@ -8557,7 +8619,7 @@ struct CudaSearchExecutor::Impl {
             !nextMeshCellScratch.Allocate(meshCellSlots) ||
             !nextResponseOrderScratch.Allocate(collisionSlots) ||
 #if FOREVERVALIDATOR_SEARCH_CORE
-            (usesCore && !AllocateCoreCars(candidates, nextCoreCold, nextCoreRecords, nextCarOrder)) ||
+            (usesCore && !AllocateCoreCars(candidates, nextCoreCold, nextCoreRecords, nextCarOrder, nextCoreNear)) ||
 #endif
             !nextAheadFacts.Allocate(candidateCount > askedBatchSize ? candidates : 0u) ||
             !nextScriptWords.Allocate(ScriptWords(candidates)) ||
@@ -8565,7 +8627,53 @@ struct CudaSearchExecutor::Impl {
             !nextSimulationResume.Allocate(
                     newLanes ? SimulationResumeSlots(lanesWanted) : 0u) ||
             !nextTemporalHistories.Allocate(candidates * TemporalStride()) ||
-            !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u)) {
+            !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u);
+        };
+        bool isShort = refused();
+        if (isShort && inPlace) {
+            const auto drop = [&] {
+                nextCandidateBestSamples.Reset(); nextFinishRefinements.Reset(); nextFinishCheckpointStates.Reset(); nextFinishCheckpointTicks.Reset();
+                nextRandomStateWords.Reset(); nextCandidateEvents.Reset(); nextCandidateInputValues.Reset(); nextTemporaryEvents.Reset();
+                nextPassBaselineEvents.Reset(); nextEligibleIndices.Reset(); nextSparseReferences.Reset(); nextSparseSnapshotReferences.Reset();
+                nextSparseEdits.Reset(); nextSparseScratchEdits.Reset(); nextEditBacking.Reset(); nextEventCounts.Reset(); nextMutationCounts.Reset();
+                nextStatuses.Reset(); nextActiveCandidates.Reset(); nextStartTicks.Reset(); nextAlikeWords.Reset(); nextDrivingCandidates.Reset();
+                nextLaneOrder.Reset(); nextStartKeys.Reset(); nextChunkBests.Reset(); nextCollisionScratch.Reset(); nextShapeCollisionScratch.Reset();
+                nextShapeWorldScratch.Reset(); nextMovingBoundsScratch.Reset(); nextSurfaceHitScratch.Reset(); nextMeshRangeScratch.Reset();
+                nextMeshCellScratch.Reset(); nextResponseOrderScratch.Reset(); nextSimulationResume.Reset(); nextPoolLanes.Reset();
+                nextAheadFacts.Reset(); nextScriptWords.Reset(); nextTemporalHistories.Reset();
+#if FOREVERVALIDATOR_SEARCH_CORE
+                nextCoreCold.Reset(); nextCoreRecords.Reset(); nextCarOrder.Reset(); nextCoreNear.Reset();
+#endif
+            };
+            drop();
+            static_cast<void>(cudaGetLastError());
+            [[maybe_unused]] std::size_t before = 0u, total = 0u, gone = residentBytes;
+            static_cast<void>(cudaMemGetInfo(&before, &total));
+            candidateBestSamples.Reset(); finishRefinements.Reset(); finishCheckpointStates.Reset(); finishCheckpointTicks.Reset();
+            randomStateWords.Reset(); candidateEvents.Reset(); candidateInputValues.Reset(); temporaryEvents.Reset(); passBaselineEvents.Reset();
+            eligibleIndices.Reset(); sparseReferences.Reset(); sparseSnapshotReferences.Reset(); sparseEdits.Reset(); sparseScratchEdits.Reset();
+            editBacking.Reset(); eventCounts.Reset(); mutationCounts.Reset(); statuses.Reset(); activeCandidates.Reset(); startTicks.Reset();
+            alikeWords.Reset(); drivingCandidates.Reset(); laneOrder.Reset(); startKeys.Reset(); chunkBests.Reset(); collisionScratch.Reset();
+            shapeCollisionScratch.Reset(); shapeWorldScratch.Reset(); movingBoundsScratch.Reset(); surfaceHitScratch.Reset();
+            meshRangeScratch.Reset(); meshCellScratch.Reset(); responseOrderScratch.Reset(); simulationResume.Reset(); poolLanes.Reset();
+            aheadFacts.Reset(); scriptWords.Reset(); temporalHistories.Reset();
+#if FOREVERVALIDATOR_SEARCH_CORE
+            coreCold.Reset(); coreRecords.Reset(); carOrder.Reset(); coreNear.Reset();
+#endif
+            scratchLanes = 0u;
+            batchBuffersLost = true;
+            UpdateResidentBytes();
+#if defined(__HIP_PLATFORM_AMD__)
+            // (what was freed is in the card's count a moment later)
+            gone -= std::min<std::size_t>(gone, residentBytes);
+            const auto from = std::chrono::steady_clock::now();
+            for (std::size_t now = 0u; cudaMemGetInfo(&now, &total) == cudaSuccess && CardFreeMemory(now) < before + gone / 10u * 9u && std::chrono::steady_clock::now() - from < std::chrono::milliseconds(250);) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+#endif
+            if (ResizeBatchCapacity(candidateCount, diagnostic)) return true;
+            static_cast<void>(ResizeBatchCapacity(configuration.maximumBatchSize, nullptr));   // (else at the next batch: Mend)
+            return false;
+        }
+        if (isShort) {
             static_cast<void>(cudaGetLastError());
             if (diagnostic != nullptr) {
                 *diagnostic =
@@ -8624,12 +8732,14 @@ struct CudaSearchExecutor::Impl {
         coreCold = std::move(nextCoreCold);
         coreRecords = std::move(nextCoreRecords);
         carOrder = std::move(nextCarOrder);
+        if (nextCoreNear.Count() != 0u) coreNear = std::move(nextCoreNear);
 #endif
         aheadFacts = std::move(nextAheadFacts);
         scriptWords = std::move(nextScriptWords);
         temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
         scratchLanes = lanesWanted;
+        batchBuffersLost = false;
         UpdateResidentBytes();
         if (diagnostic != nullptr) {
             diagnostic->clear();
@@ -9536,6 +9646,14 @@ struct CudaSearchExecutor::Impl {
     CudaSearchBatchExecution RunBatch(
             std::uint64_t firstCandidateId, std::uint32_t candidateCount,
             const std::function<bool()> &cancellationRequested) {
+        if ((batchBuffersLost || coreLater != nullptr) && !Mend(cancellationRequested)) {
+            CudaSearchBatchExecution result;
+            result.status = CudaSearchStatus::CapacityExceeded;
+            result.firstCandidateId = firstCandidateId;
+            result.candidateCount = candidateCount;
+            result.diagnostic = "CUDA search device allocation failed: the batch's buffers have no room any more";
+            return result;
+        }
         if (candidateCount == 0u || candidateCount > askedBatchSize || !RunsAhead()) {
             ahead.Drop();
             return ExecuteFilled(firstCandidateId, candidateCount, false, cancellationRequested, candidateCount);
@@ -9767,6 +9885,8 @@ struct CudaSearchExecutor::Impl {
         result.residentDeviceBytes = AskedBytes();
         result.bytesPerCandidate = bytesPerCandidate;
         result.bytesPerLane = LaneBytes(collisionShapeCount);
+        const std::uint64_t held = BatchBytes(configuration.maximumBatchSize), fixed = residentBytes > held ? residentBytes - held : 0u;
+        for (std::size_t k = 0u; k < result.sessionBytes.size(); ++k) result.sessionBytes[k] = fixed + BatchBytes(1u << k);
 #if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
         if (coreMap.Get() != nullptr) result.releasableBytes = coreMap.Get()->Bytes();
 #endif

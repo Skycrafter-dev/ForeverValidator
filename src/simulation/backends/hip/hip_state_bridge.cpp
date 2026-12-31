@@ -211,6 +211,7 @@ CudaSearchBatchExecution ToCudaResult(
     result.bytesPerCandidate = source.bytesPerCandidate;
     result.bytesPerLane = source.bytesPerLane;
     result.releasableBytes = source.releasableBytes;
+    result.sessionBytes = source.sessionBytes;
     result.lanes = source.lanes;
     result.mostLanes = source.mostLanes;
     result.diagnostic = source.diagnostic;
