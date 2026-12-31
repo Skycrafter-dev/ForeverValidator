@@ -605,6 +605,7 @@ struct HipSearchBatchExecution {
     // and the batch's longest launch (ms).
     std::uint32_t simulationLaunches = 0u;
     double longestLaunchMilliseconds = 0.0;
+    std::string longestLaunch;   // which it was, in words
     // Around walls: times the batch ran again after filling the corners it
     // needed (its time includes those runs and fills).
     std::uint32_t aroundWallsReruns = 0u;
