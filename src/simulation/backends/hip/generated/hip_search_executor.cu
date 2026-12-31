@@ -17,6 +17,7 @@
 #include <forevervalidator/experimental/temporal_history.h>
 #include <forevervalidator/experimental/trigger_zone.h>
 #include "simulation/backends/gpu_memory_budget.h"
+#include "simulation/backends/launch_start.h"
 #include "simulation/backends/run_on_threads.h"
 
 #include <hip/hip_runtime.h>
@@ -546,6 +547,13 @@ struct SliceLimits {
     }
 };
 
+constexpr std::uint32_t SliceSlots = 3u;   // (SlicedLaunch::kSlots)
+// When the first block of this launch began (launch_start.h). word: 0 before it.
+__device__ __forceinline__ std::uint64_t LaunchStarted(std::uint32_t *word) {
+    const std::uint64_t now = hip::SliceTimer();
+    return LaunchBegan(now, atomicCAS(word, 0u, LaunchMark(now)));
+}
+
 // Words the GPU copies to and the host reads after an event (page-locked).
 class PinnedWords {
 public:
@@ -588,7 +596,7 @@ private:
 // (the GPU may run fewer of the launch's blocks at once than it reports).
 class SlicedLaunch {
 public:
-    static constexpr std::uint32_t kSlots = 3u;
+    static constexpr std::uint32_t kSlots = SliceSlots;
 
     template <typename Launch, typename Cancel>
     hipError_t Run(
@@ -689,7 +697,9 @@ private:
         }
         hipEventRecord(slice.started.Get());
         slice.apart = slice.two = false;
+        // (and behind the slots' words, when each one's launch began)
         hipError_t error = hipMemsetAsync(runningDevice + slot, 0, sizeof(*runningDevice));
+        if (error == hipSuccess) error = hipMemsetAsync(runningDevice + kSlots + slot, 0, sizeof(*runningDevice));
         if (error == hipSuccess) {
             error = launch(resumed, limits, runningDevice + slot);
         }
@@ -6499,7 +6509,9 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         BaselineSnapshots snapshots,
         const DistanceBounds *__restrict__ distanceBounds,
         HipRaceScriptLaunch scriptLaunch) {
-    const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
+    // (a launch may have more blocks than the card runs at once, two for each place on an RX 9070 XT: those that come later have the time that is
+    // left and not a slice of their own: a tick of each car at the least, or none where the cars can wait in their records)
+    const std::uint64_t started = limits.time == 0u ? 0u : pool.taken != nullptr ? LaunchStarted(running + SliceSlots) : SliceTimer();
     const bool sliced = resumedLaunch || limits.Any();
     // Runs one candidate, whole or within the slice's limits; whether it is
     // to go on in a later slice. The worker (this thread) has the scratch
@@ -7161,8 +7173,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 held = 0u;
                 // (others may be left that no block has taken. One that has
                 // only seen candidates with nothing to run goes on)
-                const bool over = !first && limits.time != 0u &&
-                        worked != 0u &&
+                const bool over = (first ? pool.cold != nullptr : worked != 0u) && limits.time != 0u &&
                         SliceTimer() - started >= limits.time;
                 block = *reinterpret_cast<volatile std::uint32_t *>(
                         pool.taken);
@@ -12532,7 +12543,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->captureResume.Allocate(
                     impl->Sliced() ? CaptureResumeWords() : 0u) ||
             !impl->sliceRunning.Allocate(
-                    impl->Sliced() ? SlicedLaunch::kSlots : 0u) ||
+                    impl->Sliced() ? 2u * SlicedLaunch::kSlots : 0u) ||
             (impl->Sliced() &&
              !impl->sliceRunningHost.Allocate(SlicedLaunch::kSlots)) ||
             !impl->cancellation.Allocate() ||
