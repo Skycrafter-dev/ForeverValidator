@@ -4,9 +4,8 @@
 #include "engine/core/binary32_math.h"
 #include "simulation/backends/cuda/cuda_state_layout.h"
 #include "simulation/runtime/replay_stunt_judge.h"
-#include "simulation/runtime/replay_stunt_sidecar.h"
 #include "simulation/runtime/replay_simulation_session.h"
-#include "validation/api/physics_sandbox_twin_test_access.h"
+#include "validation/api/physics_sandbox_runtime_test_access.h"
 
 #include <algorithm>
 #include <array>
@@ -103,13 +102,6 @@ public:
     void Observe(const CTrackManiaRace::RuntimeClone &observed, std::uint32_t respawns) {
         Check(observed.replayStuntStateAvailable, "real tick packet missing");
         tick_ = observed.replayStuntState.tickTimeMs;
-        if (!sidecar_.ready) {
-            Check(judge::Resume(sidecar_,state_,static_cast<std::uint32_t>(events_.count),
-                                tick_,observed.replayStuntState.inputQueryTimeOffsetMs),
-                  "real sidecar seed");
-        }
-        Check(judge::Advance<GameMath>(sidecar_,observed.replayStuntState,respawns) ==
-              judge::Status::Success, "chronological real sidecar");
         for (std::uint32_t i = 0u; i < respawns; ++i) {
             judge::ApplyRespawnPenalty(state_);
             ++totals_.respawns;
@@ -117,17 +109,6 @@ public:
         Check(judge::UpdateState<GameMath>(state_, events_, observed.replayStuntState) ==
               judge::Status::Success, "real tick update status");
         Compare(observed);
-        Check(sidecar_.score.stuntsScore == observed.stuntsScore &&
-              sidecar_.events.count == observed.stuntEvents.size() &&
-              sidecar_.score.stuntChain == observed.replayStuntChain &&
-              sidecar_.score.stuntTakeoffTick == observed.replayStuntTakeoffTick &&
-              Equal(sidecar_.score.stuntRotation,observed.replayStuntRotation) &&
-              sidecar_.score.stuntScoreAtTimeLimit.present ==
-                      observed.replayStuntScoreAtTimeLimit.has_value(),
-              "real sidecar state");
-        if (observed.replayStuntScoreAtTimeLimit)
-            Check(sidecar_.score.stuntScoreAtTimeLimit.value ==
-                  *observed.replayStuntScoreAtTimeLimit, "real sidecar score latch");
     }
     void Tick(const ReplayStuntSimulationState &state) {
         tick_ = state.tickTimeMs;
@@ -247,7 +228,6 @@ private:
     CTrackManiaRace oracle_;
     CudaStuntState state_{}, branchState_{};
     BoundedEvents events_{}, branchEvents_{};
-    judge::CandidateSidecar sidecar_{};
     Totals &totals_;
     std::uint32_t id_, tick_ = 0u;
     std::size_t counted_ = 0u;
@@ -327,7 +307,7 @@ T Require(forevervalidator::experimental::PhysicsSandboxResult<T> result, const 
 void RealTrace(const char *packs, const char *replay, std::uint32_t id) {
     using namespace forevervalidator;
     using namespace forevervalidator::experimental;
-    using Access = forevervalidator::experimental::twin_test::PhysicsSandboxTwinTestAccess;
+    using Access = forevervalidator::experimental::runtime_test::PhysicsSandboxRuntimeTestAccess;
     const auto size = std::filesystem::file_size(replay);
     if (!size || size > 2000000u) throw std::runtime_error("invalid fixture size");
     AssetBytes bytes(static_cast<std::size_t>(size));
@@ -376,60 +356,6 @@ void RealTrace(const char *packs, const char *replay, std::uint32_t id) {
               << " at " << view.timeMs << " ms\n";
 }
 
-void Sidecars() {
-    using judge::Status;
-    auto require = [](bool ok,const char *label) {
-        if (!ok) throw std::runtime_error(std::string("sidecar: ") + label);
-    };
-    judge::CandidateSidecar source{};
-    require(judge::Advance<GameMath>(source,Frame(0u,10u,0,0,0,0,true,false),0u) ==
-            Status::NotReady, "uninitialized");
-    require(!judge::Begin(source,25000u,UINT32_MAX - 5u,10u), "clock overflow");
-    require(judge::Begin(source,25000u,0u,10u), "initialize");
-    auto start = Frame(0u,10u,0,0,0,0,true,false);
-    start.raceStart = true;
-    require(judge::Advance<GameMath>(source,start,0u) == Status::Success,"first packet");
-    require(judge::Advance<GameMath>(source,start,1u) == Status::DiscontinuousTick,
-            "reject duplicate before applying respawn or score");
-    require(judge::Advance<GameMath>(source,Frame(20u,10u,0,0,0,0,true,false),1u) ==
-            Status::DiscontinuousTick, "reject gap before applying respawn or score");
-    require(judge::Advance<GameMath>(source,Frame(10u,20u,0,0,0,0,true,false),1u) ==
-            Status::DiscontinuousTick, "reject changed tick period");
-    require(source.nextTickMs == 10u && source.score.stuntInputHistorySize == 1u,
-            "refused advancement left a usable next tick");
-    for (std::uint32_t at = 10u; at <= 350u; at += 10u) {
-        auto packet = Frame(at,10u,static_cast<float>(at)*0.004f,0,0,1.5f,false,false);
-        require(judge::Advance<GameMath>(source,packet,0u) == Status::Success,"air");
-    }
-    judge::CandidateSidecar parked = source; // physical lane may be discarded here
-    require(!judge::Resume(parked,source.score,source.events.count,370u,10u) &&
-            parked.nextTickMs == 360u, "resume rejected an incompatible prefix");
-    judge::CandidateSidecar resumed;
-    require(judge::Resume(resumed,parked.score,parked.events.count,360u,10u),
-            "resume occupied histories at original tick");
-    judge::CandidateSidecar full = parked;
-    full.events.count = 4000u;
-    for (std::uint32_t at = 360u; at <= 700u; at += 10u) {
-        const bool land = at == 700u;
-        auto packet = Frame(at,10u,static_cast<float>(at)*0.004f,0,0,land?0.0f:1.5f,land,false);
-        require(judge::Advance<GameMath>(resumed,packet,0u) == Status::Success &&
-                judge::Advance<GameMath>(source,packet,0u) == Status::Success,"branch continuation");
-        require(judge::Advance<GameMath>(full,packet,0u) == Status::Success,
-                "a race with many events goes on");
-    }
-    require(resumed.events.count == 1u && resumed.events.count == source.events.count &&
-            resumed.score.stuntsScore > 0u && resumed.score.stuntsScore == source.score.stuntsScore &&
-            Equal(resumed.score.stuntRotation,source.score.stuntRotation), "restored winner");
-    require(full.ready && full.events.count == 4001u &&
-            full.score.stuntsScore == source.score.stuntsScore, "the events' number changes the score");
-    const auto settle = Frame(710u,10u,0,0,0,0,true,false);
-    require(judge::Advance<GameMath>(resumed,settle,UINT32_MAX) == Status::Success &&
-            resumed.score.stuntsScore == 0u && resumed.events.count == 1u, "batched respawn saturation");
-    std::cout << "Stunts candidate sidecar: " << sizeof(judge::CandidateSidecar)
-              << " bytes; nonzero branched score " << source.score.stuntsScore
-              << "; chronology, many events and resumed history passed\n";
-}
-
 void Capacity() {
     CudaStuntState state{};
     BoundedEvents sink{};
@@ -450,7 +376,6 @@ int main(int argc, char **argv) {
         Totals totals;
         for (std::uint32_t i = 0u; i < 144u; ++i) Exercise(i, totals);
         Capacity();
-        Sidecars();
         std::cout << totals.observations << " exact CPU Stunts comparisons, "
                   << totals.newEvents << " new events, " << totals.badLandings << " bad landings, "
                   << totals.masterJumps << " master jumps, " << totals.combos << " combo events, "

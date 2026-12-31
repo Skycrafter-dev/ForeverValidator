@@ -6,7 +6,7 @@
 
 A wave's scratch (its threads' stacks, rounded up to 1 KB, or 256 bytes from gfx11 on) follows the one before. Waves whole
 multiples of 4 KB apart share the same few places of the memory system: measured on an RX 9070 XT, 4 KB 7% slower, 16 KB 3
-times slower, 8 KB a display reset (src/twin/gpu/tw_gpu_capacity.h, ScratchSizeSafe, the same rule). The size is whatever the
+times slower, 8 KB a display reset (src/simulation/backends/hip/hip_scratch_size.h, ScratchSizeSafe, the same rule). The size is whatever the
 compiler needed, another one after any edit and on every target. So the stack each thread is GIVEN grows here by up to 48
 bytes that no code uses: the kernel's descriptor and its metadata name the size, its code does not change.
 

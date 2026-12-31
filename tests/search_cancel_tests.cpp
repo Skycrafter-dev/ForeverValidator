@@ -5,8 +5,8 @@
 // it, and one that begins with nothing has to end at the same best attempt.)
 // For the maps and rules that have kernels of
 // their own, at small and large batches, stopped after different times.
-// <replays folder> [cuda|hip|twin|twin-gpu ...] [part=1/9] [batch=64 ...]
-// [patience=25] (no engine: what the build has, but for the last; a part: every
+// <replays folder> [cuda|hip ...] [part=1/9] [batch=64 ...]
+// [patience=25] (no engine: what the build has; a part: every
 // ninth of the Cases; batch: these sizes only; patience: seconds a step may
 // take, for a card's kernels built for the processor)
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
@@ -75,15 +75,11 @@ constexpr int DelaysMs[] = {0, 1, 3, 8, 20, 45, 0, 90};
 struct Engine {
     const char *name;
     SimulationBackend backend;
-    bool twin;
-    bool twinGpu;
 };
 
 constexpr Engine Engines[] = {
-        {"cuda", SimulationBackend::Cuda, false, false},
-        {"hip", SimulationBackend::Hip, false, false},
-        {"twin", SimulationBackend::OptimizedCpu, true, false},
-        {"twin-gpu", SimulationBackend::OptimizedCpu, true, true},
+        {"cuda", SimulationBackend::Cuda},
+        {"hip", SimulationBackend::Hip},
 };
 
 // Ends the test when a step takes this long.
@@ -116,8 +112,7 @@ private:
     std::thread thread_;
 };
 
-PhysicsSandboxCudaSearchConfiguration Configuration(const Engine &engine,
-                                                    const Case &one,
+PhysicsSandboxCudaSearchConfiguration Configuration(const Case &one,
                                                     std::uint32_t batch) {
     PhysicsSandboxCudaSearchConfiguration configuration;
     configuration.maximumBatchSize = batch;
@@ -148,12 +143,6 @@ PhysicsSandboxCudaSearchConfiguration Configuration(const Engine &engine,
                              {Op::Constant, Value::Speed, 1.0, 0.0, 0.0},
                              {Op::Greater, Value::Speed, 0.0, 0.0, 0.0}};
         configuration.condition = fast;
-    }
-    if (engine.twin) {
-        PhysicsSandboxTwinSearchOptions twin;
-        twin.threads = 2u;
-        twin.gpu = engine.twinGpu;
-        configuration.twin = twin;
     }
     return configuration;
 }
@@ -222,12 +211,10 @@ bool Check(const std::string &packs, const std::string &bytes, const Case &one,
     }
     bool okay = true;
     for (const std::uint32_t batch : batchSizes) {
-        // (the processors' engine has none of this to do; a script's launch
-        // is long on any card)
-        if (engine.backend == SimulationBackend::OptimizedCpu && !engine.twinGpu && batch > 4096u) continue;
+        // (a script's launch is long on any card)
         if (std::strcmp(one.name, "scripts") == 0 && batch > 4096u) continue;
         watch.Begin();
-        const auto configuration = Configuration(engine, one, batch);
+        const auto configuration = Configuration(one, batch);
         // The best that a stopped batch gave.
         std::optional<PhysicsSandboxCudaSearchBatch> given;
         const auto start = [&](bool withGiven = false) {
@@ -328,7 +315,7 @@ int main(int argc, char **argv) {
         for (const Engine &engine : Engines) if (text == engine.name) engines.push_back(&engine);
     }
     const bool named = !engines.empty();
-    if (!named) for (const Engine &engine : Engines) if (!engine.twinGpu) engines.push_back(&engine);
+    if (!named) for (const Engine &engine : Engines) engines.push_back(&engine);
     bool okay = true, any = false;
     std::cout << std::unitbuf;
     Watch watch;
