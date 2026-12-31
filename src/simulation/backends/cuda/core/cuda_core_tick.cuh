@@ -4,7 +4,7 @@
 #pragma once
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
 #ifndef NEAR_STACK
-#define NEAR_STACK 2048   // (where little is left of it only a few threads go on down the trees: with 344 that was so in half of all rounds on a map of very many small triangles)
+#define NEAR_STACK 344   // (a warp has 5.3 KB of shared memory then: 16 of them on a multiprocessor of an RTX 40 or 50)
 #endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
 #include "simulation/backends/cuda/core/cuda_core_scripts.cuh"
@@ -94,7 +94,7 @@ struct Lane {
     std::uint32_t evaluatorReported : 1 = 0u;
     std::uint32_t raceCompleted : 1 = 0u;
     std::uint32_t targetDone : 1 = 0u;
-    std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: how many of its cars have lists at a time, 32 >> crowd)
+    std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
@@ -159,35 +159,30 @@ struct Lane {
             nl::CarBox(car, pose, wheelY, lower, upper);
         }
         const bool within = lower.x >= mine.lower.x && lower.y >= mine.lower.y && lower.z >= mine.lower.z && upper.x <= mine.upper.x && upper.y <= mine.upper.y && upper.z <= mine.upper.z;
-        // Where the lists of all cars do not fit, some have theirs, a way ahead as well, and drive on until less than half of them are left in their regions; the others wait in the meantime.
-        const std::uint32_t goOn = __ballot_sync(0xffffffffu, turn && within), wait = __ballot_sync(0xffffffffu, turn && !within);
-        const std::uint32_t all = static_cast<std::uint32_t>(__popc(goOn | wait)), most = 32u >> crowd;
-        const bool lists = wait != 0u && (crowd == 0u || 2u * static_cast<std::uint32_t>(__popc(goOn)) < (all < most ? all : most));
-        bool later = !lists && turn && !within;
+        bool later = false;
         const auto makeLists = [&] {
             nl::Mine fresh;
-            // All cars that are there, a way ahead; if that is too much for the warp's memory half as many of those that need it now,
-            // the ones first that were held before, and so on; one alone at last without the way ahead.
+            // All cars that are there, a way ahead; if that is too much for the warp's memory only what is next to the cars that
+            // need it now; then half as many cars, those first that were held before, and so on.
             const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held != 0u), others = __ballot_sync(0xffffffffu, turn && held == 0u), below = (1u << thread) - 1u;
             const std::uint32_t rank = held != 0u ? __popc(before & below) : __popc(before) + __popc(others & below);
             const float ticksMs = static_cast<float>(state.world.schemePeriodMs);
-            // (now and then it tries more again: here, and not after the lists are made, or those that have theirs now would lose them before they drove)
-            if (crowd != 0u && (tries++ & 7u) == 7u) --crowd;
-            for (;; ++crowd) {
-                const bool alone = crowd > 5u;
-                const std::uint32_t cars = alone ? 1u : 32u >> crowd;
-                const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (alone ? 0.0f : NEAR_AHEAD)));
-                const float margin = alone ? 0.03f : 0.1f;
-                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, (car.plain >> 8u) != 0u, block, back, crowd == 0u ? alive : turn && rank < cars,
+            std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
+            for (;; ++attempt) {
+                const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
+                const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (attempt == 0u ? NEAR_AHEAD : 0.0f)));
+                const float margin = attempt == 0u ? 0.1f : 0.03f;
+                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, (car.plain >> 8u) != 0u, block, back, attempt == 0u ? alive : turn && rank < cars,
                               {lower.x + fminf(travel.x, 0.0f) - margin, lower.y + fminf(travel.y, 0.0f) - margin, lower.z + fminf(travel.z, 0.0f) - margin},
                               {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh);
-                later = turn && crowd != 0u && rank >= cars;
-                if (block.failed == 0u || alone) break;
+                if (block.failed == 0u || cars == 1u) break;
             }
-            if (crowd > 5u) crowd = 5u;
-            if (block.failed == 0u && block.hits < nl::MostRecords * 2u / 5u) tries |= 7u;   // (twice as many will do the next time)
+            crowd = attempt < 2u ? 0u : attempt - 1u;
+            if (crowd != 0u && (++tries & 15u) == 0u) --crowd;   // (now and then it tries more again)
+            later = turn && attempt >= 2u && rank >= 32u >> (attempt - 1u);
             mine = fresh;
         };
+        const bool lists = __any_sync(0xffffffffu, turn && !within);
         bool room = true;
         if constexpr (nl::StepWarps != 1u) {
             // In step with the block's other warps: they do not wait for this one's lists, they find their contacts in the meantime. Its cars have theirs in the next round.
@@ -196,30 +191,26 @@ struct Lane {
             if constexpr (nl::AnyCar) search.any = memory.any;
             search.Together();
             if (!lists && !kinds) search.Publish(mine, pose, wheelY);
-            search.RunTogether(mine, turn && !later, lower, upper, steps, lists || kinds, [&] {
-                if (lists) { makeLists(); return; }
+            search.RunTogether(mine, turn, lower, upper, steps, lists || kinds, [&] {
+                if (lists) { makeLists(); if (crowd == 0u) return; }
                 const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
-                nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn && !later, where, heights, its[0], its[1]);
+                if (kinds) nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn, where, heights, its[0], its[1]);
+                else nl::RunAlone(scene, car, search.any, memory.scene, block, back, thread, list, turn, where, heights, its[0], its[1]);
             });
-            if (lists) {
-                // (without a list, or a place that one could be made for, the car would come back for one for ever)
-                if (turn && !later && mine.count == nl::NoList) { held = 0u; why = NoListHere; return nl::NoList; }
-                held = turn ? 1u : 0u;
-                return Later;
-            }
+            if (lists && crowd == 0u) { held = turn ? 1u : 0u; return Later; }
             room = search.room;
         } else if (lists) makeLists();
         const bool listed = turn && mine.count != nl::NoList;
         if constexpr (nl::StepWarps == 1u) {
         if (Kinds && memory.kinds != nullptr) {
             const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
-            room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn && !later, where, heights, its[0], its[1]);
+            room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn, where, heights, its[0], its[1]);
         } else {
         nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
         search.Publish(mine, pose, wheelY);
         nl::SyncWarp();
-        search.Run(mine, turn && !later, pose, wheelY, lower, upper);
+        search.Run(mine, turn, pose, wheelY, lower, upper);
         room = search.room;
         }
         }
