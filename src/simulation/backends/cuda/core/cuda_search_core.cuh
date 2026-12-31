@@ -696,8 +696,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     // The car at hand.
     cuda::core::LaneState itsState;
     CudaCandidatePhysicsState &state = itsState.state;
+#if defined(CORE_SAYS_SAMPLES)   // (a lane that gets no car in this turn has nothing there: whoever reads it all the same shall be seen)
+    CoreFill(&state, sizeof state);
+#endif
     SearchStateStorage<CudaCandidatePhysicsState> judgedStorage;
     CudaCandidatePhysicsState &judged = CoreScripted ? state : judgedStorage.value;   // (scripts change the car's race too)
+#if defined(CORE_SAYS_SAMPLES)
+    if (!CoreScripted) CoreFill(&judged, sizeof judged);
+#endif
     std::uint32_t *const its = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane), *const words = its + 2u;
     SearchStateStorage<CandidateInputCursor> cursorStorage;
     CandidateInputCursor &inputCursor = cursorStorage.value;
@@ -914,6 +920,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 cuda::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
+        } else if (!CoreScripted && kind == CudaSearchEvaluatorKind::CheckpointEvent) {   // (which checkpoints it had before a tick)
+            constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u;
+            cuda::race::LoadWords(race + 2u + Race, reinterpret_cast<std::uint32_t *>(&judged) + Race, sizeof judged.race / 4u);
         }
         if constexpr (CoreJudges) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
@@ -1063,7 +1072,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         observer = {a.evaluator, car.Own(configuration), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
                                     a.distanceBounds == nullptr || CoreScripted ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
                     }
-                    if constexpr (CoreScripted) progressBefore = ProgressOf(state);
+                    if constexpr (CoreScripted) {
+                        progressBefore = ProgressOf(state);
+                        progressBefore.slot = ConfiguredSlotPassed(*a.evaluator, state.race.checkpointSlotsPassed);
+                    }
                     car.Begin(configuration, tick);
                     if constexpr (CoreJudges && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
                     if constexpr (CoreClips) begunRotation = state.body.current.rotation;
@@ -1134,10 +1146,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     // (such a tick is measured at its end, as in the present kernel)
                     if (!SameSlots(judged.race.checkpointSlotsPassed, car.triggers.Race().checkpointSlotsPassed)) checks = 0u;
                 }
+                const bool slotBefore = ConfiguredSlotPassed(*a.evaluator, judged.race.checkpointSlotsPassed);
                 judged.race = car.triggers.Race();
                 const auto &before = car.triggers.Before();
                 reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
-                        CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes}, scene);
+                        CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes, slotBefore}, scene);
             }
             bool goesOn = false;   // nothing of this tick is judged any more
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)

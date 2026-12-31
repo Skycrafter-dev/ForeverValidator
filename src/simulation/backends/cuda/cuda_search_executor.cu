@@ -4176,7 +4176,13 @@ struct CheckpointProgressBefore {
     std::uint32_t events = 0u;
     std::uint32_t laps = 0u;
     std::uint32_t finishes = 0u;
+    bool slot = false;   // (whether the configured one's slot was passed in this lap)
 };
+
+__device__ __forceinline__ bool ConfiguredSlotPassed(const CudaSearchEvaluatorConfiguration &evaluator, const CudaCheckpointSlots &passed) {
+    return (evaluator.kind == CudaSearchEvaluatorKind::CheckpointEvent || evaluator.kind == CudaSearchEvaluatorKind::Distance) && evaluator.values[3] >= 0.0 &&
+           distance_target::SlotPassed(passed, static_cast<std::uint32_t>(evaluator.values[3]));
+}
 
 __device__ std::uint32_t CheckpointSlotOfBlock(
         const CudaPackedSceneHeader *scene,
@@ -4196,8 +4202,9 @@ __device__ std::uint32_t CheckpointSlotOfBlock(
 // Whether this tick accepted the configured checkpoint or finish. Events in a
 // tick are accepted in order: the rest of the current lap's checkpoints, at
 // most one finish, then the next lap's checkpoints. Ordinals, laps and global
-// event indices follow from the counters; a map slot is known for the finish
-// and for the tick's last accepted checkpoint (its block).
+// event indices follow from the counters. The map slot of the tick's last
+// checkpoint is that of the last accepted block, and of two that a lap took
+// in the tick the first is the other one of the slots passed since.
 __device__ bool CheckpointEventAccepted(
         const CudaSearchEvaluatorConfiguration &evaluator,
         const CudaCandidatePhysicsState &state,
@@ -4242,7 +4249,9 @@ __device__ bool CheckpointEventAccepted(
         return false;
     }
     std::uint64_t index = 0u;
-    bool lastCheckpoint = false;
+    bool lastCheckpoint = false;   // of the tick
+    std::uint32_t place = 0u, count = 0u;   // in what its lap took in the tick
+    bool passed = false;   // the slot, by its lap in the tick
     if (finishTarget) {
         if (finishes == 0u || lap != lapA ||
             (!anySlot && slot != required)) {
@@ -4255,10 +4264,18 @@ __device__ bool CheckpointEventAccepted(
         index = static_cast<std::uint64_t>(before.events) + 1u +
                 (ordinal - before.lapCheckpoints);
         lastCheckpoint = countB == 0u && ordinal + 1u == endA;
+        place = ordinal - before.lapCheckpoints;
+        count = countA;
+        // (a lap that ended has passed them all)
+        passed = !before.slot && slot < required &&
+                (finishes != 0u || distance_target::SlotPassed(state.race.checkpointSlotsPassed, slot));
     } else if (countB != 0u && lap == lapA + 1u && ordinal < countB) {
         index = static_cast<std::uint64_t>(before.events) + countA + 2u +
                 ordinal;
         lastCheckpoint = ordinal + 1u == countB;
+        place = ordinal;
+        count = countB;
+        passed = slot < required && distance_target::SlotPassed(state.race.checkpointSlotsPassed, slot);
     } else {
         return false;
     }
@@ -4268,8 +4285,12 @@ __device__ bool CheckpointEventAccepted(
     if (anySlot) {
         return true;
     }
-    return lastCheckpoint &&
-            CheckpointSlotOfBlock(scene, after.lastAcceptedBlockId) == slot;
+    if (!passed) return false;
+    if (count == 1u) return true;
+    const bool isLast = CheckpointSlotOfBlock(scene, after.lastAcceptedBlockId) == slot;
+    if (lastCheckpoint) return isLast;
+    // (three or more in one tick, or two before a finish and more after it: the order of the others is not known)
+    return count == 2u && place == 0u && (countB == 0u || lap != lapA) && !isLast;
 }
 
 // Whether this tick reached the Distance target: its selectors are the
@@ -6775,7 +6796,8 @@ __global__ __launch_bounds__(
                 state.race.progress.currentLapCheckpointCount,
                 state.race.progress.totalCheckpointEventCount,
                 state.race.progress.completedLapCount,
-                state.race.progress.finishCount};
+                state.race.progress.finishCount,
+                ConfiguredSlotPassed(configuredEvaluator, state.race.checkpointSlotsPassed)};
         ApplyControlPrefix(state, tick);
         if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
@@ -9245,6 +9267,7 @@ struct CudaSearchExecutor::Impl {
                  {"attempts run ahead", K(TellSearchSlotsKernel)},
                  {"controls", K(ReadCandidateControlsKernel)},
                  {"equal attempts", K(JoinAlikeCandidatesKernel)},
+                 {"equal attempts' drivers", K(SettleAlikeCandidatesKernel)},
                  {"equal attempts' results", K(ShareCandidateResultsKernel)},
                  {"groups of attempts", K(GroupLanesKernel)},
                  {"places of attempts", K(PlaceLanesKernel)},
@@ -10343,6 +10366,7 @@ struct CudaSearchExecutor::Impl {
         if (!sharesResults) return;
         cudaMemsetAsync(alike.table, 0xff, places * sizeof(std::uint32_t));
         ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) { JoinAlikeCandidatesKernel<<<blocks, GenerationBlockSize>>>(alike, first); });
+        SettleAlikeCandidatesKernel<<<(candidateCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(alike, 0u);
         if (SharesBeginnings(candidateCount) && !alike.sameInputs && TemporalWords() == 0u) ShareBeginnings(alike);
     }
     // Whether candidates begin with the records of others in such a batch:

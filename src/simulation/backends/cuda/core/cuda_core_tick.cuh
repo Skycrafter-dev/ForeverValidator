@@ -120,6 +120,8 @@ struct Lane {
     static constexpr bool Kinds = false;
 #endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
+    // Which of the car's sets of numbers it has. A lane without a car has the first: its state was perhaps never written, and all 32 threads look at the shapes.
+    __device__ __forceinline__ std::uint32_t KindNow() const { return has != 0u ? state.raceClips.setup : 0u; }
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
     __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, nl::Steps &, bool, bool turn) {
@@ -151,7 +153,7 @@ struct Lane {
         GmVec3 lower, upper;
         if (Kinds && memory.kinds != nullptr) {
             GmVec3 its[2]; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]};
-            nl::KindBox(memory.kinds[state.raceClips.setup], where, heights, its[0], its[1]);
+            nl::KindBox(memory.kinds[KindNow()], where, heights, its[0], its[1]);
             lower = its[0]; upper = its[1];
         } else {
             nl::CarBox(car, pose, wheelY, lower, upper);
@@ -192,7 +194,7 @@ struct Lane {
             search.RunTogether(mine, turn, lower, upper, steps, lists || kinds, [&] {
                 if (lists) { makeLists(); if (crowd == 0u) return; }
                 const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
-                if (kinds) nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
+                if (kinds) nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn, where, heights, its[0], its[1]);
                 else nl::RunAlone(scene, car, search.any, memory.scene, block, back, thread, list, turn, where, heights, its[0], its[1]);
             });
             if (lists && crowd == 0u) { held = turn ? 1u : 0u; return Later; }
@@ -202,7 +204,7 @@ struct Lane {
         if constexpr (nl::StepWarps == 1u) {
         if (Kinds && memory.kinds != nullptr) {
             const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
-            room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
+            room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, KindNow(), list, turn, where, heights, its[0], its[1]);
         } else {
         nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
@@ -312,7 +314,7 @@ struct Lane {
         if (left != 0u && found == nl::NoList) { left = 0u; has = 0u; }
         const bool answers = left != 0u && held == 0u;
         const nl::Car *whose = &itsCar;   // (which of its shapes are wheels, and their materials: each of the clips' cars has them in an order of its own)
-        if constexpr (Kinds) if (memory.kinds != nullptr) whose = &memory.kinds[state.raceClips.setup].car;
+        if constexpr (Kinds) if (memory.kinds != nullptr) whose = &memory.kinds[KindNow()].car;
         nl::Touches touches{&block, memory.back + nl::WarpAt(), whose, found};
         touches.triggers = &triggers;
         __syncwarp();
