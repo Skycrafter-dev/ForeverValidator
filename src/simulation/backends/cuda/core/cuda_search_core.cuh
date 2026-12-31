@@ -993,7 +993,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     for (std::uint32_t round = 0u;; ++round) {
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
-        const bool between = !__any_sync(Everyone, car.has && car.left != 0u) || static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) >= a.beginsAt;
+        // (where the lists have no room for all cars, those that have theirs go on tick after tick while the others wait)
+        const auto within = [&] { return __any_sync(Everyone, car.has && car.left != 0u && (car.crowd == 0u || car.held == 0u)); };
+        const bool between = !within() || static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) >= a.beginsAt;
         if (between && ticks != 0u) car.stops = car.stops || late();   // (a turn makes one tick at the least: a launch whose time is up before the first one would be repeated for ever)
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
@@ -1097,7 +1099,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         // A car whose tick is over waits here for those that are within theirs still: judging a tick (a program's instructions, what it reads of the car)
         // costs the warp as much for one car as for 32, and none of them can begin its next tick before the others anyway.
         ended = ended || (car.goes && !gone && car.left == 0u);
-        if (__any_sync(Everyone, car.has && car.left != 0u) && static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) < a.beginsAt) continue;
+        if (within() && static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) < a.beginsAt) continue;
         const bool judge = ended;
         ended = false;
         std::int64_t stuntPoints = -1;

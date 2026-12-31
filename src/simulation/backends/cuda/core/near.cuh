@@ -976,16 +976,6 @@ __device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const
     search.template Run<true>(mine, turn, pose, wheelY, lower, upper);
     return search.room;
 }
-// The same for a warp that has just made lists for some of its cars alone, while the others of its block are at their search (RunTogether, which says whether there was room).
-template <typename = void>
-__device__ __noinline__ void RunAlone(const CudaPackedSceneHeader *packed, const Car &car, const AnyShapes *any, const Scene parts, Block &b, Back *back, std::uint32_t lane, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper) {
-    Search search{packed, car, parts, b, back, lane, (1u << lane) - 1u};
-    search.any = any;
-    search.Alone();
-    search.Publish(mine, pose, wheelY);
-    SyncWarp();
-    search.Run(mine, turn, pose, wheelY, lower, upper);
-}
 template <typename = void>
 __device__ __noinline__ void KindBox(const Kind &kind, const GmIso4 &pose, const float (&wheelY)[4], GmVec3 &lower, GmVec3 &upper) { CarBox(kind.car, pose, wheelY, lower, upper); }
 
