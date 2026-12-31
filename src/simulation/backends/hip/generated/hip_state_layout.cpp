@@ -241,10 +241,6 @@ HipStateConversionResult EncodeRace(
         HipCheckpointSlotCapacity) {
         return HipStateConversionResult::CheckpointOverflow;
     }
-    if (source.stuntEvents.size() >
-        std::size(stuntEvents.values)) {
-        return HipStateConversionResult::StuntEventOverflow;
-    }
     destination.player = source.player.CaptureRuntimeClone();
     destination.checkpointSlotsPassed.count =
             static_cast<std::uint32_t>(
@@ -313,7 +309,8 @@ HipStateConversionResult EncodeRace(
     stuntEvents.count =
             static_cast<std::uint32_t>(source.stuntEvents.size());
     for (std::size_t index = 0u;
-         index < source.stuntEvents.size(); ++index) {
+         index < std::min(source.stuntEvents.size(),
+                          std::size(stuntEvents.values)); ++index) {
         const ReplayStuntEvent &sourceEvent =
                 source.stuntEvents[index];
         ReplayStuntEvent &destinationEvent =
@@ -499,7 +496,9 @@ void DecodeRace(
     destination.stuntsScore = stunts.stuntsScore;
     destination.stuntEvents.assign(
             stuntEvents.values,
-            stuntEvents.values + stuntEvents.count);
+            stuntEvents.values +
+                    std::min<std::size_t>(stuntEvents.count,
+                                          std::size(stuntEvents.values)));
 }
 
 }  // namespace
@@ -525,10 +524,6 @@ HipStateConversionResult DecodeHipRaceState(
     if (source.checkpointSlotsPassed.count >
         HipCheckpointSlotCapacity) {
         return HipStateConversionResult::CheckpointOverflow;
-    }
-    if (source.stuntEvents.count >
-        std::size(source.stuntEvents.values)) {
-        return HipStateConversionResult::StuntEventOverflow;
     }
     try {
         CTrackManiaRace::RuntimeClone result;
@@ -628,10 +623,6 @@ HipStateConversionResult DecodeHipCandidateState(
     if (source.race.checkpointSlotsPassed.count >
         HipCheckpointSlotCapacity) {
         return HipStateConversionResult::CheckpointOverflow;
-    }
-    if (source.stuntEvents.count >
-        std::size(source.stuntEvents.values)) {
-        return HipStateConversionResult::StuntEventOverflow;
     }
     try {
         ReplaySimulationInstanceClone result;
