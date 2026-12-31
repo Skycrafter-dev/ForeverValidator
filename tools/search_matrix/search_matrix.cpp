@@ -913,7 +913,7 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
         m.attempts += b.admittedCandidateCount;
         ++m.batches;
         AddMetrics(m, b);
-        m.driven += Sum(now, " ticks driven");
+        m.driven += Sum(now, " ticks driven") + Sum(now, " ticks near them left");   // (the core's, and near blocks that move the other kernel's)
         if (m.seconds >= o.seconds) break;
     }
     if (o.asksCard) m.cardFreeMiB = CardFreeMiB();   // (with the search still there)
