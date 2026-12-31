@@ -1064,7 +1064,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         observer = {a.evaluator, car.Own(configuration), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
                                     a.distanceBounds == nullptr || CoreScripted ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
                     }
-                    if constexpr (CoreScripted) progressBefore = ProgressOf(state);
+                    if constexpr (CoreScripted) {
+                        progressBefore = ProgressOf(state);
+                        progressBefore.slot = ConfiguredSlotPassed(*a.evaluator, state.race.checkpointSlotsPassed);
+                    }
                     car.Begin(configuration, tick);
                     if constexpr (CoreScripted) if (car.looks != 0u) {   // (what the tick's scripts made of the car)
                         slotsBefore = state.race.checkpointSlotsPassed;
@@ -1139,10 +1142,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     // (such a tick is measured at its end, as in the present kernel)
                     if (!SameSlots(judged.race.checkpointSlotsPassed, car.triggers.Race().checkpointSlotsPassed)) checks = 0u;
                 }
+                const bool slotBefore = ConfiguredSlotPassed(*a.evaluator, judged.race.checkpointSlotsPassed);
                 judged.race = car.triggers.Race();
                 const auto &before = car.triggers.Before();
                 reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
-                        CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes}, scene);
+                        CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes, slotBefore}, scene);
             }
             bool goesOn = false;   // nothing of this tick is judged any more
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
