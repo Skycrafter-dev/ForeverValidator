@@ -7402,7 +7402,7 @@ __global__ void RefineSearchFinishTimesKernel(
         DeviceSample *candidateBestSamples,
         hip::finish::Refinement *finishRefinements,
         HipCandidatePhysicsState *finishCheckpointStates,
-        const std::uint32_t *finishCheckpointTicks,
+        std::uint32_t *finishCheckpointTicks,
         unsigned long long *finishBests,   // (EarlierFinishes)
         const HipSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
@@ -7435,9 +7435,17 @@ __global__ void RefineSearchFinishTimesKernel(
         std::uint32_t firstSlot,   // (a launch does so many of a large batch)
         std::uint32_t endSlot,
         std::uint32_t *taken,
+        SliceLimits limits,
+        bool resumed,   // (goes on with what the launch before has left)
+        std::uint32_t *running,
         HipRaceScriptLaunch scriptLaunch) {
     const std::uint32_t worker =
             blockIdx.x * blockDim.x + threadIdx.x;
+    const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
+    std::uint32_t ran = 0u;   // (ticks and tries)
+    const auto over = [&]() {
+        return ran >= limits.ticks || (limits.time != 0u && SliceTimer() - started >= limits.time);
+    };
     const std::uint64_t prestartNs =
             static_cast<std::uint64_t>(prestartDurationMs) *
             1000000u;
@@ -7448,6 +7456,8 @@ __global__ void RefineSearchFinishTimesKernel(
             : ~std::uint64_t{0};
     // Whether the candidate finished, and not certainly after the incumbent.
     const auto refines = [&](std::uint32_t slot) {
+        if (resumed) return finishRefinements[slot].left != hip::finish::Refinement::Nothing;
+        finishRefinements[slot].left = hip::finish::Refinement::Nothing;
         DeviceSample &sample = candidateBestSamples[slot + 1u];
         if (!activeCandidates[slot] || !sample.valid ||
             statuses[slot] != DeviceCandidateStatus::Success || sample.preciseFinish) {   // (precise: the core has measured it)
@@ -7571,6 +7581,61 @@ __global__ void RefineSearchFinishTimesKernel(
                     configurationData, sceneData, scriptLaunch, slot);
         }
     }
+    // Whether that is all of this candidate.
+    const auto answered = [&](hip::physics::Status physicsStatus) {
+        if constexpr (Scripted) {
+            if (scripts.Failed()) {
+                statuses[slot] = scripts.unsupported
+                        ? DeviceCandidateStatus::CapacityExceeded
+                        : DeviceCandidateStatus::ScriptMemoryExceeded;
+                return true;
+            }
+        }
+        if (physicsStatus != hip::physics::Status::Success ||
+            refinement.failed) {
+            statuses[slot] =
+                    DeviceCandidateStatus::UnsupportedPhysicsTransition;
+            return true;
+        }
+        if (refinement.rejected) {
+            sample = {};
+            return true;
+        }
+        if (refinement.present) {
+            if (refinement.estimate.lowerBoundNs < prestartNs ||
+                refinement.estimate.upperBoundNs < prestartNs) {
+                statuses[slot] =
+                        DeviceCandidateStatus::
+                                UnsupportedPhysicsTransition;
+                return true;
+            }
+            sample.score = static_cast<double>(
+                    refinement.estimate.upperBoundNs - prestartNs);
+            sample.timeMs = sample.score / 1000000.0;
+            sample.preciseFinish = true;
+            return true;
+        }
+        return false;
+    };
+    const auto tried = [&]() {
+        ++ran;
+        return !Scripted && over();
+    };
+    const hip::finish::EarlierFinishes earlier{finishBests, hip::finish::EarlierFinishes::GroupOf(slot, candidateCount)};
+    if constexpr (!Scripted) {
+        if (refinement.left == hip::finish::Refinement::Substep) {
+            hip::finish::RefineSubstep<
+                    false, true, true, true,
+                    EightOrderedEllipsoids, true>(
+                    static_cast<const HipPackedSceneHeader *>(sceneData),
+                    hip::race_scripts::CarConfiguration(configurationData, state, scripts),
+                    kept, state, candidateScratch, refinement, 1u, incumbentUpperNs, scripts, earlier, tried);
+            if (refinement.left != hip::finish::Refinement::Nothing) *running = 1u;
+            else answered(hip::physics::Status::Success);
+            return;
+        }
+    }
+    refinement.left = hip::finish::Refinement::Nothing;
     for (std::uint32_t tickIndex = firstTickIndex;
          tickIndex < timelineTickCount; ++tickIndex) {
         if ((tickIndex & 63u) == 0u &&
@@ -7578,6 +7643,16 @@ __global__ void RefineSearchFinishTimesKernel(
                     cancellation) != 0u) {
             statuses[slot] = DeviceCandidateStatus::Cancelled;
             return;
+        }
+        if constexpr (!Scripted && !SimulateStunts) {
+            // (the tick with the finish has 24 tries to come: a launch does not begin it late)
+            if (tickIndex != firstTickIndex && over()) {
+                finishCheckpointStates[slot] = state;
+                finishCheckpointTicks[slot] = tickIndex;
+                refinement.left = hip::finish::Refinement::Attempt;
+                *running = 1u;
+                return;
+            }
         }
         const std::int64_t publicTime =
                 branchTimeMs +
@@ -7640,42 +7715,6 @@ __global__ void RefineSearchFinishTimesKernel(
                 respawned();
             }
         }
-        // Whether that is all of this candidate.
-        const auto answered = [&](hip::physics::Status physicsStatus) {
-            if constexpr (Scripted) {
-                if (scripts.Failed()) {
-                    statuses[slot] = scripts.unsupported
-                            ? DeviceCandidateStatus::CapacityExceeded
-                            : DeviceCandidateStatus::ScriptMemoryExceeded;
-                    return true;
-                }
-            }
-            if (physicsStatus != hip::physics::Status::Success ||
-                refinement.failed) {
-                statuses[slot] =
-                        DeviceCandidateStatus::UnsupportedPhysicsTransition;
-                return true;
-            }
-            if (refinement.rejected) {
-                sample = {};
-                return true;
-            }
-            if (refinement.present) {
-                if (refinement.estimate.lowerBoundNs < prestartNs ||
-                    refinement.estimate.upperBoundNs < prestartNs) {
-                    statuses[slot] =
-                            DeviceCandidateStatus::
-                                    UnsupportedPhysicsTransition;
-                    return true;
-                }
-                sample.score = static_cast<double>(
-                        refinement.estimate.upperBoundNs - prestartNs);
-                sample.timeMs = sample.score / 1000000.0;
-                sample.preciseFinish = true;
-                return true;
-            }
-            return false;
-        };
         const hip::physics::Status physicsStatus =
                 hip::finish::StepAndRefine<
                         false, true, true, true,
@@ -7688,8 +7727,13 @@ __global__ void RefineSearchFinishTimesKernel(
                         kept,
                         1u,
                         incumbentUpperNs, scripts,
-                        hip::finish::EarlierFinishes{finishBests, hip::finish::EarlierFinishes::GroupOf(slot, candidateCount)});
+                        earlier, tried);
         if (answered(physicsStatus)) return;
+        if (refinement.left != hip::finish::Refinement::Nothing) {
+            *running = 1u;
+            return;
+        }
+        ++ran;
         if constexpr (SimulateStunts) {
             const hip::stunts::Status stuntStatus =
                     hip::stunts::Update(state, tick);
@@ -7725,6 +7769,11 @@ __global__ void RefineSearchFinishTimesKernel(
             slot = firstSlot + atomicAdd(taken, 1u);
             if (slot >= endSlot) return;
         } while (!refines(slot));
+        if (ran != 0u && over()) {
+            if (finishRefinements[slot].left == hip::finish::Refinement::Nothing) finishRefinements[slot].left = hip::finish::Refinement::Attempt;
+            *running = 1u;
+            continue;
+        }
         refine(slot);
     }
 }
@@ -8399,6 +8448,7 @@ struct HipSearchExecutor::Impl {
     DeviceAllocation<HipCandidatePhysicsState> finishCheckpointStates;
     DeviceAllocation<std::uint32_t> finishCheckpointTicks;
     DeviceAllocation<unsigned long long> finishBests;
+    DeviceAllocation<std::uint32_t> finishesLeft;   // (whether a launch has left any)
     DeviceAllocation<std::uint32_t> randomStateWords;
     DeviceAllocation<HipSearchInputEvent> candidateEvents;
     DeviceAllocation<std::uint32_t> compactInputIndices;
@@ -8916,6 +8966,7 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(finishCheckpointStates);
         ADD_BYTES(finishCheckpointTicks);
         ADD_BYTES(finishBests);
+        ADD_BYTES(finishesLeft);
         ADD_BYTES(randomStateWords);
         ADD_BYTES(candidateEvents);
         ADD_BYTES(compactInputIndices);
@@ -10096,20 +10147,36 @@ struct HipSearchExecutor::Impl {
         }
     }
 
-    // The launches that refine the finishes that the core has not measured: how long one takes is known only by trying (127 ms for 8192 on a very
-    // large map). The first is small, and each goes by the time of the one before it.
+    // The launches that refine the finishes that the core has not measured. Each ends when its time is over (24 tries for a tick take one car
+    // 50 ms on a very large map), and the next one goes on with what it has left. How many a launch can take at a time is known only by trying:
+    // the first are few, and each goes by the time of the one before it.
     template <typename Launch>
-    void ForFinishes(std::uint32_t candidateCount, const Launch &launch) {
+    void ForFinishes(std::uint32_t candidateCount, std::uint32_t blocks, const Launch &launch) {
+        SliceLimits limits;
+        if (Sliced()) {
+            limits = Limits(blocks);
+            if (limits.time != 0u) limits.time = std::max<std::uint64_t>(limits.time * 6u / 10u, 1u);
+        }
         std::uint32_t atOnce = Sliced() ? 512u : candidateCount;   // (2,048 took up to 100 ms on a RX 9070 XT)
         for (std::uint32_t first = 0u; first < candidateCount;) {
             const std::uint32_t end = first + std::min(atOnce, candidateCount - first);
-            launch(first, end);
-            inputLaunches.Mark(FinishPieces);
+            double milliseconds = -1.0;
+            bool several = false;
+            for (std::uint32_t left = 1u, round = 0u; left != 0u; ++round) {
+                hipMemsetAsync(finishesLeft.Get(), 0, finishesLeft.Bytes());
+                launch(first, end, limits, round != 0u);
+                inputLaunches.Mark(FinishPieces);
+                if (!Sliced()) break;
+                if (round == 0u) milliseconds = inputLaunches.WaitForLast();
+                else several = true;
+                left = 0u;
+                if (hipMemcpy(&left, finishesLeft.Get(), sizeof(left), hipMemcpyDeviceToHost) != hipSuccess) return;   // (what comes next says so)
+            }
             first = end;
             if (first == candidateCount) break;
-            const double milliseconds = inputLaunches.WaitForLast();
             if (milliseconds < 0.0) continue;   // (not known: as many again)
-            const double fits = 0.7 * configuration.launchMilliseconds / std::max(milliseconds, 0.01);
+            const double share = milliseconds / configuration.launchMilliseconds;
+            const double fits = several ? (share < 0.9 ? 4.0 : share < 1.2 ? 1.0 : 0.5) : 0.7 / std::max(share, 1.0e-3);
             atOnce = static_cast<std::uint32_t>(std::clamp(atOnce * std::min(fits, 8.0), 256.0, double{1u << 20u}));
         }
     }
@@ -11404,7 +11471,8 @@ struct HipSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
-                ForFinishes(slotCount, [&](std::uint32_t first, std::uint32_t end) {
+                ForFinishes(slotCount, (scratchLanes - 1u) / SimulationBlockSize + 1u,
+                            [&](std::uint32_t first, std::uint32_t end, const SliceLimits &limits, bool resumed) {
                 hipMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
                          SimulationBlockSize>>>(
@@ -11456,6 +11524,9 @@ struct HipSearchExecutor::Impl {
                         first,
                         end,
                         poolTaken.Get(),
+                        limits,
+                        resumed,
+                        finishesLeft.Get(),
                         ScriptLaunch());
                 });
             };
@@ -12679,6 +12750,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
             !impl->finishBests.Allocate(preparedConfiguration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? hip::finish::EarlierFinishes::Groups : 0u) ||
+            !impl->finishesLeft.Allocate(preparedConfiguration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? 1u : 0u) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
                                     HipSearchEvaluatorKind::FinishTime
