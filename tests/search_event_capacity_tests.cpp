@@ -25,6 +25,13 @@ int main() {
     check(!GpuAllocationFitsBudget(7 * gib, 8 * gib, 8 * gib), "GPU headroom consumed");
     check(!GpuAllocationFitsBudget(UINT64_MAX, UINT64_MAX, UINT64_MAX), "GPU byte arithmetic overflowed");
     check(!GpuAllocationFitsBudget(1, 0, 8 * gib), "missing GPU budget accepted");
+    // (an 8 GB card of which others hold 6: the kernels' stacks take 1.1 GB of the 2 left, and the batch has to fit beside them)
+    check(!GpuAllocationFitsBudget(gib / 4, 7 * gib / 8, 8 * gib) && GpuAllocationFitsBudget(gib / 4, 7 * gib / 8, 8 * gib, 2 * gib) &&
+                  !GpuAllocationFitsBudget(gib / 2, 7 * gib / 8, 8 * gib, 2 * gib),
+          "a card that others fill: a search leaves 512 MiB free, not all that there is");
+    check(forevervalidator::simulation::GpuMemoryKeptFree(8 * gib, 3 * gib) == 3 * gib / 4 &&
+                  forevervalidator::simulation::GpuMemoryKeptFree(8 * gib, 7 * gib) == forevervalidator::simulation::GpuMemoryKeptFree(8 * gib, UINT64_MAX),
+          "a card that others leave alone: what a search leaves free has changed");
 #if !defined(_WIN32)   // (Linux only: Windows has no such files, and refuses their names)
     {
         // the card's own count (amdgpu's sysfs files, by PCI bus id)

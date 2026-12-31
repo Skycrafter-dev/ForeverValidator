@@ -1,6 +1,7 @@
 #ifndef FOREVERVALIDATOR_GPU_MEMORY_BUDGET_H
 #define FOREVERVALIDATOR_GPU_MEMORY_BUDGET_H
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
@@ -36,14 +37,30 @@ inline constexpr char kGpuMemoryShortfall[] = "not enough GPU memory: ";
 // reset it, and nothing on it is what it was (ForeverTAS looks for it too).
 inline constexpr char kGpuReset[] = "its driver probably reset it";
 
+// What a search leaves free: 15% of the card, at least 512 MiB. Where others hold most of the card (mostFree: the most this process has seen
+// free) a quarter of what they left, at least those 512 MiB: 15% of an 8 GB card would be all that the kernels' stacks leave of 2 GB.
+inline std::uint64_t GpuMemoryKeptFree(std::uint64_t total, std::uint64_t mostFree) {
+    return std::max<std::uint64_t>(512ull * 1024 * 1024,
+            std::min<std::uint64_t>(total / 100 * 15 + (total % 100 * 15 + 99) / 100, mostFree / 4));
+}
+// The most memory that this process has seen free on a card, now included.
+inline std::uint64_t MostGpuMemoryFree(std::uint64_t available) {
+    static std::atomic<std::uint64_t> most{0};
+    std::uint64_t seen = most.load();
+    while (seen < available && !most.compare_exchange_weak(seen, available)) {}
+    return std::max(seen, available);
+}
+
 inline bool GpuAllocationFitsBudget(std::uint64_t bytes, std::uint64_t available,
-                                    std::uint64_t total) {
+                                    std::uint64_t total, std::uint64_t mostFree = std::numeric_limits<std::uint64_t>::max()) {
     if (total == 0 || available > total) return false;
-    const auto headroom = std::max<std::uint64_t>(512ull * 1024 * 1024,
-            total / 100 * 15 + (total % 100 * 15 + 99) / 100);
+    const auto headroom = GpuMemoryKeptFree(total, mostFree);
     const auto margin = bytes / 100 * 15 + (bytes % 100 * 15 + 99) / 100;
     return available > headroom && bytes <= available - headroom &&
             margin <= available - headroom - bytes;
+}
+inline bool GpuAllocationFitsNow(std::uint64_t bytes, std::uint64_t available, std::uint64_t total) {
+    return GpuAllocationFitsBudget(bytes, available, total, MostGpuMemoryFree(available));
 }
 }  // namespace forevervalidator::simulation
 #endif
