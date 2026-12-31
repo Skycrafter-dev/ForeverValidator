@@ -573,9 +573,9 @@ struct HipSearchExecutor::Impl {
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(HipForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
-        // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read the tick before: it does not write back all that they may ask for.)
+        // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read what it does not write back of the tick before.)
         coreJudged = coreRich && !coreScripted && !SimulatesStunts() && !clips && !movers && packed.blockClock == HipBlockClock::Still && eightOrderedEllipsoids && gearedDrive && !made->skewed && kept <= CoreConstants::Room &&
-                programs.previousValueCount == 0u && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && HipCoreJudgedSearchKernel() != nullptr;
+                PreviousValuesStay(programs.previousValues, programs.previousValueCount) && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && HipCoreJudgedSearchKernel() != nullptr;
         if (coreJudged) coreRich = coreWide = false;
         // Finish times on what the plain core drives: its kernels that measure them.
         coreFinishes = programs.kind == HipSearchEvaluatorKind::FinishTime && !coreScripted && !coreWide && !coreJudged && MeasuresFinishes() && HipCoreFinishSearchKernel() != nullptr && HipCoreFinishTableSearchKernel() != nullptr;
