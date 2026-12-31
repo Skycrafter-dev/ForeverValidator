@@ -325,7 +325,10 @@ public:
     std::size_t Bytes() const { return bytes_; }
 
     void Release() {
-        while (count_ != 0u) cudaFree(blocks_[--count_].data);
+        while (count_ != 0u) {
+            cudaFree(blocks_[--count_].data);
+            GpuSearchMemoryHeld() -= blocks_[count_].bytes;
+        }
         bytes_ = 0u;
     }
 
@@ -376,7 +379,7 @@ public:
         if (info == cudaSuccess) available = CardFreeMemory(available);
         ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current();
         if (reused != nullptr && reused->Bytes() != 0u && info == cudaSuccess) {
-            const bool fits = GpuAllocationFitsBudget(
+            const bool fits = GpuAllocationFitsNow(
                     count * sizeof(T),
                     std::min(available + reused->Bytes(), total), total);
             void *const data = fits
@@ -386,7 +389,7 @@ public:
                 count_ = count;
                 return true;
             }
-            if (!GpuAllocationFitsBudget(
+            if (!GpuAllocationFitsNow(
                         count * sizeof(T), available, total)) {
                 // (what is kept for later allocations may be the shortage)
                 reused->Release();
@@ -395,13 +398,13 @@ public:
             }
         }
         if (info == cudaSuccess &&
-            !GpuAllocationFitsBudget(count * sizeof(T), available, total) &&
+            !GpuAllocationFitsNow(count * sizeof(T), available, total) &&
             GiveUpIdleMemory()) {
             info = cudaMemGetInfo(&available, &total);
             if (info == cudaSuccess) available = CardFreeMemory(available);
         }
         if (info != cudaSuccess ||
-            !GpuAllocationFitsBudget(count * sizeof(T), available, total)) {
+            !GpuAllocationFitsNow(count * sizeof(T), available, total)) {
             RefuseAllocation("device memory", count * sizeof(T), available, total, info);
             return false;
         }
@@ -419,6 +422,7 @@ public:
         }
         count_ = count;
         held_ = count * sizeof(T);
+        GpuSearchMemoryHeld() += held_;
         return true;
     }
 
@@ -427,6 +431,7 @@ public:
             ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current();
             if (reused == nullptr || !reused->Keep(data_, held_)) {
                 cudaFree(data_);
+                GpuSearchMemoryHeld() -= held_;
             }
         }
         data_ = nullptr;
@@ -634,6 +639,12 @@ public:
         Slice &slice = slices_[(first_ + queued_) % kSlots];
         slice.apart = slice.kernel.Valid() && cudaEventRecord(slice.kernel.Get()) == cudaSuccess;
     }
+    // From within 'launch': a second kernel comes now. It is a launch of its own: LongestMilliseconds() has each for itself, the next
+    // slices' length goes by both.
+    void NextKernelBegins() {
+        Slice &slice = slices_[(first_ + queued_) % kSlots];
+        slice.two = slice.second.Valid() && cudaEventRecord(slice.second.Get()) == cudaSuccess;
+    }
     // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
     // a kernel that never gets further must not hold the search for ever.
     std::uint32_t mostStalls = UINT32_MAX;
@@ -646,10 +657,12 @@ private:
     struct Slice {
         Event started;
         Event kernel;
+        Event second;
         Event finished;
         std::uint32_t slot = 0u;
         bool timed = false;
         bool apart = false;   // (kernel is recorded)
+        bool two = false;     // (second is)
     };
 
     SliceLimits Limits() const {
@@ -671,7 +684,7 @@ private:
             return cudaErrorMemoryAllocation;
         }
         cudaEventRecord(slice.started.Get());
-        slice.apart = false;
+        slice.apart = slice.two = false;
         cudaError_t error = cudaMemsetAsync(runningDevice + slot, 0, sizeof(*runningDevice));
         if (error == cudaSuccess) {
             error = launch(resumed, limits, runningDevice + slot);
@@ -726,7 +739,9 @@ private:
                                  slice.finished.Get()) == cudaSuccess) {
             if (measured) measured(slice.slot, timed, milliseconds);
             if (float its = 0.0f; slice.apart && cudaEventElapsedTime(&its, slice.kernel.Get(), slice.finished.Get()) == cudaSuccess) milliseconds = its;
-            longest_ = std::max(longest_, static_cast<double>(milliseconds));
+            float one = milliseconds;
+            if (float other = 0.0f; slice.two && cudaEventElapsedTime(&other, slice.second.Get(), slice.finished.Get()) == cudaSuccess) one = std::max(other, milliseconds - other);
+            longest_ = std::max(longest_, static_cast<double>(one));
             if (Traces()) trace_.push_back({milliseconds, lastRunning_});
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
@@ -8988,7 +9003,7 @@ struct CudaSearchExecutor::Impl {
         if (cudaMemGetInfo(&available, &total) != cudaSuccess) return SIZE_MAX;
         available = CardFreeMemory(available);
         if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
-        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
+        const std::size_t kept = static_cast<std::size_t>(GpuMemoryKeptFree(total, available + GpuSearchMemoryHeld()));
         return available > kept ? available - kept : 0u;
     }
 
@@ -9334,7 +9349,7 @@ struct CudaSearchExecutor::Impl {
         // (and it stays free what an allocation has to leave, and beside it the kernel's own stacks: a caller that looks at the free memory
         // before each batch must not take the batch for too large)
         const std::uint64_t lanes = std::min<std::uint64_t>(candidateCount, std::uint64_t{simulationKernelMetrics.activeBlocksPerMultiprocessor} * SimulationBlockSize * multiprocessorCount);
-        const std::uint64_t kept = std::max<std::uint64_t>(std::uint64_t{512} << 20, total / 100u * 15u) + lanes * simulationKernelMetrics.localBytesPerThread / 20u * 23u + (std::uint64_t{64} << 20);
+        const std::uint64_t kept = GpuMemoryKeptFree(total, unused + GpuSearchMemoryHeld()) + lanes * simulationKernelMetrics.localBytesPerThread / 20u * 23u + (std::uint64_t{64} << 20);
         const auto fits = [&](std::uint32_t attempts) {
             const std::uint64_t bytes = BatchBytes(attempts), more = bytes > held ? (bytes - held) / 20u * 23u : 0u;
             return bytes <= room && more + kept <= unused;
@@ -10224,6 +10239,7 @@ struct CudaSearchExecutor::Impl {
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
         launch.pool.coldCars = ColdCars();
+        slices.NextKernelBegins();
         error = LaunchSimulation(launch, true, limits, running);
         if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.more, a.candidateCount, running);
         return error;

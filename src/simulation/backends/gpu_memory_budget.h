@@ -1,6 +1,7 @@
 #ifndef FOREVERVALIDATOR_GPU_MEMORY_BUDGET_H
 #define FOREVERVALIDATOR_GPU_MEMORY_BUDGET_H
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
@@ -36,14 +37,28 @@ inline constexpr char kGpuMemoryShortfall[] = "not enough GPU memory: ";
 // reset it, and nothing on it is what it was (ForeverTAS looks for it too).
 inline constexpr char kGpuReset[] = "its driver probably reset it";
 
+// What a search leaves free: 15% of the card, at least 512 MiB. Where others hold most of the card (ours: what is free now and what the
+// searches hold) a quarter of what they leave, at least those 512 MiB: 15% of an 8 GB card would be all that the kernels' stacks leave of 2 GB.
+inline std::uint64_t GpuMemoryKeptFree(std::uint64_t total, std::uint64_t ours) {
+    return std::max<std::uint64_t>(512ull * 1024 * 1024,
+            std::min<std::uint64_t>(total / 100 * 15 + (total % 100 * 15 + 99) / 100, ours / 4));
+}
+// What this process's searches hold of the cards' memory.
+inline std::atomic<std::uint64_t> &GpuSearchMemoryHeld() {
+    static std::atomic<std::uint64_t> held{0};
+    return held;
+}
+
 inline bool GpuAllocationFitsBudget(std::uint64_t bytes, std::uint64_t available,
-                                    std::uint64_t total) {
+                                    std::uint64_t total, std::uint64_t ours = std::numeric_limits<std::uint64_t>::max()) {
     if (total == 0 || available > total) return false;
-    const auto headroom = std::max<std::uint64_t>(512ull * 1024 * 1024,
-            total / 100 * 15 + (total % 100 * 15 + 99) / 100);
+    const auto headroom = GpuMemoryKeptFree(total, ours);
     const auto margin = bytes / 100 * 15 + (bytes % 100 * 15 + 99) / 100;
     return available > headroom && bytes <= available - headroom &&
             margin <= available - headroom - bytes;
+}
+inline bool GpuAllocationFitsNow(std::uint64_t bytes, std::uint64_t available, std::uint64_t total) {
+    return GpuAllocationFitsBudget(bytes, available, total, available + GpuSearchMemoryHeld());
 }
 }  // namespace forevervalidator::simulation
 #endif
