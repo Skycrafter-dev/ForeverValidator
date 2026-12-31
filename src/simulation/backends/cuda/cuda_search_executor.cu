@@ -622,6 +622,9 @@ public:
     double LongestMilliseconds() const { return longest_; }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
+    // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
+    // a kernel that never gets further must not hold the search for ever.
+    std::uint32_t mostStalls = UINT32_MAX;
     // For measurements (FOREVERVALIDATOR_CORE_SAYS=2): each slice's milliseconds, and how many attempts it left.
     static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
     const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
@@ -688,8 +691,11 @@ private:
         if (error != cudaSuccess) {
             return error;
         }
+        const std::uint32_t before = lastRunning_;
         lastRunning_ = runningHost_[slice.slot];
         const bool ranOut = lastRunning_ != 0u;
+        stalls_ = lastRunning_ == before ? stalls_ + 1u : 0u;
+        if (ranOut && stalls_ >= mostStalls) return cudaErrorUnknown;
         if (!ranOut) {
             over_ = true;
         }
@@ -727,6 +733,7 @@ private:
     std::uint32_t queued_ = 0u;
     std::uint32_t launches_ = 0u;
     std::uint32_t lastRunning_ = 0u;
+    std::uint32_t stalls_ = 0u;
     double longest_ = 0.0;
     bool cancelled_ = false;
     bool over_ = false;
@@ -10026,6 +10033,7 @@ struct CudaSearchExecutor::Impl {
                 &simulationKernelMetrics;
         result.evaluationCurrentTimeSeconds = currentTimeSeconds;
         SlicedLaunch simulationSlices;
+        simulationSlices.mostStalls = 4u * timelineTickCount + 1000u;
         // The batch's answer where nothing in it improves on the best, from
         // the slots' facts alone: nothing runs for it.
         const auto unchanged = [&]() {
@@ -10387,6 +10395,7 @@ struct CudaSearchExecutor::Impl {
         }
         cudaEventRecord(winnerReduced.Get());
         SlicedLaunch captureSlices;
+        captureSlices.mostStalls = 4u * timelineTickCount + 1000u;
         if (configuration.captureBestState || !configuration.scoringReadFields.empty()) {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
