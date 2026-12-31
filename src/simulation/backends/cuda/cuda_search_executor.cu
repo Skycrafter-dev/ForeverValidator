@@ -7656,9 +7656,10 @@ struct CudaSearchExecutor::Impl {
                 coreKernelMetrics.activeBlocksPerMultiprocessor * multiprocessorCount));
     }
     std::uint32_t CoreTableBlocks(std::uint32_t blocks) const { return std::min(blocks, std::max(1u, coreTableMetrics.activeBlocksPerMultiprocessor * multiprocessorCount)); }
-    // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of.
-    static std::uint32_t CoreLanes(std::size_t candidates) {
-        return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
+    // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of (ShareCars).
+    std::uint32_t coreCars = FOREVERVALIDATOR_CORE_CARS;
+    std::uint32_t CoreLanes(std::size_t candidates) const {
+        return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, coreCars) / CoreBlockSize * CoreBlockSize);
     }
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     // The warps that a launch for so many has (coreNear: some 300 KB each).
@@ -7671,6 +7672,16 @@ struct CudaSearchExecutor::Impl {
         // (as many as before: their memory stays)
         if (CoreWarps(candidates) != coreNear.Count() && !backs.Allocate(CoreWarps(candidates))) return false;
         return cold.Allocate(lanes + 10u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
+    }
+    // Fewer cars at hand where theirs would take more than an eighth of the memory that may be taken, but never fewer than the card
+    // drives at once: a car's record is five times what an attempt needs besides, and the attempts that wait for a place cost little.
+    void ShareCars() {
+        static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_CARS");
+        coreCars = FOREVERVALIDATOR_CORE_CARS;
+        const std::uint32_t atOnce = std::max(CoreBlocks(UINT32_MAX) * coreStep, CoreTableBlocks(UINT32_MAX)) * CoreBlockSize;
+        const std::size_t room = MemoryRoom();
+        while (coreCars / 2u >= atOnce && std::uint64_t{coreCars} * (CoreRecordWords() + 4u) * sizeof(std::uint32_t) > room / 8u) coreCars /= 2u;
+        if (said != nullptr) coreCars = std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), CoreBlockSize) / CoreBlockSize * CoreBlockSize;   // (to measure)
     }
     // (with stunts, twice: as the record was saved, and as they are)
     std::size_t CoreRecordWords() const {
@@ -7764,6 +7775,7 @@ struct CudaSearchExecutor::Impl {
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
+        ShareCars();
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
             !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -8214,15 +8226,20 @@ struct CudaSearchExecutor::Impl {
     }
 
 #if FOREVERVALIDATOR_SEARCH_CORE
+    // The memory that may be taken now (gpu_memory_budget.h's reserve left alone); no limit where the card does not say.
+    static std::size_t MemoryRoom() {
+        std::size_t available = 0u, total = 0u;
+        if (cudaMemGetInfo(&available, &total) != cudaSuccess) return SIZE_MAX;
+        available = CardFreeMemory(available);
+        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
+        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u);
+        return available > kept ? available - kept : 0u;
+    }
     // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
     // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts).
     void ShareScratch() {
         coreScratchShare = FOREVERVALIDATOR_CORE_SCRATCH_SHARE;
-        std::size_t available = 0u, total = 0u;
-        if (cudaMemGetInfo(&available, &total) != cudaSuccess) return;
-        available = CardFreeMemory(available);
-        if (const ReusedDeviceMemory *const reused = ReusedDeviceMemory::Current()) available = std::min(available + reused->Bytes(), total);
-        const std::size_t kept = std::max(std::size_t{512} << 20, total / 100u * 15u), room = available > kept ? available - kept : 0u;
+        const std::size_t room = MemoryRoom();
         while (coreScratchShare < 16u && std::uint64_t{ResidentBlocks() / coreScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > room / 8u) coreScratchShare *= 2u;
     }
 #endif
