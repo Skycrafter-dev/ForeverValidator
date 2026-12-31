@@ -1135,6 +1135,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-cuda-map-table
              COMMAND forevervalidator-cuda-map-table-tests)
 
+    add_executable(forevervalidator-core-way-tests
+        tests/core_way_tests.cpp)
+    target_include_directories(
+        forevervalidator-core-way-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    forevervalidator_configure_target(
+        forevervalidator-core-way-tests)
+    add_test(NAME forevervalidator-core-way
+             COMMAND forevervalidator-core-way-tests)
+
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
     target_include_directories(forevervalidator-ordered-search-admission-tests PRIVATE

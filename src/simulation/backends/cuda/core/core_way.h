@@ -1,0 +1,120 @@
+// Which way the cars of a search find their contacts: by the lists or by the map table (cuda_core_map.cuh). Neither is the faster one everywhere
+// (RTX 5060, attempts a second by the table against the lists: 1.54 at a finish of Stadium, 0.2 for a car with round wheels, 0.15 where the
+// table is too small for the way), so it is measured: the search begins by the lists, and when it has run long enough to earn a table it goes both
+// ways, one launch after the other, and stays with the table only if that is clearly faster. The results are the same either way.
+// The processor's code alone; the results of the launches come from whoever has them (cuda_search_executor.cu, LaunchCore).
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace forevervalidator::simulation::cuda {
+
+class CoreWay {
+public:
+    // The table has to be so much faster to be taken, and so much to be kept.
+    static constexpr double Worth = 1.10, Keeps = 1.03;
+    // Milliseconds of launches before a table is made; before it is tried again (twice as long each time, up to Longest).
+    static constexpr double First = 4000.0, Again = 60000.0, Longest = 960000.0;
+    // Launches of each way that a decision wants, and the trial's batches that do not count (the table gets most of its blocks in them) or are its most.
+    static constexpr std::uint32_t Samples = 8u, WarmBatches = 2u, MostBatches = 64u, CheckEvery = 16u;
+
+    explicit CoreWay(double first = First) : next_(first) {}
+
+    // A batch begins.
+    void Begin() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        ++batch_;
+        index_ = 0u;
+        if (phase_ != Phase::Trying) return;
+        ++trialBatches_;
+        if (trialBatches_ == WarmBatches) Forget();
+        // (an even number of batches: each place in a batch has been driven both ways then)
+        if (trialBatches_ <= WarmBatches || (trialBatches_ - WarmBatches) % 2u != 0u) return;
+        if (launches_[0] >= Samples && launches_[1] >= Samples) {
+            if (Rate(1u) >= Worth * Rate(0u)) { phase_ = Phase::Table; Forget(); }
+            else ToLists();
+        } else if (trialBatches_ >= MostBatches) {
+            ToLists();   // (batches too small to say anything)
+        }
+    }
+    // Whether there has to be a table for the launches that come.
+    bool WantsTable() const { const std::lock_guard<std::mutex> lock(mutex_); return phase_ != Phase::Lists; }
+    // The way of the next launch: by the table?
+    bool Next() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (phase_ == Phase::Lists) return false;
+        if (phase_ == Phase::Trying) return ((index_++ + batch_) & 1u) != 0u;
+        return ++checked_ % CheckEvery != 0u;   // (cars may wait for the lists' way, too, where the table has nothing and never will)
+    }
+    // There is none to be had.
+    void Without() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (phase_ != Phase::Lists) ToLists();
+    }
+    // A launch is over. whole: it ran to its time limit, so that all of the card was busy.
+    void Over(bool byTable, bool whole, double ticks, double milliseconds) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (!(milliseconds > 0.0)) return;
+        spent_ += milliseconds;
+        if (phase_ == Phase::Lists) {
+            if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = 0u; Forget(); }
+            return;
+        }
+        if (!whole || !(ticks > 0.0)) return;
+        const std::uint32_t way = byTable ? 1u : 0u;
+        ticks_[way] += ticks; milliseconds_[way] += milliseconds; ++launches_[way];
+        if (phase_ != Phase::Table) return;
+        if (launches_[0] >= Samples && launches_[1] >= Samples) {
+            if (Rate(1u) < Keeps * Rate(0u)) ToLists();
+            else Forget();   // (what was long ago says little of now)
+        }
+    }
+    // For measurements.
+    const char *Name() const { const std::lock_guard<std::mutex> lock(mutex_); return phase_ == Phase::Lists ? "lists" : phase_ == Phase::Trying ? "trying" : "table"; }
+    double Gain() const { const std::lock_guard<std::mutex> lock(mutex_); return gain_; }   // (the table's rate against the lists' at the last decision, 0: none yet)
+
+    // The way of all searches of one kind: a promoted best's session knows what the ones before it have found out.
+    struct Key {
+        std::array<std::uint64_t, 6> its{};
+        bool operator==(const Key &other) const { return its == other.its; }
+    };
+    static std::shared_ptr<CoreWay> Of(const Key &key) {
+        static std::mutex mutex;
+        static std::vector<std::pair<Key, std::shared_ptr<CoreWay>>> all;
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto found = std::find_if(all.begin(), all.end(), [&](const auto &one) { return one.first == key; });
+        std::pair<Key, std::shared_ptr<CoreWay>> its = found != all.end() ? *found : std::make_pair(key, std::make_shared<CoreWay>(Said()));
+        if (found != all.end()) all.erase(found);
+        else if (all.size() >= 16u) all.erase(all.begin());   // (the one that was asked for the longest ago)
+        all.push_back(its);
+        return its.second;
+    }
+
+private:
+    enum class Phase { Lists, Trying, Table };
+    // (for tests: milliseconds of launches before the table is tried)
+    static double Said() { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MAP_AFTER"); return said != nullptr ? std::atof(said) : First; }
+    double Rate(std::uint32_t way) const { return milliseconds_[way] > 0.0 ? ticks_[way] / milliseconds_[way] : 0.0; }
+    void Forget() { for (std::uint32_t way = 0u; way < 2u; ++way) { ticks_[way] = milliseconds_[way] = 0.0; launches_[way] = 0u; } }
+    void ToLists() {
+        phase_ = Phase::Lists;
+        next_ = spent_ + wait_;
+        wait_ = std::min(2.0 * wait_, Longest);
+        gain_ = Rate(0u) > 0.0 ? Rate(1u) / Rate(0u) : 0.0;
+        Forget();
+    }
+
+    mutable std::mutex mutex_;
+    Phase phase_ = Phase::Lists;
+    double spent_ = 0.0, next_, wait_ = Again, gain_ = 0.0;
+    double ticks_[2] = {}, milliseconds_[2] = {};
+    std::uint32_t launches_[2] = {}, batch_ = 0u, index_ = 0u, trialBatches_ = 0u, checked_ = 0u;
+};
+
+}  // namespace forevervalidator::simulation::cuda
