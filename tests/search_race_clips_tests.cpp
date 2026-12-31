@@ -283,7 +283,7 @@ bool Same(const PhysicsSandboxCarState &left,
 }
 
 PhysicsSandboxCudaSearchConfiguration Configuration(
-        const Engine &engine, const Replay &replay, std::int64_t fromMs,
+        const Replay &replay, std::int64_t fromMs,
         std::uint32_t round) {
     const std::int64_t longestMs = LongestMs(replay);
     PhysicsSandboxCudaSearchConfiguration configuration;
@@ -428,7 +428,7 @@ std::uint32_t Check(const std::string &packs,
         const std::int64_t fromMs =
                 static_cast<std::int64_t>(startTicks) * 10 + 10;
         auto search = Require(CreatePhysicsSandboxCudaSearchSession(
-                box, Configuration(engine, replay, fromMs, round)));
+                box, Configuration(replay, fromMs, round)));
         for (std::uint32_t batch = 0u; batch <= Batches; ++batch) {
             if (piece.batch != 0u && batch != 0u && batch != piece.batch) {
                 continue;
@@ -516,7 +516,7 @@ std::uint32_t Check(const std::string &packs,
     return compared;
 }
 
-bool Compiled(const Engine &engine) {
+bool Compiled([[maybe_unused]] const Engine &engine) {
 #if defined(FOREVERVALIDATOR_HAS_CUDA) && FOREVERVALIDATOR_HAS_CUDA
     if (engine.backend == SimulationBackend::Cuda) return true;
 #endif

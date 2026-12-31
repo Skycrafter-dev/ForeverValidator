@@ -3932,29 +3932,13 @@ std::array<GmVec3, 4> WheelShapeRadii(
     return radii;
 }
 
-// The rest poses of the wheels' collision shapes, for the twin.
-void FillWheelShapeRestPoses(const VehicleSimulationDefinition &vehicle, float (&poses)[4][12]) {
-    const auto &wheels = vehicle.wheels.wheels;
-    for (std::size_t wheel = 0u; wheel < std::size(poses) && wheel < wheels.size(); ++wheel) {
-        const GmIso4 &rest = wheels[wheel].restSurfacePose;
-        const GmVec3 *const parts[4] = {&rest.rotation.basisX, &rest.rotation.basisY, &rest.rotation.basisZ,
-                                        &rest.translation};
-        for (int part = 0; part < 4; ++part) {
-            poses[wheel][3 * part] = parts[part]->x;
-            poses[wheel][3 * part + 1] = parts[part]->y;
-            poses[wheel][3 * part + 2] = parts[part]->z;
-        }
-    }
-}
-
 // The wheels' collision shapes for WheelShapeDistance: each wheel's radii (a
-// sphere's radius on all three) into the programs' instructions, and the
-// wheels' rest poses for the twin. Whether a program measures to one.
+// sphere's radius on all three) into the programs' instructions. Whether a
+// program measures to one.
 bool FillWheelShapes(const ReplaySimulationDefinition &definition,
                      simulation::CudaSearchEvaluatorConfiguration *evaluator,
                      std::vector<simulation::CudaSearchConditionInstruction> *condition) {
     const std::array<GmVec3, 4> radii = WheelShapeRadii(definition.vehicle, evaluator->wheelRound);
-    FillWheelShapeRestPoses(definition.vehicle, evaluator->wheelShapeRestPoses);
     bool used = false;
     const auto put = [&](simulation::CudaSearchConditionInstruction &instruction) {
         if (instruction.opcode != simulation::CudaSearchConditionOpcode::WheelShapeDistance) return;
@@ -4253,7 +4237,6 @@ bool FillOtherCars(const ReplaySimulationDefinition &definition,
             car.wheelRadii[wheel][1] = radii[wheel].y;
             car.wheelRadii[wheel][2] = radii[wheel].z;
         }
-        FillWheelShapeRestPoses(vehicle, car.wheelShapeRestPoses);
     }
     return true;
 }
