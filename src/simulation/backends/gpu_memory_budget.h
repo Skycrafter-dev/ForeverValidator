@@ -32,6 +32,9 @@ inline std::optional<std::uint64_t> CardFreeMemoryBytes(
 // for its batch (a smaller one may fit): the sandbox reports it as an
 // allocation failure.
 inline constexpr char kGpuMemoryShortfall[] = "not enough GPU memory: ";
+// In the diagnostic of a batch whose results are garbage: the card's driver
+// reset it, and nothing on it is what it was (ForeverTAS looks for it too).
+inline constexpr char kGpuReset[] = "its driver probably reset it";
 
 inline bool GpuAllocationFitsBudget(std::uint64_t bytes, std::uint64_t available,
                                     std::uint64_t total) {
