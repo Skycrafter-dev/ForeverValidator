@@ -669,7 +669,7 @@ struct CudaSearchExecutor::Impl {
         coreMapSource.reset(new CoreMapSource{made, key});
         if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
         coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u), key.scene[0], key.scene[1], key.car,
-                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely);
+                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely || coreFinishes);   // (a RTX 5060 at a finish of Stadium: 1.54 by the table)
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
