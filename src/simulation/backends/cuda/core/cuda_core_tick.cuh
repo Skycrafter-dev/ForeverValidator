@@ -157,6 +157,12 @@ struct Lane {
 #else
     static constexpr bool Kinds = false;
 #endif
+    // (whether this core measures the time of a finish: a kernel without that is faster)
+#if defined(FOREVERVALIDATOR_CORE_FINISHES) || (defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_SCRIPTED))
+    static constexpr bool TimesFinishes = true;
+#else
+    static constexpr bool TimesFinishes = false;
+#endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // Which of the car's sets of numbers it has. A lane without a car has the first: its state was perhaps never written, and all 32 threads look at the shapes.
     __device__ __forceinline__ std::uint32_t KindNow() const { return has != 0u ? state.raceClips.setup : 0u; }
@@ -379,7 +385,7 @@ struct Lane {
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && (!defined(FOREVERVALIDATOR_CORE_WIDE) || defined(FOREVERVALIDATOR_CORE_OTHERS))
         if (!nl::RespondTogether(scene, answer, state, touches, kept, answers)) { left = 0u; has = 0u; why = ResponseLeaves; }
         // (a finish: the present kernel keeps what its refinement needs)
-        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
+        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | (TimesFinishes ? left << 8u : 0u); left = 0u; has = 0u; }
 #else
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
@@ -388,7 +394,7 @@ struct Lane {
                 const bool answered = RespondWithScripts(scene, scripts, state, touches, itsKept);
                 kept = itsKept;
                 if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
-                else if (finishes != 0u && state.race.progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
+                else if (finishes != 0u && state.race.progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
             } else {
             const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
 #else   // (race clips change the car's numbers: from the car as it is, unless what is at hand is surely that)
@@ -400,12 +406,12 @@ struct Lane {
                 const bool answered = RespondAnyhow(scene, *Own(configuration), state, itsTouches, itsKept);
                 kept = itsKept;
                 if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
-                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
+                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | (TimesFinishes ? left << 8u : 0u); left = 0u; has = 0u; }
             } else
 #endif
             if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
-            else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
+            else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | (TimesFinishes ? left << 8u : 0u); left = 0u; has = 0u; }
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             }
 #endif
