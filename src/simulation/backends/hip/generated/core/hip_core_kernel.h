@@ -14,6 +14,7 @@ const void *HipCoreTableSearchKernel();   // for a launch with a map table (near
 const void *HipCoreCarsTableSearchKernel();   // the same for other cars
 const void *HipCoreClipsTableSearchKernel();   // and with race clips
 const void *HipCoreWideSearchKernel();   // with conditions and programs, any car
+const void *HipCoreJudgedSearchKernel();   // with conditions and programs, for what the plain one drives
 const void *HipCoreCarsSearchKernel();   // any car, but nothing else of the wide one
 const void *HipCoreClipsSearchKernel();   // race clips whose cars have room in the constants, but nothing else of the wide one
 const void *HipCoreScriptSearchKernel();   // the same for a map with scripts
@@ -23,6 +24,7 @@ hipError_t SetHipCoreTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreCarsTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreClipsTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreWideConstants(const void *constants, std::size_t bytes);
+hipError_t SetHipCoreJudgedConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreCarsConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreClipsConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreScriptConstants(const void *constants, std::size_t bytes);

@@ -72,6 +72,10 @@ enum class HipSearchEvaluatorKind : std::uint32_t {
     CheckpointEvent,
     CustomVolumeEntry,
     Distance,
+    // experimental/gate_entry.h; its gates in customVolumeVertices (7 rows
+    // each), their number customVolumeVertexCount, optionFlags 1: soft, the
+    // weights of a degree and a km/h values 0-1. Not on Vulkan.
+    GateEntry,
 };
 
 enum class HipSearchConditionOpcode : std::uint32_t {

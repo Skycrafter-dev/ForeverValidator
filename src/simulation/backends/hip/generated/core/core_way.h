@@ -1,4 +1,5 @@
 // Generated from src/simulation/backends/cuda/core/core_way.h by tools/hipify_backend.py. Do not edit.
+#include "hip/hip_runtime.h"
 // Which way the cars of a search find their contacts: by the lists or by the map table (hip_core_map.cuh). Neither is the faster one everywhere
 // (RTX 5060, attempts a second by the table against the lists: 1.54 at a finish of Stadium, 0.2 for a car with round wheels, 0.15 where the
 // table is too small for the way), so it is measured: the search begins by the lists, and when it has run long enough to earn a table it goes both
