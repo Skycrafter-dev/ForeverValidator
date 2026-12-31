@@ -1,6 +1,7 @@
 // Which way a search's cars find their contacts (core/core_way.h), with cards that are made up here: the table has to be tried only when the search
-// has run long enough, taken only when it is a tenth faster, and left again when it no longer is.
+// has run long enough, taken only when it is faster, and left again when it no longer is.
 #include "simulation/backends/cuda/core/core_way.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -38,7 +39,8 @@ int main() {
     { CoreWay way; const Run run = Drive(way, {1000.0, 2000.0}, 20, 6); Expect(run.byTable == 0.0 && run.way == "lists", "a short search makes no table"); }
     { CoreWay way; const Run run = Drive(way, {1000.0, 1500.0}, 500, 9); Expect(run.way == "table" && run.byTable > 0.75 * run.milliseconds, "a faster table is taken"); }
     { CoreWay way; const Run run = Drive(way, {1000.0, 200.0}, 500, 9); Expect(run.way == "lists" && run.byTable < 0.03 * run.milliseconds, "a slower one is not"); }
-    { CoreWay way; const Run run = Drive(way, {1000.0, 1050.0}, 500, 9); Expect(run.way == "lists", "nor one that is only a little faster"); }
+    { CoreWay way; const Run run = Drive(way, {1000.0, 1010.0}, 500, 9); Expect(run.way == "lists", "nor one that is hardly faster"); }
+    { CoreWay way; const Run run = Drive(way, {1000.0, 1050.0}, 500, 9); Expect(run.way == "table", "one that is a little faster is"); }
     for (int launches = 2; launches <= 17; ++launches) {
         CoreWay faster, same;
         Expect(Drive(faster, {1000.0, 1200.0}, 400, launches, true).way == "table", ("faster, with places, launches " + std::to_string(launches)).c_str());
@@ -59,6 +61,40 @@ int main() {
         for (int i = 0; i < 9 && !byTable; ++i) { way.Begin(); byTable = way.Next(); }
         way.Over(byTable, true, 1000000.0, 446.0);
         Expect(byTable && std::string(way.Name()) == "lists", "a launch that takes too long ends the trial");
+    }
+    // What the choice costs against the better one of the two fixed ones, in searches of two minutes: batches of 0.4 s and of 10 s, with a table that is
+    // cold at first (its first 12 launches are half as fast) and takes a quarter of a second to make.
+    for (const int launches : {20, 500}) for (const double table : {150.0, 300.0, 500.0, 700.0, 900.0, 1000.0, 1080.0, 1150.0, 1300.0, 2000.0}) {
+        CoreWay way;
+        double ticks = 0.0, milliseconds = 0.0; int cold = 0; bool made = false;
+        while (milliseconds < 120000.0) {
+            way.Begin();
+            if (way.WantsTable() && !made) { made = true; milliseconds += 250.0; }
+            if (!way.WantsTable() && made) { made = false; cold = 0; }
+            for (int i = 0; i < launches; ++i) {
+                const bool byTable = made && way.WantsTable() && way.Next();
+                const double rate = byTable ? (cold++ < 12 ? 0.5 * table : table) : 1000.0;
+                ticks += 20.0 * rate; milliseconds += 20.0;
+                way.Over(byTable, i + 1 != launches, 20.0 * rate, 20.0);
+            }
+        }
+        const double cost = 1.0 - ticks / (std::max(table, 1000.0) * milliseconds), most = table > 1000.0 ? 0.08 : 0.02;   // (the first four seconds go by the lists, and a table of a finish search is worth twice as much)
+        std::printf("batches of %.1f s, the table %.2f times as fast: %.1f%% less than the better way\n", 0.02 * launches, table / 1000.0, 100.0 * cost);
+        Expect(cost <= most, ("the cost of the choice, table " + std::to_string(table)).c_str());
+    }
+    {   // a table that was of no use is not tried again soon
+        CoreWay way(1000.0);
+        double at = 0.0, ended = 0.0; bool again = false;
+        while (at < 400000.0 && !again) {
+            way.Begin();
+            for (int i = 0; i < 30; ++i) {
+                const bool byTable = way.WantsTable() && way.Next();
+                const double milliseconds = byTable ? 90.0 : 30.0;   // (a table that is made all the time: a third of the speed)
+                at += milliseconds; way.Over(byTable, true, 30000.0, milliseconds);
+                if (byTable) { if (ended > 0.0 && at - ended > 5000.0) again = true; if (!again) ended = at; }
+            }
+        }
+        Expect(ended > 0.0 && (!again || at - ended > 55000.0), "a trial is made again later");
     }
     {   // sessions of one kind share what they know
         const CoreWay::Key key{{1u, 2u, 3u, 4u, 5u, 6u}};

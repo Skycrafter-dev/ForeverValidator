@@ -255,15 +255,15 @@ struct CudaStuntState {
 
 // A history that a kernel left, in order.
 template <typename Entry, std::size_t Capacity>
-inline void OrderStuntHistory(Entry (&history)[Capacity], std::uint32_t &size) {
+inline void OrderCudaStuntHistory(Entry (&history)[Capacity], std::uint32_t &size) {
     if (size <= Capacity || size >= 2u * Capacity) return;
     std::rotate(history, history + (size - Capacity), history + Capacity);
     size = static_cast<std::uint32_t>(Capacity);
 }
 
 inline void OrderStuntHistories(CudaStuntState &stunts) {
-    OrderStuntHistory(stunts.stuntInputHistory, stunts.stuntInputHistorySize);
-    OrderStuntHistory(stunts.stuntLocationHistory, stunts.stuntLocationHistorySize);
+    OrderCudaStuntHistory(stunts.stuntInputHistory, stunts.stuntInputHistorySize);
+    OrderCudaStuntHistory(stunts.stuntLocationHistory, stunts.stuntLocationHistorySize);
 }
 
 struct CudaRaceState : CudaRacePhysicsState {
