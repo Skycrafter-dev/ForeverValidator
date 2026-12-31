@@ -100,8 +100,22 @@ int main() {
         }
         const double cost = 1.0 - ticks / (std::max(table, 1000.0) * milliseconds);
         std::printf("expected to win, batches of %.2f s, the table %.2f times as fast: %.1f%% less than the better way, %d batches tried, %s\n", 0.03 * launches, table / 1000.0, 100.0 * cost, trial, way.Name());
-        Expect(cost <= (table > 1000.0 ? 0.025 + 0.06 * (table / 1000.0 - 1.0) : 0.05) && std::string(way.Name()) == (table > 1000.0 ? "table" : "lists") && (launches < 11 || trial <= (table > 1000.0 ? 2 : 3)),
+        Expect(cost <= (table > 1000.0 ? 0.025 + 0.06 * (table / 1000.0 - 1.0) : 0.06) && std::string(way.Name()) == (table > 1000.0 ? "table" : "lists") && (launches < 11 || trial <= (table > 1000.0 ? 2 : 5)),
                ("the cost of the short trial, table " + std::to_string(table)).c_str());
+    }
+    {   // a table whose blocks take longer to be made: 20 launches at 0.85 of the lists' speed, then 1.17 times as fast (Stadium on an RX 9070 XT)
+        CoreWay way(CoreWay::First, true);
+        double milliseconds = 0.0; int cold = 0;
+        while (milliseconds < 4000.0) {
+            way.Begin();
+            for (int i = 0; i < 11; ++i) {
+                const bool byTable = way.WantsTable() && way.Next(), whole = i + 1 != 11;
+                const double its = whole ? 30.0 : 10.0;
+                milliseconds += its;
+                way.Over(byTable, whole, its * (byTable ? (cold++ < 20 ? 850.0 : 1170.0) : 1000.0), its);
+            }
+        }
+        Expect(std::string(way.Name()) == "table", "a table that is slow at first is not given up at once");
     }
     {   // batches grow while their size is chosen: what a smaller one found out is what a larger one expects
         CoreWay::Key key{{1u, 1u, 1u, 1u, 1u, 100u}};

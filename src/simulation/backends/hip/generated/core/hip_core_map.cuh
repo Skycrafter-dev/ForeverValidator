@@ -45,13 +45,15 @@ public:
         std::size_t available = 0u, total = 0u;
         if (hipMemGetInfo(&available, &total) != hipSuccess || path.empty()) return false;
         limit = Limit(available);
-        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory.
+        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory. Where even 64 m round it are too much, up to three fifths, and fewer metres: one map has a
+        // million triangles within 16 m of its run, and by the lists its cars went 12 times slower than elsewhere.
         const nearlist::MapAround around(scene, near);
         const double most = path.size() > 1u ? Said("FOREVERVALIDATOR_CORE_MAP_ASIDE", 1.0e6) : 600.0; double region[6]; bool found = false;
-        for (const double aside : {1.0e6, 256.0, 128.0, 64.0}) {
-            const std::size_t its = around.Region(path, std::min(aside, most), region); double all = 1.0; bool sane = true;
+        struct Part { double aside, share; };
+        for (const Part &part : {Part{1.0e6, 3.0}, Part{256.0, 3.0}, Part{128.0, 3.0}, Part{64.0, 3.0}, Part{64.0, 1.7}, Part{32.0, 1.7}, Part{16.0, 1.7}}) {
+            const std::size_t its = around.Region(path, std::min(part.aside, most), region); double all = 1.0; bool sane = true;
             for (int a = 0; a < 3; ++a) { sane = sane && region[a] >= -1.0e6 && region[3 + a] <= 1.0e6; all *= (region[3 + a] - region[a]) / nearlist::BlockSize; }
-            if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / 3.0) { found = true; break; }
+            if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / part.share) { found = true; break; }
         }
         if (!found) return false;
         plan.Prepare(scene, near, car, region);

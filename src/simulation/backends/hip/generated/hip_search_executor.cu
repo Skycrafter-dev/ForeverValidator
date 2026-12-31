@@ -284,7 +284,7 @@ struct HipSearchExecutor::Impl {
     DeviceAllocation<HipCandidatePhysicsState> finishCheckpointStates;
     DeviceAllocation<std::uint32_t> finishCheckpointTicks;
     DeviceAllocation<unsigned long long> finishBests;
-    DeviceAllocation<std::uint32_t> finishesLeft;   // (whether a launch has left any)
+    DeviceAllocation<std::uint32_t> finishesLeft;   // (whether a launch has left any, and when it began)
     DeviceAllocation<std::uint32_t> randomStateWords;
     DeviceAllocation<HipSearchInputEvent> candidateEvents;
     DeviceAllocation<std::uint32_t> compactInputIndices;
@@ -672,7 +672,7 @@ struct HipSearchExecutor::Impl {
         coreMapSource.reset(new CoreMapSource{made, key});
         if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
         coreWay = hip::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u), key.scene[0], key.scene[1], key.car,
-                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely);
+                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely || coreFinishes);   // (a RTX 5060 at a finish of Stadium: 1.54 by the table)
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -1900,7 +1900,7 @@ struct HipSearchExecutor::Impl {
     }
     std::uint32_t stepsAtOnce = [] {
         const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PASSES_AT_ONCE");   // (to measure)
-        return said != nullptr ? std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), 1u) : 2u;
+        return said != nullptr ? std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), 1u) : 1u;   // (RTX 5060, ten passes: 274,000 attempts a second with one, 262,000 with two, 247,000 with four)
     }();
     const bool listsTogether = [] {
         const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_LISTS_TOGETHER");   // (to measure)
@@ -1920,21 +1920,31 @@ struct HipSearchExecutor::Impl {
     // After a batch, when the card has done it.
     void MeasurePieces() {
         if (!Sliced()) return;
-        const double longest = inputLaunches.LongestMilliseconds(InputPieces);
+        const double longest = inputLaunches.Longest(InputPieces, "").milliseconds;
         if (longest > 1.2 * configuration.launchMilliseconds) {
             if (stepsAtOnce > 1u && InputSteps(false) > 1u) --stepsAtOnce;
             else if (InputsAtOnce() > 1024u) ++piecesHalved;
         } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds) {
             if (piecesHalved != 0u) --piecesHalved;
-            else if (stepsAtOnce < InputSteps(false)) ++stepsAtOnce;
         }
+    }
+    // (the longest of a batch's launches: those of its simulation and its end, or of what was made for it)
+    void TellLongestLaunch(LongestLaunch longest, std::uint32_t attempts, HipSearchBatchExecution *result, bool fresh = true) const {
+        if (fresh) {
+            const LongestLaunch inputs = inputLaunches.Longest(InputPieces, "the inputs"), finishes = inputLaunches.Longest(FinishPieces, "the finishes' exact times");
+            longest.Or(inputs.milliseconds, inputs.what);
+            longest.Or(finishes.milliseconds, finishes.what);
+        }
+        longest.Or(LongestFilling(), "filling the map's table");
+        result->longestLaunchMilliseconds = longest.milliseconds;
+        result->longestLaunch = longest.what + ", in a batch of " + std::to_string(attempts);
     }
     template <typename Launch>
     void ForInputs(std::uint32_t candidateCount, const Launch &launch) {
         const std::uint32_t atOnce = InputsAtOnce();
         for (std::uint32_t first = 0u; first < candidateCount; first += std::min(atOnce, candidateCount - first)) {
             launch(first, (std::min(atOnce, candidateCount - first) - 1u) / GenerationBlockSize + 1u);
-            inputLaunches.Mark(InputPieces);
+            inputLaunches.Mark(InputPieces, std::min(atOnce, candidateCount - first));
         }
     }
 
@@ -1942,10 +1952,10 @@ struct HipSearchExecutor::Impl {
     // 50 ms on a very large map), and the next one goes on with what it has left. How many a launch can take at a time is known only by trying:
     // the first are few, and each goes by the time of the one before it.
     template <typename Launch>
-    void ForFinishes(std::uint32_t candidateCount, std::uint32_t blocks, const Launch &launch) {
+    void ForFinishes(std::uint32_t candidateCount, const Launch &launch) {
         SliceLimits limits;
         if (Sliced()) {
-            limits = Limits(blocks);
+            limits = Limits(1u);   // (all blocks go by the first one's beginning)
             if (limits.time != 0u) limits.time = std::max<std::uint64_t>(limits.time * 6u / 10u, 1u);
         }
         std::uint32_t atOnce = Sliced() ? 512u : candidateCount;   // (2,048 took up to 100 ms on a RX 9070 XT)
@@ -1956,7 +1966,7 @@ struct HipSearchExecutor::Impl {
             for (std::uint32_t left = 1u, round = 0u; left != 0u; ++round) {
                 hipMemsetAsync(finishesLeft.Get(), 0, finishesLeft.Bytes());
                 launch(first, end, limits, round != 0u);
-                inputLaunches.Mark(FinishPieces);
+                inputLaunches.Mark(FinishPieces, end - first);
                 if (!Sliced()) break;
                 if (round == 0u) milliseconds = inputLaunches.WaitForLast();
                 else several = true;
@@ -1982,7 +1992,7 @@ struct HipSearchExecutor::Impl {
         const std::uint32_t together = Sliced() ? stepsAtOnce : steps;
         ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t) {
         for (std::uint32_t step = 0u; step < steps; step += together) {
-        if (step != 0u) inputLaunches.Mark(InputPieces);
+        if (step != 0u) inputLaunches.Mark(InputPieces, std::min(InputsAtOnce(), candidateCount - first));
         GenerateSearchCandidatesKernel
                 <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
                 GenerationWorkers(candidateCount), first, first + std::min(InputsAtOnce(), candidateCount - first),
@@ -2345,6 +2355,7 @@ struct HipSearchExecutor::Impl {
                 if (error != hipSuccess) return error;
                 owners[here] = coreId;
             }
+            slices.Names(byTable ? "the core by the map's table" : "the core by its lists", blocks);
             error = LaunchRuntimeKernelImpl(byTable ? CoreTableKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
                                             std::index_sequence_for<CoreArguments>{}, byTable ? 0u : CoreSharedBytes(blockWarps));
         }
@@ -2370,7 +2381,7 @@ struct HipSearchExecutor::Impl {
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
         launch.pool.coldCars = ColdCars();
-        slices.NextKernelBegins();
+        slices.NextKernelBegins(launch.blocks);
         error = LaunchSimulation(launch, true, limits, running);
         if (error == hipSuccess && limits.ticks != 0u) error = hip::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.more, a.candidateCount, running);
         return error;
@@ -3171,6 +3182,7 @@ struct HipSearchExecutor::Impl {
 #endif
                 GroupLanes(simulation, slices++);
             }
+            simulationSlices.Names("the search's kernel", simulation.blocks);
             return LaunchSimulation(simulation, resumed || recording, limits,
                                     running);
         };
@@ -3244,8 +3256,7 @@ struct HipSearchExecutor::Impl {
         if (configuration.evaluator.kind ==
             HipSearchEvaluatorKind::FinishTime) {
             const auto refine = SearchKernelAs<FinishRefinement>(Scripted() ? HipScriptFinishKernel(eightOrderedEllipsoids) : HipSearchFinishKernel(eightOrderedEllipsoids));
-                ForFinishes(slotCount, (scratchLanes - 1u) / SimulationBlockSize + 1u,
-                            [&](std::uint32_t first, std::uint32_t end, const SliceLimits &limits, bool resumed) {
+                ForFinishes(slotCount, [&](std::uint32_t first, std::uint32_t end, const SliceLimits &limits, bool resumed) {
                 hipMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
                          SimulationBlockSize>>>(
@@ -3370,7 +3381,7 @@ struct HipSearchExecutor::Impl {
                     simulationSlices.Finish();
                     MeasurePieces();
                     result.simulationLaunches = simulationSlices.Launches();
-                    result.longestLaunchMilliseconds = std::max({inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds(), LongestFilling()});
+                    TellLongestLaunch(simulationSlices.Longest(), slotCount, &result);
                     return result;
                 }
             }
@@ -3596,15 +3607,14 @@ struct HipSearchExecutor::Impl {
         if (fresh) MeasurePieces();
         result.simulationLaunches =
                 Sliced() ? simulationSlices.Launches() : 1u;
-        result.longestLaunchMilliseconds = std::max(
-                {fresh ? inputLaunches.LongestMilliseconds() : 0.0,
-                 Sliced() ? simulationSlices.LongestMilliseconds()
-                          : result.simulationKernelMilliseconds,
-                 LongestFilling(),
-                 result.winnerReductionKernelMilliseconds,
-                 Sliced() ? captureSlices.LongestMilliseconds()
-                          : result.winnerStateCaptureKernelMilliseconds,
-                 result.finalizationKernelMilliseconds});
+        {
+            LongestLaunch longest = Sliced() ? simulationSlices.Longest() : LongestLaunch{result.simulationKernelMilliseconds, "the whole simulation"};
+            longest.Or(result.winnerReductionKernelMilliseconds, "finding the batch's best");
+            const LongestLaunch capture = captureSlices.Longest();
+            longest.Or(Sliced() ? capture.milliseconds : result.winnerStateCaptureKernelMilliseconds, Sliced() ? capture.what : "the winner's run");
+            longest.Or(result.finalizationKernelMilliseconds, "the batch's end");
+            TellLongestLaunch(std::move(longest), slotCount, &result, fresh);
+        }
         result.simulationThreadsPerBlock = SimulationBlockSize;
         result.simulationRegistersPerThread =
                 simulationMetrics->registersPerThread;
@@ -4501,7 +4511,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
             !impl->finishBests.Allocate(preparedConfiguration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? hip::finish::EarlierFinishes::Groups : 0u) ||
-            !impl->finishesLeft.Allocate(preparedConfiguration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? 1u : 0u) ||
+            !impl->finishesLeft.Allocate(preparedConfiguration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ? 2u : 0u) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
                                     HipSearchEvaluatorKind::FinishTime

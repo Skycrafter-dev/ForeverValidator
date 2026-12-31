@@ -66,10 +66,18 @@ __global__ void RefineSearchFinishTimesKernel(
         HipRaceScriptLaunch scriptLaunch) {
     const std::uint32_t worker =
             blockIdx.x * blockDim.x + threadIdx.x;
-    const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
+    // (running: whether something is left; the word behind it: when this launch began)
+    const std::uint64_t started = limits.time != 0u ? LaunchStarted(running + 1) : 0u;
     std::uint32_t ran = 0u;   // (ticks and tries)
+    std::uint64_t asked = started, lastStep = 0u;
+    // Whether the next one is left to a later launch. (Each asks once, so that how long it took is known.)
     const auto over = [&]() {
-        return ran >= limits.ticks || (limits.time != 0u && SliceTimer() - started >= limits.time);
+        if (ran >= limits.ticks) return true;
+        if (limits.time == 0u) return false;
+        const std::uint64_t now = SliceTimer();
+        lastStep = now - asked;
+        asked = now;
+        return SliceIsOver(now, started, lastStep, limits.time);
     };
     const std::uint64_t prestartNs =
             static_cast<std::uint64_t>(prestartDurationMs) *
@@ -132,13 +140,9 @@ __global__ void RefineSearchFinishTimesKernel(
     LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
-    // (a finish search has the records' place for it: read by then)
-    std::conditional_t<Scripted, hip::finish::KeptCar, NoSearchStateStorage>
-            ownKept;
-    HipCandidatePhysicsState &kept = [&]() -> HipCandidatePhysicsState & {
-        if constexpr (Scripted) return ownKept.car;
-        else return finishCheckpointStates[slot];
-    }();
+    // The car as the substep begins that is searched, in the records' place for its tick (read by then): the next launch finds it there.
+    HipCandidatePhysicsState &kept = finishCheckpointStates[slot];
+    const bool withinSubstep = refinement.left == hip::finish::Refinement::Substep;
     hip::collision::HipCollisionSearchScratch candidateScratch{
             0u,
             0u,
@@ -163,6 +167,7 @@ __global__ void RefineSearchFinishTimesKernel(
             static_cast<HipCandidatePhysicsState &>(state),
             configurationData, sceneData, scriptLaunch, slot, false);
     bool atCheckpoint = false;
+    std::uint32_t lastPause = 0u;   // (from later ticks on the next launch would begin at the branch again)
     if constexpr (!SimulateStunts) {
         const std::uint32_t firstEvaluationTick =
                 evaluationStartTimeMs <= branchTimeMs
@@ -173,6 +178,7 @@ __global__ void RefineSearchFinishTimesKernel(
                           1u);
         const std::uint32_t targetTickIndex =
                 firstEvaluationTick + sample.evaluationTick;
+        lastPause = targetTickIndex;
         const std::uint32_t checkpointTick =
                 finishCheckpointTicks == nullptr
                 ? FinishCheckpointInvalidTick
@@ -198,7 +204,7 @@ __global__ void RefineSearchFinishTimesKernel(
         }
     }
     if constexpr (Scripted) {
-        if (atCheckpoint) {
+        if (atCheckpoint || withinSubstep) {
             scripts.TakeKept();
         } else {
             scripts = hip::race_scripts::OpenLaunch<true>(
@@ -244,21 +250,18 @@ __global__ void RefineSearchFinishTimesKernel(
     };
     const auto tried = [&]() {
         ++ran;
-        return !Scripted && over();
+        return over();
     };
     const hip::finish::EarlierFinishes earlier{finishBests, hip::finish::EarlierFinishes::GroupOf(slot, candidateCount)};
-    if constexpr (!Scripted) {
-        if (refinement.left == hip::finish::Refinement::Substep) {
-            hip::finish::RefineSubstep<
-                    false, true, true, true,
-                    EightOrderedEllipsoids, true>(
-                    static_cast<const HipPackedSceneHeader *>(sceneData),
-                    hip::race_scripts::CarConfiguration(configurationData, state, scripts),
-                    kept, state, candidateScratch, refinement, 1u, incumbentUpperNs, scripts, earlier, tried);
-            if (refinement.left != hip::finish::Refinement::Nothing) *running = 1u;
-            else answered(hip::physics::Status::Success);
-            return;
-        }
+    if (withinSubstep) {
+        hip::finish::RefineSubstep<
+                false, true, true, true,
+                EightOrderedEllipsoids, true>(
+                static_cast<const HipPackedSceneHeader *>(sceneData),
+                hip::race_scripts::CarConfiguration(configurationData, kept, scripts),   // (no substep changes which it is)
+                kept, state, candidateScratch, refinement, 1u, incumbentUpperNs, scripts, earlier, tried);
+        if (!answered(hip::physics::Status::Success)) *running = 1u;
+        return;
     }
     refinement.left = hip::finish::Refinement::Nothing;
     for (std::uint32_t tickIndex = firstTickIndex;
@@ -271,7 +274,7 @@ __global__ void RefineSearchFinishTimesKernel(
         }
         if constexpr (!Scripted && !SimulateStunts) {
             // (the tick with the finish has 24 tries to come: a launch does not begin it late)
-            if (tickIndex != firstTickIndex && over()) {
+            if (tickIndex != firstTickIndex && tickIndex <= lastPause && over()) {
                 finishCheckpointStates[slot] = state;
                 finishCheckpointTicks[slot] = tickIndex;
                 refinement.left = hip::finish::Refinement::Attempt;
@@ -394,11 +397,12 @@ __global__ void RefineSearchFinishTimesKernel(
             slot = firstSlot + atomicAdd(taken, 1u);
             if (slot >= endSlot) return;
         } while (!refines(slot));
-        if (ran != 0u && over()) {
+        if (ran != 0u && (ran >= limits.ticks || (limits.time != 0u && SliceIsOver(SliceTimer(), started, lastStep, limits.time)))) {
             if (finishRefinements[slot].left == hip::finish::Refinement::Nothing) finishRefinements[slot].left = hip::finish::Refinement::Attempt;
             *running = 1u;
             continue;
         }
+        if (limits.time != 0u) asked = SliceTimer();
         refine(slot);
     }
 }

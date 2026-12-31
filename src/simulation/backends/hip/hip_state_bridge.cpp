@@ -215,6 +215,7 @@ CudaSearchBatchExecution ToCudaResult(
             source.finalizationKernelMilliseconds;
     result.simulationLaunches = source.simulationLaunches;
     result.longestLaunchMilliseconds = source.longestLaunchMilliseconds;
+    result.longestLaunch = source.longestLaunch;
     result.aroundWallsReruns = source.aroundWallsReruns;
     result.simulationThreadsPerBlock = source.simulationThreadsPerBlock;
     result.simulationRegistersPerThread = source.simulationRegistersPerThread;
