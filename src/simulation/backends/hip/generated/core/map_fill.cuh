@@ -2,23 +2,8 @@
 #include "hip/hip_runtime.h"
 // The card's part of filling the map table: for the blocks that the host names, each cell's lists. Four launches: names of the lists, lists, cells, blocks. No core kernel runs meanwhile.
 #pragma once
-#include "simulation/backends/hip/generated/core/map_fill.h"
+#include "simulation/backends/hip/generated/core/map_fill_arguments.h"
 namespace nearlist {
-struct FillSlot { std::uint64_t key, other; std::uint32_t owner, count, first, pad; };   // (a list while equal ones are looked for)
-static_assert(sizeof(FillSlot) == 32u);
-constexpr std::uint32_t NoFirst = 0xffffffffu, FillThreads = 256u, FillProbes = 32u;
-struct FillArguments {
-    // what stays
-    const FillPiece *pieces; std::uint32_t *bricks, *wheelCells, *lists, *bodyLists; BodyCell *bodyCells; PieceBox *boxes;
-    std::uint32_t *used;                 // [0] entries of lists[] (in fours; the first four hold nobody), [1] eights of bodyLists[] and boxes[]
-    std::uint32_t most[2], nobody; std::uint32_t size[3]; float origin[3]; FillReach reach;
-    // of this time
-    const FillWanted *wanted; const std::uint32_t *candidates; std::uint32_t blocks;
-    FillSlot *slots; std::uint32_t slotMask; std::uint64_t *others;   // others: the second half of each cell's key
-    std::uint32_t crowded;               // how many of the blocks have more than FewCandidates
-};
-constexpr std::uint32_t CellsOfBlock = WheelCells + BodyCells;
-
 __device__ __forceinline__ void PlaceOf(const FillArguments &a, std::uint32_t at, std::int32_t (&xyz)[3]) { xyz[0] = static_cast<std::int32_t>(at % a.size[0]); xyz[1] = static_cast<std::int32_t>(at / a.size[0] % a.size[1]); xyz[2] = static_cast<std::int32_t>(at / a.size[0] / a.size[1]); }
 // A place for a list's key among the slots: its number, or NoFirst.
 __device__ __forceinline__ std::uint32_t SlotOf(const FillArguments &a, FillKey key, std::uint32_t owner, std::uint32_t count) {
@@ -32,14 +17,11 @@ __device__ __forceinline__ std::uint32_t SlotOf(const FillArguments &a, FillKey 
     }
     return NoFirst;
 }
-constexpr std::uint32_t Refused = TooMany << 24u;
-
 __device__ __forceinline__ bool Reaches(const FillLocal &p, const FillVec &low, const FillVec &high, float reach, float aside, int body) { return FillNear(p, 0, low, high, reach, aside, body) || ((p.kind & 1u) != 0u && FillNear(p, 1, low, high, reach, aside, body)); }
 __device__ __forceinline__ BodyCell NoBody(std::uint32_t word) { return {{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, word, 0u, {}}; }
 
 // First: a block's cells, each with the slot of its list. (a block's words hold the number | slot until the third launch)
 // Parts: a block with more than FewCandidates is made in so many parts, each some of its body's cells and the wheels' cells in them, or the bits would have no room in the shared memory.
-constexpr std::uint32_t FewCandidates = 1024u, CrowdedParts = 8u;
 template <std::uint32_t Most, std::uint32_t Parts>
 __global__ inline void FillNamesOf(FillArguments a) {
     constexpr std::uint32_t Words = Most / 32u, Cells = CoarseCells / Parts;

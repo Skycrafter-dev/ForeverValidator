@@ -33,4 +33,10 @@
 #if defined(__HIPCC__) && defined(FOREVERVALIDATOR_CORE_ALL_INLINE)
 #define inline __forceinline__
 #endif
-#include "simulation/backends/hip/generated/hip_search_executor.cu"
+#include "simulation/backends/hip/generated/hip_search_device.cuh"
+
+namespace forevervalidator::simulation {
+
+#include "simulation/backends/hip/generated/core/hip_search_core.cuh"
+
+}  // namespace forevervalidator::simulation

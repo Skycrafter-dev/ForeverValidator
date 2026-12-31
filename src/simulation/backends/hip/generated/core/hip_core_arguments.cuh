@@ -1,6 +1,6 @@
 // Generated from src/simulation/backends/cuda/core/cuda_core_arguments.cuh by tools/hipify_backend.py. Do not edit.
 #include "hip/hip_runtime.h"
-// What the core kernel is launched with. (Included by hip_search_executor.cu within its unnamed namespace.)
+// What the core kernel is launched with. (Included by hip_search_device.cuh within its unnamed namespace.)
 
 // A candidate's word 0 (ResumeRecord) if the present kernel has to make its next ticks, up to the one in the other bits: its
 // record is some ticks behind.

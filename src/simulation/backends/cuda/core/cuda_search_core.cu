@@ -32,4 +32,10 @@
 #if defined(__CUDACC__) && defined(FOREVERVALIDATOR_CORE_ALL_INLINE)
 #define inline __forceinline__
 #endif
-#include "simulation/backends/cuda/cuda_search_executor.cu"
+#include "simulation/backends/cuda/cuda_search_device.cuh"
+
+namespace forevervalidator::simulation {
+
+#include "simulation/backends/cuda/core/cuda_search_core.cuh"
+
+}  // namespace forevervalidator::simulation

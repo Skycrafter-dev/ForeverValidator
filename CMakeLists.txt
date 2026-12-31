@@ -470,6 +470,12 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
             "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_executor.cu")
     endif()
     target_sources(forevervalidator_core PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_batch.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_candidates.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_simulation.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_finish.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_winner.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_core_launches.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_table.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_wide.cu"

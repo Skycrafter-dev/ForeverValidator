@@ -25,7 +25,8 @@ SEARCH_FILES = DEVICE_FILES + (
     "cuda_candidate_events.cuh",
     "cuda_search_branch_state.cuh",
     "cuda_search_winner_selection.cuh",
-    "cuda_search_executor.cu",
+    "cuda_search_device.cuh",
+    "cuda_search_candidates.cu",
 )
 
 
@@ -2537,12 +2538,17 @@ def main() -> None:
         + "\n}\n"
     )
 
-    executor_path = cuda_root / "cuda_search_executor.cu"
-    executor_source = translator.translate(
-        executor_path, executor_path.read_text(encoding="utf-8"))
+    device_path = cuda_root / "cuda_search_device.cuh"
+    candidates_path = cuda_root / "cuda_search_candidates.cu"
     executor_source = between(
-        executor_source,
+        translator.translate(
+            device_path, device_path.read_text(encoding="utf-8")),
         "__device__ bool IsAnalog(",
+        "__device__ void ApplyControlPrefix(",
+    ) + between(
+        translator.translate(
+            candidates_path, candidates_path.read_text(encoding="utf-8")),
+        "class DeviceMt19937 {",
         "__device__ bool SparseExistingEventEligible(",
     )
     if "struct DeviceConditionStack {" in executor_source:   # (Slang has no bytes to put the stack in)
@@ -2583,11 +2589,11 @@ def main() -> None:
     )
 
     evaluation_source = translator.translate(
-        executor_path, executor_path.read_text(encoding="utf-8"))
+        device_path, device_path.read_text(encoding="utf-8"))
     evaluation_source = between(
         evaluation_source,
         "__device__ void ApplyControlPrefix(",
-        "__global__ void SeedCandidateBestSamplesKernel(",
+        "// A candidate's tick loop between two launches of a sliced simulation",
     )
     evaluation_source = rewrite_evaluation_slang(evaluation_source)
     evaluation_source = (

@@ -109,6 +109,7 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
         anchor = '        if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;\n'
         output = replace_once(output, anchor, anchor +
             '        if (!HipCoreFitsCard()) return refuse("a card without waves of 32");\n')
+    if source.name == "cuda_search_device.cuh":
         output = replace_once(
             output,
             '#include "simulation/backends/hip/generated/hip_search_executor.h"',
@@ -116,6 +117,7 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
             '#include "simulation/backends/hip/hip_search_arch_adapter.h"\n'
             '#include "simulation/backends/hip/hip_core_adapter.h"',
         )
+    if source.name == "cuda_search_simulation.cuh":
         output = replace_once(
             output,
             '__global__ __launch_bounds__(\n'

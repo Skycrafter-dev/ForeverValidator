@@ -1,7 +1,7 @@
 #ifndef FOREVERVALIDATOR_CUDA_ALIKE_CANDIDATES_CUH
 #define FOREVERVALIDATOR_CUDA_ALIKE_CANDIDATES_CUH
 
-// Included by cuda_search_executor.cu behind CandidateInputCursor.
+// (Included by cuda_search_kernels.cuh within its unnamed namespace; the kernels: cuda_search_candidates.cu.)
 //
 // Of a batch's candidates many do the same to the car in every tick: a pass
 // with few choices draws the same again and again, a press before a press
@@ -217,22 +217,6 @@ struct AlikeCandidates {
     }
 };
 
-__global__ void ReadCandidateControlsKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
-    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot < alike.candidateCount && alike.activeCandidates[slot]) alike.Read(slot);
-}
-
-__global__ void JoinAlikeCandidatesKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
-    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot < alike.candidateCount) alike.Join(slot);
-}
-
-__global__ void SettleAlikeCandidatesKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
-    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot < alike.candidateCount) alike.Settle(slot);
-}
-
-
 // The candidates of a batch that do the same up to some change ("a tree of
 // shared beginnings"): one of them drives that part, and leaves its record to
 // each other one in the tick from which that does something else. Who leaves
@@ -370,111 +354,5 @@ struct SharedBeginnings {
         forks[slot] = fork;
     }
 };
-
-__global__ void ReadBeginningsKernel(SharedBeginnings shared) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot < shared.alike.candidateCount) shared.Read(slot);
-}
-__global__ void MeetInBeginningsKernel(SharedBeginnings shared, std::uint32_t level) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot < shared.alike.candidateCount) shared.Meet(slot, level);
-}
-__global__ void LeaveBeginningsKernel(SharedBeginnings shared, std::uint32_t level) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot < shared.alike.candidateCount) shared.Leave(slot, level);
-}
-__global__ void ProveBeginningsKernel(SharedBeginnings shared) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot < shared.alike.candidateCount) shared.Prove(slot);
-}
-
-// A bitonic sort: runs of 2^run in order, compared 2^step apart.
-__device__ __forceinline__ bool ForkOutOfOrder(std::uint64_t low, std::uint64_t high, std::uint32_t index, std::uint32_t run) {
-    return (low > high) == ((index >> run & 1u) == 0u) && low != high;
-}
-__global__ void SortForksApartKernel(std::uint64_t *forks, std::uint32_t count, std::uint32_t run, std::uint32_t step) {
-    const std::uint32_t pair = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pair >= count / 2u) return;
-    const std::uint32_t low = (pair >> step << (step + 1u)) | (pair & ((1u << step) - 1u)), high = low + (1u << step);
-    const std::uint64_t a = forks[low], b = forks[high];
-    if (ForkOutOfOrder(a, b, low, run)) {
-        forks[low] = b;
-        forks[high] = a;
-    }
-}
-__global__ void SortForksWithinKernel(std::uint64_t *forks, std::uint32_t firstRun, std::uint32_t lastRun) {
-    __shared__ std::uint64_t part[SharedBeginnings::SortBlock];
-    const std::uint32_t me = threadIdx.x, base = blockIdx.x * SharedBeginnings::SortBlock, half = SharedBeginnings::SortBlock / 2u;
-    part[2u * me] = forks[base + 2u * me];
-    part[2u * me + 1u] = forks[base + 2u * me + 1u];
-    __syncthreads();
-    for (std::uint32_t run = firstRun; run <= lastRun; ++run) {
-        for (std::uint32_t step = run < SharedBeginnings::SortBlockBits ? run : SharedBeginnings::SortBlockBits; step-- != 0u;) {
-            const std::uint32_t low = (me >> step << (step + 1u)) | (me & ((1u << step) - 1u)), high = low + (1u << step);
-            const std::uint64_t a = part[low], b = part[high];
-            if (me < half && ForkOutOfOrder(a, b, base + low, run)) {
-                part[low] = b;
-                part[high] = a;
-            }
-            __syncthreads();
-        }
-    }
-    forks[base + 2u * me] = part[2u * me];
-    forks[base + 2u * me + 1u] = part[2u * me + 1u];
-}
-
-// Each car that others leave learns where they are.
-__global__ void PlaceForksKernel(SharedBeginnings shared) {
-    const std::uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= shared.alike.candidateCount) return;
-    const std::uint64_t fork = shared.forks[index];
-    if (fork == ~std::uint64_t{0}) return;
-    constexpr std::uint32_t Shift = SharedBeginnings::SlotBits + SharedBeginnings::TickBits;
-    if (index == 0u || shared.forks[index - 1u] >> Shift != fork >> Shift) shared.firstForks[fork >> Shift] = index;
-}
-// And a part of the lanes, the last ones, is kept for those: as large a part as they are of all cars.
-__global__ void PlaceLanesKernel(SharedBeginnings shared, std::uint32_t *words, std::uint32_t lanes, std::uint32_t later) {
-    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
-    if (lane >= lanes) return;
-    const std::uint64_t others = shared.counts[0], own = shared.counts[1];
-    const std::uint32_t first = others == 0u ? lanes : own + others <= lanes ? static_cast<std::uint32_t>(own) : static_cast<std::uint32_t>(max(own * lanes / (own + others), std::uint64_t{1}));
-    if (lane == 0u) shared.freeLanes[1] = lanes - first;
-    if (lane < first) return;
-    shared.freeLanes[2u + lane - first] = lane;
-    words[lane] = later;
-}
-
-// What the driven one came to, as if each of its kind had driven.
-__global__ void ShareCandidateResultsKernel(
-        const std::uint32_t *drivers,
-        const std::uint32_t *eventCounts,
-        std::uint32_t candidateCount,
-        std::uint64_t firstCandidateId,
-        std::uint32_t evaluationTickCount,
-        DeviceSample *candidateBestSamples,
-        DeviceCandidateStatus *statuses,
-        cuda::finish::Refinement *finishRefinements,
-        std::uint64_t *moreRows,   // (a Custom target's lines beyond those in its samples, scripted_lines.h; null: none)
-        std::uint32_t moreRowWords,
-        std::uint32_t moreRowStride) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= candidateCount) return;
-    std::uint32_t driver = drivers[slot];
-    if (driver == slot) return;
-    // (one that was to begin with another's record, but its run was over before)
-    while (drivers[driver] != driver) driver = drivers[driver];
-    DeviceSample sample = candidateBestSamples[driver + 1u];
-    if (sample.valid) {
-        sample.candidateId = firstCandidateId + slot;
-        sample.candidateSlot = slot;
-        sample.eventCount = eventCounts[slot];
-        sample.logicalOrder += (static_cast<std::uint64_t>(slot) - driver) * evaluationTickCount;
-    }
-    candidateBestSamples[slot + 1u] = sample;
-    statuses[slot] = statuses[driver];
-    if (finishRefinements != nullptr) finishRefinements[slot] = finishRefinements[driver];
-    for (std::uint32_t word = 0u; word < moreRowWords; ++word)
-        moreRows[static_cast<std::size_t>(slot) * moreRowStride + word] = moreRows[static_cast<std::size_t>(driver) * moreRowStride + word];
-}
 
 #endif
