@@ -132,7 +132,7 @@ struct Lane {
     std::uint32_t targetDone : 1;
     std::uint32_t measures : 1;               // the time of its finish, which is in this tick, is being measured
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
-    __device__ __forceinline__ void Empty() { left = first = held = has = goes = finishes = looks = judging = waits = stops = hasNextEvent = evaluatorReported = raceCompleted = targetDone = 0u; }
+    __device__ __forceinline__ void Empty() { left = first = held = has = goes = finishes = looks = judging = waits = stops = hasNextEvent = evaluatorReported = raceCompleted = targetDone = measures = 0u; }
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
