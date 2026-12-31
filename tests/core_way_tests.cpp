@@ -52,6 +52,14 @@ int main() {
     }
     { CoreWay way; const Run run = Drive(way, {1000.0, 0.0}, 2000, 6, false, false); Expect(run.way == "lists" && run.byTable == 0.0, "no table to be had"); }
     { CoreWay way; const Run run = Drive(way, {1000.0, 2000.0}, 5000, 1); Expect(run.way == "lists", "batches of one launch say nothing"); }
+    {   // a table whose launches stand still
+        CoreWay way(0.0);
+        bool byTable = false;
+        way.Over(false, true, 1.0, 20.0);
+        for (int i = 0; i < 9 && !byTable; ++i) { way.Begin(); byTable = way.Next(); }
+        way.Over(byTable, true, 1000000.0, 446.0);
+        Expect(byTable && std::string(way.Name()) == "lists", "a launch that takes too long ends the trial");
+    }
     {   // sessions of one kind share what they know
         const CoreWay::Key key{{1u, 2u, 3u, 4u, 5u, 6u}};
         Drive(*CoreWay::Of(key), {1000.0, 1500.0}, 500, 9);
