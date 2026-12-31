@@ -2905,6 +2905,65 @@ KnownRecordedMaps &KnownMaps() {
     return maps;
 }
 
+// The recorded drives that were looked for, by all that the answer depends on:
+// on a map with scripts the search takes seconds, and the same replay is opened
+// again for every backend and every time the player comes back to it.
+struct RecordedDriveQuestion {
+    std::uint64_t replayFingerprint = 0u;
+    EMapWorld world = EMapWorld::Game;
+    std::string playerMapFile;
+    std::vector<std::string> missingBlocks;
+    std::size_t blocks = 0u;
+    std::size_t triangles = 0u;
+    std::uint32_t tickDurationMs = 0u;
+    std::uint32_t prestartMs = 0u;
+    std::uint32_t raceClockMs = 0u;
+    std::uint32_t ghostClockMs = 0u;
+    bool wholeRace = false;
+
+    bool operator==(const RecordedDriveQuestion &other) const {
+        return replayFingerprint == other.replayFingerprint &&
+               world == other.world && playerMapFile == other.playerMapFile &&
+               missingBlocks == other.missingBlocks &&
+               blocks == other.blocks && triangles == other.triangles &&
+               tickDurationMs == other.tickDurationMs &&
+               prestartMs == other.prestartMs &&
+               raceClockMs == other.raceClockMs &&
+               ghostClockMs == other.ghostClockMs &&
+               wholeRace == other.wholeRace;
+    }
+};
+
+class KnownRecordedDrives {
+public:
+    std::optional<RecordedDrive> Find(const RecordedDriveQuestion &question) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &entry : known_) {
+            if (entry.first == question) return entry.second;
+        }
+        return std::nullopt;
+    }
+
+    void Add(RecordedDriveQuestion question, const RecordedDrive &drive) {
+        constexpr std::size_t Limit = 32u;
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &entry : known_) {
+            if (entry.first == question) return;
+        }
+        if (known_.size() >= Limit) known_.erase(known_.begin());
+        known_.emplace_back(std::move(question), drive);
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::pair<RecordedDriveQuestion, RecordedDrive>> known_;
+};
+
+KnownRecordedDrives &KnownDrives() {
+    static KnownRecordedDrives drives;
+    return drives;
+}
+
 // The remembered answer. One that does not repeat the recording is asked again
 // once the player has a file of the map that was not tried: they put it into
 // their folder after they opened the replay.
@@ -4922,9 +4981,30 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
             // right; only one that does not needs the search for another.
             const bool checksMap = recordingDecidesMap && !asksForMap &&
                                    !known.has_value();
-            RecordedDrive drive = FindRecordedDrive(
-                    replay, route.validationMode, *session, definition.Value(),
-                    start, checksMap);
+            RecordedDriveQuestion question;
+            question.replayFingerprint = replayFingerprint;
+            question.world = mapInput.World();
+            question.playerMapFile = playerMapFile;
+            question.missingBlocks = prepared.Value().missingBlocks;
+            question.blocks = mapInput.BlockCount();
+            question.triangles = session->StaticCollisionTriangles().size();
+            question.tickDurationMs = start.controlTickMs;
+            question.prestartMs = prestartDurationMs;
+            question.raceClockMs = definition.Value().raceClockMs;
+            question.ghostClockMs = start.ghostClockMs;
+            // (all of the race is looked at anyway where the map does more)
+            question.wholeRace =
+                    checksMap || definition.Value().raceClips.Active() ||
+                    !definition.Value().blockPeriodsMs.empty();
+            std::optional<RecordedDrive> knownDrive =
+                    KnownDrives().Find(question);
+            if (!knownDrive.has_value()) {
+                knownDrive = FindRecordedDrive(
+                        replay, route.validationMode, *session,
+                        definition.Value(), start, checksMap);
+                KnownDrives().Add(std::move(question), *knownDrive);
+            }
+            RecordedDrive drive = *std::move(knownDrive);
             if (checksMap && drive.repeats) {
                 KnownMaps().Add(replayFingerprint,
                                 {mapInput.World(), std::nullopt, true, {}});
