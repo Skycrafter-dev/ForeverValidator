@@ -82,6 +82,17 @@ struct ScoringReading {
     bool vector = false;
 };
 
+// What the targets' judge reads of a tick's state beyond the body's position, speeds and rotation, the previous tick's
+// position and speed, the inputs and whether the race is over (tw_gpu_judge.cuh ReadState).
+enum JudgeReads : std::uint32_t {
+    kReadsAxes = 1u,       // the rotation as axes, the speed along them
+    kReadsBefore = 2u,     // the previous tick's rotation, axes and angular speed
+    kReadsWheels = 4u,     // each wheel's contact
+    kReadsShapes = 8u,     // where the wheels' shapes are, the car and its size, the blocks' clock
+    kReadsCar = 16u,       // engine, turbo, burnout, free wheeling, lateral contact
+    kReadsRace = 32u,      // checkpoints and laps
+    kReadsAll = ~0u,
+};
 struct JudgeConfig {                 // per batch
     std::uint32_t kind = 0u;         // JudgeKind
     std::uint32_t optionFlags = 0u;
@@ -100,6 +111,7 @@ struct JudgeConfig {                 // per batch
     // (SetTargets' device copies), the search loop's clock, the race's constants and, scripted, the jobs' objectives
     // (Scripted).
     std::uint32_t targets = 0u;
+    std::uint32_t reads = kReadsAll;   // JudgeReads
     std::uint32_t conditionCount = 0u;
     std::uint32_t requiredCheckpoints = 0u, requiredLaps = 0u, playMode = 0u;
     double clock[3] = {};   // last improvement, last restart, now (s)

@@ -27,8 +27,10 @@ struct DeviceSample {
     bool mutation = false;
     bool preciseFinish = false;
     std::uint32_t scriptedObjectiveCount = 0u;
-    double objectiveScores[16]{};
-    double metricValues[16]{};
+    // (the first scriptedObjectiveCount: not cleared, as every judged tick of
+    // every attempt makes a sample)
+    double objectiveScores[16];
+    double metricValues[16];
 };
 
 FOREVERVALIDATOR_WINNER_HD inline bool StrictlyDominates(

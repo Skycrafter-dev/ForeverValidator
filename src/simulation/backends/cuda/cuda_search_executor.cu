@@ -2490,11 +2490,13 @@ __device__ bool SegmentEntry(
     return true;
 }
 
+// No default values: an expression's stack of them would be written whole
+// before each evaluation.
 struct DeviceConditionValue {
-    double x = 0.0;
-    double y = 0.0;
-    double z = 0.0;
-    bool vector = false;
+    double x;
+    double y;
+    double z;
+    bool vector;
 };
 
 __device__ double ConditionLength(const GmVec3 &value) {
@@ -2569,8 +2571,6 @@ __device__ DeviceConditionValue ConditionSource(
     const CHmsDyna::CHmsStateDyna &previous = state.body.temporary;
     // From the body, as the previous tick's: the vehicle's frame history
     // held 0 (car.localvel read 0 everywhere).
-    const GmVec3 currentLocal = ConditionLocalSpeed(current);
-    const GmVec3 previousLocal = ConditionLocalSpeed(previous);
     const auto vector = [](const GmVec3 &value) {
         return DeviceConditionValue{value.x, value.y, value.z, true};
     };
@@ -2579,8 +2579,8 @@ __device__ DeviceConditionValue ConditionSource(
     case CudaSearchConditionValue::PreviousPosition: return vector(previous.position);
     case CudaSearchConditionValue::Velocity: return vector(current.linearSpeed);
     case CudaSearchConditionValue::PreviousVelocity: return vector(previous.linearSpeed);
-    case CudaSearchConditionValue::LocalVelocity: return vector(currentLocal);
-    case CudaSearchConditionValue::PreviousLocalVelocity: return vector(previousLocal);
+    case CudaSearchConditionValue::LocalVelocity: return vector(ConditionLocalSpeed(current));
+    case CudaSearchConditionValue::PreviousLocalVelocity: return vector(ConditionLocalSpeed(previous));
     case CudaSearchConditionValue::AngularVelocity: return vector(current.angularSpeed);
     case CudaSearchConditionValue::PreviousAngularVelocity: return vector(previous.angularSpeed);
     case CudaSearchConditionValue::BodyAngularVelocity:
@@ -2597,8 +2597,8 @@ __device__ DeviceConditionValue ConditionSource(
     case CudaSearchConditionValue::PreviousRoll: return {ConditionAngles(previous.rotationQuat).z};
     case CudaSearchConditionValue::Speed: return {ConditionLength(current.linearSpeed)};
     case CudaSearchConditionValue::PreviousSpeed: return {ConditionLength(previous.linearSpeed)};
-    case CudaSearchConditionValue::LocalSpeed: return {ConditionLength(currentLocal)};
-    case CudaSearchConditionValue::PreviousLocalSpeed: return {ConditionLength(previousLocal)};
+    case CudaSearchConditionValue::LocalSpeed: return {ConditionLength(ConditionLocalSpeed(current))};
+    case CudaSearchConditionValue::PreviousLocalSpeed: return {ConditionLength(ConditionLocalSpeed(previous))};
     case CudaSearchConditionValue::FreeWheeling: return {state.vehicle.controls.forcedLowSpeedFriction ? 1.0 : 0.0};
     case CudaSearchConditionValue::LateralContact: return {state.vehicle.contacts.lateralSlowDownContactActive ? 1.0 : 0.0};
     case CudaSearchConditionValue::Sliding: {
@@ -11335,7 +11335,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         if (preparedConfiguration.incumbent) {
             const CudaSearchIncumbent &incumbent =
                     *preparedConfiguration.incumbent;
-            DeviceSample sample;
+            DeviceSample sample{};
             sample.score = incumbent.score;
             sample.timeMs = incumbent.timeMs;
             sample.detail0 = incumbent.detail0;

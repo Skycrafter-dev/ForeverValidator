@@ -2852,6 +2852,48 @@ private:
                              out);
     }
 
+    // What the target and the programs read of a tick (tw::gpu::JudgeReads).
+    static std::uint32_t GpuReadsOf(CudaSearchConditionValue value) {
+        using V = CudaSearchConditionValue;
+        const auto in = [value](V first, V last) { return value >= first && value <= last; };
+        if (value <= V::Velocity || value == V::PreviousVelocity || value == V::AngularVelocity || in(V::Yaw, V::Roll) ||
+            in(V::Speed, V::PreviousSpeed) || in(V::Iterations, V::CurrentTime) || in(V::InputSteer, V::RaceTime)) return 0u;
+        if (value == V::LocalVelocity || value == V::LocalSpeed || value == V::BodyAngularVelocity) return tw::gpu::kReadsAxes;
+        if (value == V::PreviousLocalVelocity || value == V::PreviousAngularVelocity || in(V::PreviousYaw, V::PreviousRoll) ||
+            value == V::PreviousLocalSpeed || value == V::PreviousBodyAngularVelocity) return tw::gpu::kReadsBefore;
+        if (value == V::Sliding || in(V::WheelGroundContact0, V::WheelSurface3)) return tw::gpu::kReadsWheels;
+        if (in(V::FreeWheeling, V::TurboBoostFactor) || in(V::Burnout, V::BurnoutPhase)) return tw::gpu::kReadsCar;
+        if (in(V::CheckpointCount, V::CompletedLaps) || in(V::MapCheckpoints, V::MapLaps)) return tw::gpu::kReadsRace;
+        return tw::gpu::kReadsAll;
+    }
+    static std::uint32_t GpuReadsOf(const CudaSearchConditionInstruction *instructions, std::size_t count) {
+        using Op = CudaSearchConditionOpcode;
+        std::uint32_t reads = 0u;
+        for (std::size_t i = 0u; i < count; ++i) {
+            const Op opcode = instructions[i].opcode;
+            if (opcode == Op::Scalar || opcode == Op::Vector) reads |= GpuReadsOf(instructions[i].value);
+            else if (opcode == Op::WheelShapeDistance) reads |= tw::gpu::kReadsShapes | tw::gpu::kReadsAxes;
+            else if (opcode == Op::CarTriggerDistance || opcode > Op::TriggerDistance) reads = tw::gpu::kReadsAll;
+        }
+        return reads;
+    }
+    std::uint32_t GpuJudgeReads() const {
+        const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
+        std::uint32_t reads = 0u;
+        switch (e.kind) {
+        case CudaSearchEvaluatorKind::Distance: reads = tw::gpu::kReadsRace | tw::gpu::kReadsShapes; break;
+        case CudaSearchEvaluatorKind::CheckpointEvent:
+        case CudaSearchEvaluatorKind::FinishTime: reads = tw::gpu::kReadsRace; break;
+        case CudaSearchEvaluatorKind::GateEntry: reads = tw::gpu::kReadsWheels; break;
+        default: break;
+        }
+        if (config_.condition) reads |= GpuReadsOf(config_.condition->instructions.data(), config_.condition->instructions.size());
+        for (std::uint32_t o = 0u; o < e.scriptedObjectiveCount; ++o)
+            reads |= GpuReadsOf(e.scriptedInstructions + e.scriptedObjectives[o].firstInstruction, e.scriptedObjectives[o].instructionCount);
+        for (std::uint32_t p = 0u; p < e.previousValueCount; ++p) reads |= GpuReadsOf(e.previousValues[p]);
+        return reads;
+    }
+
     tw::gpu::JudgeConfig GpuJudgeConfig(const DeviceSample &incumbent) const {
         tw::gpu::JudgeConfig jc;
         jc.kind = static_cast<std::uint32_t>(config_.evaluator.kind);
@@ -2874,6 +2916,7 @@ private:
             jc.targets = 1u;
             // (the plain rules; the windowed rules' programs follow them)
             jc.conditionCount = config_.condition ? config_.condition->plainInstructionCount : 0u;
+            jc.reads = GpuJudgeReads();
             jc.requiredCheckpoints = race_.requiredCheckpointCount;
             jc.requiredLaps = race_.requiredLapCount;
             jc.playMode = replayPlayMode_;
