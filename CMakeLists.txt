@@ -1445,6 +1445,12 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     endif()
 
     if(FOREVERVALIDATOR_ENABLE_CUDA)
+        # The kernels of the tests calculate as the library's do.
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--prec-div=true>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--prec-sqrt=true>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false>")
         add_executable(forevervalidator-cuda-arithmetic-tests
             tests/cuda_arithmetic_tests.cpp)
         target_include_directories(
