@@ -8219,10 +8219,54 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::MoverBox> coreMovers;   // (with blocks that move)
     float moverReach = 0.0f;
     std::uint32_t moverBoxes = 0u, moverFirstMs = 0u, moverStepMs = 1u, moverRows = 0u;
-    // Near them the present kernel drives. When it had most of a batch's ticks the search is its own, but for a batch now and then that looks again.
-    std::uint32_t moverBatches = 0u;   // that are still wholly its own
-    static constexpr std::uint32_t MoverRests = 31u;
-    static std::uint32_t MoverTicks() { static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MOVER_TICKS"); return said != nullptr ? std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10))) : 16u; }
+    // Near them the present kernel drives. How a car goes on from there is what is fastest on the map at hand, which the batches measure:
+    // it stays there to its end, it comes back when it has driven some ticks, or all of the batch is the present kernel's from the start.
+    struct MoverWay {
+        enum Way : std::uint32_t { Stays, Present, ComesBack, Ways };
+        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch, when each was last tried)
+        std::uint32_t slots = 0u, batches = 0u;
+        Way way = Stays;
+        std::chrono::steady_clock::time_point began;
+        double Fastest() const {
+            double least = -1.0;
+            for (const double one : milliseconds) if (one >= 0.0 && (least < 0.0 || one < least)) least = one;
+            return least;
+        }
+        void Begin(std::uint32_t slotCount) {
+            if (slotCount > 2u * slots || slots > 2u * slotCount) { *this = MoverWay{}; slots = slotCount; }
+            std::uint32_t next = 0u;
+            while (next < Ways && milliseconds[next] >= 0.0) ++next;
+            if (next == Ways) {   // (now and then one of the others again: the search has gone on)
+                next = 0u;
+                for (std::uint32_t one = 1u; one < Ways; ++one) if (milliseconds[one] < milliseconds[next]) next = one;
+                if (++batches % 48u == 0u) {
+                    const std::uint32_t other = (next + 1u + batches / 48u % 2u) % Ways;
+                    if (milliseconds[other] < 2.0 * milliseconds[next]) next = other;
+                }
+            }
+            way = static_cast<Way>(next);
+            began = std::chrono::steady_clock::now();
+        }
+        double Elapsed() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(); }
+        // near, driven: the ticks that this batch left to the present kernel and those that it did not.
+        void End(std::uint32_t near, std::uint32_t driven) {
+            milliseconds[way] = Elapsed();
+            if (way != Stays) return;
+            // Where hardly a car comes near them the other ways have nothing to win.
+            const auto pointless = [this](Way other, bool so) { if (so) milliseconds[other] = Never; else if (milliseconds[other] == Never) milliseconds[other] = -1.0; };
+            pointless(Present, near < (static_cast<std::uint64_t>(near) + driven) / 20u);
+            pointless(ComesBack, near == 0u);
+        }
+        static constexpr double Never = 1.0e30;
+        // The ticks that a car leaves to the present kernel at once. (Coming back may take many launches: not for much longer than the others took.)
+        std::uint32_t Ticks(std::uint32_t timeline) const {
+            if (const std::uint32_t said = Said(); said != 0u) return said;
+            if (way == Present || timeline < 2u) return timeline;
+            const double least = Fastest();
+            return way == Stays || (least >= 0.0 && Elapsed() > 1.25 * least + 5.0) ? timeline - 1u : std::min(16u, timeline - 1u);
+        }
+        static std::uint32_t Said() { static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MOVER_TICKS"); return said != nullptr ? std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10))) : 0u; }
+    } moverWay;
     std::uint32_t coreBodies = 0u;
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
@@ -9827,7 +9871,7 @@ struct CudaSearchExecutor::Impl {
         a.movers = coreMovers.Get();
         a.moverCount = moverBoxes;
         a.moverFirstMs = moverFirstMs; a.moverStepMs = moverStepMs; a.moverRows = moverRows;
-        a.moverTicks = moverBatches != 0u ? timelineTickCount : MoverTicks();
+        a.moverTicks = moverWay.Ticks(timelineTickCount);
         a.moverReach = moverReach;
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
@@ -10775,6 +10819,10 @@ struct CudaSearchExecutor::Impl {
             }
         }
 #endif
+#if FOREVERVALIDATOR_SEARCH_CORE
+        const bool nearMovers = usesCore && pooled && moverBoxes != 0u;
+        if (nearMovers) moverWay.Begin(slotCount);
+#endif
         const cudaError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
                           SimulationLimits(simulation.blocks, pooled),
@@ -10793,11 +10841,14 @@ struct CudaSearchExecutor::Impl {
         cudaEventRecord(simulationFinished.Get());
         inputLaunches.Mark(0u);
 #if FOREVERVALIDATOR_SEARCH_CORE
-        if (usesCore && pooled && moverBoxes != 0u) {
+        if (nearMovers) {
             std::uint32_t whys[CoreWhys]{};
-            if (moverBatches != 0u) --moverBatches;
-            else if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess && whys[CoreNearMovers] / 3u > whys[CoreDrove]) moverBatches = MoverRests;
-            if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "moving blocks: %u boxes at %u clocks, %u ticks near them left, %u driven, %u batches for the other kernel\n", moverBoxes, moverRows, whys[CoreNearMovers], whys[CoreDrove], moverBatches);
+            const bool counted = cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (counted && Sliced() && !cancelRequested()) moverWay.End(whys[CoreNearMovers], whys[CoreDrove]);
+            if (counted && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
+                std::fprintf(stderr, "moving blocks: %u boxes at %u clocks, %u ticks near them left, %u driven, way %u; ms: stays %.1f, present %.1f, comes back %.1f\n", moverBoxes, moverRows,
+                             whys[CoreNearMovers], whys[CoreDrove], static_cast<unsigned>(moverWay.way), moverWay.milliseconds[0], moverWay.milliseconds[1], moverWay.milliseconds[2]);
+            }
         }
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
