@@ -7303,10 +7303,11 @@ __global__ __launch_bounds__(
     if (pool.cold != nullptr) {
         if (coldCount == 0u || (pool.coreWarps != nullptr && *pool.coreTurns < *pool.coreWarps) ||
             (coldCount < pool.coldLeast && *pool.coreGoesOn != 0u && *pool.coreRounds % FOREVERVALIDATOR_CORE_COLD_ROUNDS != 0u)) return;
-        // (few to a warp: such ticks have little in common)
-        pool.blocks = min(coldCount, gridDim.x);
-        // (and no more than a few: a launch has to end in time)
-        coldCount = min(coldCount, pool.blocks * min(pool.coldCars, blockDim.x));
+        // (few to a warp: such ticks have little in common. But where all wait, for the same respawn or finish of the replay, full warps, and
+        // each block takes group after group while there is time: with one a round 100,000 cars waited 200 rounds.)
+        const std::uint32_t few = min(pool.coldCars, blockDim.x);
+        const std::uint32_t cars = coldCount > 4u * gridDim.x * few ? blockDim.x : few;
+        pool.blocks = max(min(coldCount, gridDim.x), (coldCount - 1u) / cars + 1u);
     }
     for (bool first = true;; first = false) {
         if (threadIdx.x == 0u) {
@@ -7315,7 +7316,7 @@ __global__ __launch_bounds__(
             if (pool.blocks == 0u) {
                 block = first ? blockIdx.x : UINT32_MAX;
                 if (!first && paused != 0u) *running = 1u;
-            } else if (!first && paused != 0u) {
+            } else if (!first && paused != 0u && pool.cold == nullptr) {
                 *running = 1u;
                 block = UINT32_MAX;
             } else if (first && pool.order != nullptr &&
@@ -7324,6 +7325,7 @@ __global__ __launch_bounds__(
                 held = 1u;
             } else {
                 held = 0u;
+                if (!first && paused != 0u) *running = 1u;   // (one that the core goes on with)
                 // (others may be left that no block has taken. One that has
                 // only seen candidates with nothing to run goes on)
                 const bool over = !first && limits.time != 0u &&
