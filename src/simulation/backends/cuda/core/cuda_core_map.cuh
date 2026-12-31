@@ -31,7 +31,7 @@ struct CoreScene {
 };
 class CoreMap {
 public:
-    static constexpr std::uint32_t Batch = 256u, Polls = 3u, FirstRoom = 1024u;
+    static constexpr std::uint32_t Batch = 256u, LeastBatch = 16u, Polls = 3u, FirstRoom = 1024u;
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
     static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
@@ -213,6 +213,8 @@ private:
     double milliseconds = 0.0, longestFilling = 0.0;
     Event fillBegan, fillOver;   // (of one filling at a time: the ones that come while it is under way go unmeasured)
     bool fillMeasured = false;
+    std::uint32_t atOnce = 64u, fillBlocks = 0u;   // blocks of a filling: so many that it takes the card about FillMilliseconds, whatever its speed and however full the blocks are; those of the one that is measured
+    static constexpr double FillMilliseconds = 8.0;
 
     std::size_t Places() const { const auto &size = plan.maker.table.size; return std::size_t{size[0]} * size[1] * size[2]; }
     void Do(cudaError_t now) { if (error == cudaSuccess) error = now; }
@@ -268,14 +270,14 @@ private:
     void Answer() {
         answered = true;
         std::vector<std::uint32_t> places;
-        while (pendingAt < pending.size() && places.size() < 4u * Batch) { const std::uint32_t at = pending[pendingAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        while (pendingAt < pending.size() && places.size() < 4u * atOnce) { const std::uint32_t at = pending[pendingAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
         if (pendingAt == pending.size()) { pending.clear(); pendingAt = 0u; }
         Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     // Two fillings, some 14 ms of the card.
     void Refill() {
         std::vector<std::uint32_t> places;
-        while (restAt < rest.size() && places.size() < 2u * Batch) { const std::uint32_t at = rest[restAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        while (restAt < rest.size() && places.size() < 2u * atOnce) { const std::uint32_t at = rest[restAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
         if (restAt == rest.size()) { rest.clear(); restAt = 0u; }
         Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
@@ -333,7 +335,7 @@ private:
             if (its > nearlist::MostCandidates) { candidates.resize(first); its = 0u; }   // (its cells say TooMany)
             there[at] = true;
             now.push_back({at, first, its, number});
-            if (now.size() == Batch) launch();
+            if (now.size() >= atOnce) launch();
         }
         launch();
         milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
@@ -360,9 +362,14 @@ private:
             Do(cudaMemsetAsync(slots.Get(), 0, (std::size_t{a.slotMask} + 1u) * sizeof(nearlist::FillSlot)));
             float its = 0.0f;
             const bool free = !fillMeasured || cudaEventQuery(fillOver.Get()) == cudaSuccess;
-            if (free && fillMeasured && cudaEventElapsedTime(&its, fillBegan.Get(), fillOver.Get()) == cudaSuccess) longestFilling = std::max(longestFilling, static_cast<double>(its));
+            if (free && fillMeasured && cudaEventElapsedTime(&its, fillBegan.Get(), fillOver.Get()) == cudaSuccess) {
+                longestFilling = std::max(longestFilling, static_cast<double>(its));
+                const double fits = fillBlocks * (its > 0.0f ? FillMilliseconds / its : 4.0);
+                if (fits < atOnce || fillBlocks >= atOnce) atOnce = static_cast<std::uint32_t>(std::clamp(std::min(fits, 2.0 * atOnce), double{LeastBatch}, double{Batch}));
+            }
             if (free) fillMeasured = fillBegan.Valid() && fillOver.Valid() && cudaEventRecord(fillBegan.Get()) == cudaSuccess;
             if (error == cudaSuccess) Do(LaunchMapFill(a));
+            fillBlocks = free ? a.blocks : fillBlocks;
             if (free && fillMeasured) fillMeasured = cudaEventRecord(fillOver.Get()) == cudaSuccess;
         };
         if (Spare(false)) { fill(); return; }
