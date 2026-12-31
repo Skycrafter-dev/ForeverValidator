@@ -167,6 +167,7 @@ struct SearchJob {
     std::uint32_t controls = 0u;   // first control in the batch's control array
     std::uint32_t ticks = 0u;      // at most this many ticks
     std::uint32_t firstTick = 0u;  // the job's first tick in the session's timeline (TickJudge's t)
+    std::uint32_t before = 0u;     // the control of the tick before firstTick
     std::uint64_t iteration = 0u;  // 0 for the baseline, candidate ID + 1 otherwise (ProgramIteration)
     JudgeState judge;              // after the shared prefix
 };

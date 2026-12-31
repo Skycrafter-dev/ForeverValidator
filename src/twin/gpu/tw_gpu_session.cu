@@ -512,7 +512,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
     std::uint64_t finishLowerNs = 0u;
     PreviousTick previous;
     Remember(s, previous);
-    fvjudge::RememberValues(c, s, previous);
+    fvjudge::RememberValues(c, s, job.before, previous);
     for (std::uint32_t k = 0; k < job.ticks; ++k) {
         const bool completedBefore = s.raceCompleted != 0u;
         model::RespTick stuntContacts{};
@@ -531,12 +531,12 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
             verdict = OnStuntTick(c, i, job.firstTick + k, job.controls + k, s, stuntContacts,
                     stuntEvents, controls[job.controls + k], previous, finished, finishLowerNs, job.iteration, r.judge);
             Remember(s, previous);
-            fvjudge::RememberValues(c, s, previous);
+            fvjudge::RememberValues(c, s, controls[job.controls + k], previous);
         } else if (c.targets != 0u) {   // (no tick's events here: the slot of its last passage is unknown)
             verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, job.iteration, r.judge,
                                              c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr, JobHistory(c, i));
             Remember(s, previous);
-            fvjudge::RememberValues(c, s, previous);
+            fvjudge::RememberValues(c, s, controls[job.controls + k], previous);
         } else {
             const View v{s.pos, s.vel, s.quat, s.raceCompleted != 0u, s.tickMs, finished, finishLowerNs};
             verdict = OnTick(c, job.firstTick + k, v, r.judge, pt, r);
@@ -670,9 +670,9 @@ struct LaneJobs {
             Remember(start, previous);
             if constexpr (kScripts) {
                 const ScriptedCar car = CarOfScripts(scripts, lane);
-                fvjudge::RememberValues<true>(*c, start, previous, &car);
+                fvjudge::RememberValues<true>(*c, start, job.before, previous, &car);
             } else {
-                fvjudge::RememberValues(*c, start, previous);
+                fvjudge::RememberValues(*c, start, job.before, previous);
             }
         }
         firstTick = job.firstTick;
@@ -693,12 +693,12 @@ struct LaneJobs {
             verdict = OnStuntTick(*c, j, firstTick + t, index, s, contacts, ev,
                     controls[index], previous, finished, finishLowerNs, jobs[j].iteration, r.judge);
             Remember(s, previous);
-            fvjudge::RememberValues(*c, s, previous);
+            fvjudge::RememberValues(*c, s, controls[index], previous);
         } else if (c->targets != 0u) {
             verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, jobs[j].iteration, r.judge,
                                              c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr, JobHistory(*c, j));
             Remember(s, previous);
-            fvjudge::RememberValues(*c, s, previous);
+            fvjudge::RememberValues(*c, s, controls[jobs[j].controls + t], previous);
         } else {
             const View v{s.pos, s.vel, s.quat, s.raceCompleted != 0u, s.tickMs, finished, finishLowerNs};
             verdict = OnTick(*c, firstTick + t, v, r.judge, pt, r);
@@ -732,7 +732,7 @@ struct LaneJobs {
                                                c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr, JobHistory(*c, j), stuntPoints,
                                                recordedFinish, &car);
         Remember(s, previous);
-        fvjudge::RememberValues<true>(*c, s, previous, &car);
+        fvjudge::RememberValues<true>(*c, s, controls[index], previous, &car);
         for (int a = 0; a < 3; ++a) r.judge.previous[a] = s.pos[a];
         return verdict == kJudgeContinue;
     }

@@ -10027,6 +10027,8 @@ struct CudaSearchExecutor::Impl {
         a.currentTimeSeconds = launch.currentTimeSeconds;
         a.temporalWords = temporalHistories.Get();
         a.temporalStride = TemporalStride();
+        static const bool everySample = std::getenv("FOREVERVALIDATOR_TEST_NO_STOP") != nullptr;   // (tests that compare every attempt)
+        a.betterOnly = !everySample;
         a.timelineTickCount = timelineTickCount;
         a.tickDurationMs = configuration.tickDurationMs;
         a.prestartDurationMs = configuration.prestartDurationMs;
@@ -11096,7 +11098,8 @@ struct CudaSearchExecutor::Impl {
             ShareCandidateResultsKernel<<<(slotCount - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
                     alikeWords.Get() + 2u * static_cast<std::size_t>(slotCount), eventCounts.Get(), slotCount, firstCandidateId, evaluationTickCount,
                     candidateBestSamples.Get(), statuses.Get(),
-                    configuration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? finishRefinements.Get() : nullptr);
+                    configuration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? finishRefinements.Get() : nullptr,
+                    MoreRowWords() != 0u ? temporalHistories.Get() + (TemporalWords() - MoreRowWords()) : nullptr, MoreRowWords(), TemporalStride());
         }
 #if defined(CORE_SAYS_SAMPLES)
         if (std::getenv("FOREVERVALIDATOR_CORE_SAMPLES")) for (std::uint32_t i = 0u; i <= slotCount; ++i) {

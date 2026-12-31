@@ -738,6 +738,13 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool judgesAll = CoreJudges && !CoreScripted && (windowCount != 0u || a.conditionInstructionCount != 0u || kind == HipSearchEvaluatorKind::Scripted || kind == HipSearchEvaluatorKind::GateEntry || a.evaluator->previousValueCount != 0u ||
                                                          a.temporalWords != nullptr || a.stunts);
 
+    // Plain rules with a target that keeps nothing from tick to tick but its best (or that the car went in): its score comes first, and
+    // the rules, which cost far more, only where it would count. A race that is over ends on the first tick that breaks them.
+    const bool rulesLast = CoreJudges && a.conditionInstructionCount != 0u && !holdVelocity &&
+            (kind == HipSearchEvaluatorKind::Velocity || kind == HipSearchEvaluatorKind::Point || kind == HipSearchEvaluatorKind::Pose ||
+             kind == HipSearchEvaluatorKind::StuntPoints || kind == HipSearchEvaluatorKind::VolumeEntry || kind == HipSearchEvaluatorKind::CustomVolumeEntry);
+    // (and what only they read of the car as well)
+    const bool copiesLast = rulesLast && !CoreScripted && windowCount == 0u && a.evaluator->previousValueCount == 0u && a.temporalWords == nullptr && !a.stunts;
     const auto stateBool = [&](const std::uint32_t *of, std::size_t offset) { return (of[offset / 4u] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
     [[maybe_unused]] constexpr std::uint32_t FlagsAt = BestAt + ResumeWords<DeviceSample>() + ResumeWords<experimental::VelocityHold>() + 1u;
     const auto ends = [&](const DeviceSample &best) {
@@ -1162,7 +1169,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     EndTickWithClips(whole, state, judged.body.temporary.rotation, car.raceCompleted);
                     judged.raceClips = state.raceClips;
                 }
-                if (!CoreScripted && (judgesAll || kind == HipSearchEvaluatorKind::Distance)) CopyJudged(state, judged);
+                if (!CoreScripted && !copiesLast && (judgesAll || kind == HipSearchEvaluatorKind::Distance)) CopyJudged(state, judged);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 experimental::TemporalHistory *const history = a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr;
                 if (history != nullptr) {
@@ -1179,7 +1186,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     }
                 }
                 if (!goesOn && publicTime >= a.evaluationStartTimeMs) {
-                    if (a.conditionInstructionCount != 0u &&
+                    if (a.conditionInstructionCount != 0u && !rulesLast &&
                         !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, iteration, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
                                            static_cast<double>(publicTime), previousValues, a.evaluator, stuntPoints, history)) {
                         goesOn = true;
@@ -1220,6 +1227,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 if (kind == HipSearchEvaluatorKind::CheckpointEvent || StrictlyBetter(sample, localBest, maximize)) localBest = sample;
                 if (stays) car.targetDone = true; else ends(localBest);
             } else if (publicTime >= a.evaluationStartTimeMs) {
+                bool broken = false;   // (rulesLast: this tick breaks them)
                 if (looksLater && car.judging && later.here.there) {   // (better than all before it)
                     later.kept = later.here;
                     later.kept.evaluationTick = evaluationIndex;
@@ -1237,7 +1245,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),
                                                static_cast<double>(publicTime), CoreRich && a.stunts ? StuntsOf(its).stuntsScore : 0u, &reported, checks != 0u ? &checkDistance : nullptr);
                     }
-                    car.evaluatorReported = reported;
+                    if (!rulesLast) car.evaluatorReported = reported;
                     if (holdVelocity && sample.valid) {
                         sample.valid = velocityHold.Observe(tickIndex, static_cast<std::uint32_t>(a.evaluator->values[7]), a.evaluator->values[8], sample.score);
                     }
@@ -1247,10 +1255,28 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     sample.eventCount = eventCount;
                     sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + evaluationIndex;
                     sample.mutation = true;
+                    if constexpr (CoreJudges) if (rulesLast) {
+                        const bool counts = car.raceCompleted || (entersOnce ? sample.valid || reported != (car.evaluatorReported != 0u)
+                                                                  : StrictlyBetter(sample, localBest, maximize) && (!a.betterOnly || StrictlyBetter(sample, a.candidateBestSamples[0], maximize)));
+                        if (counts) {
+                            if (copiesLast) CopyJudged(state, judged);
+                            broken = !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, a.firstCandidateId + slot + 1u, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
+                                                        static_cast<double>(publicTime), previousValues, a.evaluator, stuntPoints, a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr);
+                            if (!broken) car.evaluatorReported = reported;
+                        }
+                        if (!counts || broken) sample.valid = false;
+                    }
                     if (StrictlyBetter(sample, localBest, maximize)) localBest = sample;
+                } else if constexpr (CoreJudges) {
+                    if (rulesLast && car.raceCompleted) {
+                        if (copiesLast) CopyJudged(state, judged);
+                        broken = !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, a.firstCandidateId + slot + 1u, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
+                                                    static_cast<double>(publicTime), previousValues, a.evaluator, stuntPoints, a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr);
+                    }
                 }
                 ++evaluationIndex;
-                if (entersOnce && car.evaluatorReported) {
+                if (broken && car.raceCompleted) finishes();
+                else if (entersOnce && car.evaluatorReported) {
                     if (stays) car.targetDone = true; else ends(localBest);
                 } else if (kind == HipSearchEvaluatorKind::CheckpointEvent && car.raceCompleted) finishes();
             }

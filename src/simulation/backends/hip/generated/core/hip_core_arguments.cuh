@@ -127,6 +127,7 @@ struct CoreArguments {
     // Programs that read the latest ticks: each candidate's experimental::TemporalHistory, and behind it the same as it was when the car's
     // record was written, for a tick that has to be made again ('temporalStride' words for the two; none: null).
     std::uint64_t *temporalWords;
+    bool betterOnly;   // an attempt's best has to be right only where it beats the one that the batch began with (candidateBestSamples[0])
     std::uint32_t temporalStride;
     std::uint32_t timelineTickCount;
     std::uint32_t tickDurationMs;

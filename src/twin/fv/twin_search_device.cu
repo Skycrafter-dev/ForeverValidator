@@ -1385,6 +1385,7 @@ __global__ void JobsKernel(const TW_GRID_CONSTANT GenParams P, const std::uint32
         job.controls = static_cast<std::uint32_t>(static_cast<std::size_t>(s) * P.ticks + f);
         job.ticks = P.ticks - f;
         job.firstTick = f;
+        job.before = f != 0u ? P.controls[job.controls - 1u] : 0u;
         job.iteration = ProgramIteration(P.firstId + s, P.baseline != 0u);
         job.judge = f > 0u ? P.prefix[f - 1u] : P.initial;
         jobs[j] = job;
