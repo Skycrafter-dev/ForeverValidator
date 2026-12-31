@@ -788,6 +788,13 @@ public:
         launched_.resize(marks_.size());
         launched_[count_++] = launched;
     }
+    // Waits for the last one: its milliseconds (below 0: not known).
+    double WaitForLast() const {
+        float milliseconds = -1.0f;
+        if (count_ < 2u || cudaEventSynchronize(marks_[count_ - 1u]->Get()) != cudaSuccess ||
+            cudaEventElapsedTime(&milliseconds, marks_[count_ - 2u]->Get(), marks_[count_ - 1u]->Get()) != cudaSuccess) return -1.0;
+        return milliseconds;
+    }
     // (the card has done them all)
     double LongestMilliseconds(std::uint32_t kind = 0u) const {
         double longest = 0.0;
@@ -9811,39 +9818,55 @@ struct CudaSearchExecutor::Impl {
     }
 
     // How many candidates a launch goes through that makes their inputs, reads
-    // them, puts them in order (InputPieces), or refines their finish
-    // (FinishPieces): none is to hold the card for long. What a batch took is
+    // them, puts them in order: none is to hold the card for long. What a batch took is
     // measured, and the next one's launches are as large as that allows.
+    // (FinishPieces: those that refine finishes, ForFinishes.)
     enum Pieces : std::uint32_t { InputPieces = 1u, FinishPieces = 2u };
-    std::array<std::uint32_t, 3> piecesHalved{};   // by kind: so often
-    std::uint32_t InputsAtOnce(Pieces kind = InputPieces) const {
+    std::uint32_t piecesHalved = 0u;   // so often
+    std::uint32_t InputsAtOnce() const {
         constexpr std::uint32_t Least = 1024u;
         static_assert(Least % GenerationBlockSize == 0u);
-        std::uint32_t count = std::max<std::uint32_t>(kind == InputPieces ? madeAtOnce : sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
+        std::uint32_t count = std::max<std::uint32_t>(madeAtOnce, GenerationBlockSize);   // (whole blocks)
         // (each pass, or changed segment, costs its own time: ten took 90 ms on an RTX 5060 for 16,384)
-        const std::uint64_t passes = kind == FinishPieces ? 5u : std::max<std::size_t>(configuration.modifiers.size(), configuration.changedSegmentCount);
+        const std::uint64_t passes = std::max<std::size_t>(configuration.modifiers.size(), configuration.changedSegmentCount);
         const std::uint64_t fits = std::uint64_t{1500u} * multiprocessorCount / std::max<std::uint64_t>(passes, 3u);
         while (count > 2048u && count > fits) count /= 2u;
-        return std::max(std::min(count, Least), count >> std::min(piecesHalved[kind], 31u));
+        return std::max(std::min(count, Least), count >> std::min(piecesHalved, 31u));
     }
     // After a batch, when the card has done it.
     void MeasurePieces() {
         if (!Sliced()) return;
-        for (const Pieces kind : {InputPieces, FinishPieces}) {
-            const double longest = inputLaunches.LongestMilliseconds(kind);
-            if (longest > 1.2 * configuration.launchMilliseconds) {
-                if (InputsAtOnce(kind) > 1024u) ++piecesHalved[kind];
-            } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds && piecesHalved[kind] != 0u) {
-                --piecesHalved[kind];
-            }
+        const double longest = inputLaunches.LongestMilliseconds(InputPieces);
+        if (longest > 1.2 * configuration.launchMilliseconds) {
+            if (InputsAtOnce() > 1024u) ++piecesHalved;
+        } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds && piecesHalved != 0u) {
+            --piecesHalved;
         }
     }
     template <typename Launch>
-    void ForInputs(std::uint32_t candidateCount, const Launch &launch, Pieces kind = InputPieces) {
-        const std::uint32_t atOnce = InputsAtOnce(kind);
+    void ForInputs(std::uint32_t candidateCount, const Launch &launch) {
+        const std::uint32_t atOnce = InputsAtOnce();
         for (std::uint32_t first = 0u; first < candidateCount; first += std::min(atOnce, candidateCount - first)) {
             launch(first, (std::min(atOnce, candidateCount - first) - 1u) / GenerationBlockSize + 1u);
-            inputLaunches.Mark(kind);
+            inputLaunches.Mark(InputPieces);
+        }
+    }
+
+    // The launches that refine the finishes that the core has not measured: how long one takes is known only by trying (127 ms for 8192 on a very
+    // large map). The first is small, and each goes by the time of the one before it.
+    template <typename Launch>
+    void ForFinishes(std::uint32_t candidateCount, const Launch &launch) {
+        std::uint32_t atOnce = Sliced() ? 1024u : candidateCount;
+        for (std::uint32_t first = 0u; first < candidateCount;) {
+            const std::uint32_t end = first + std::min(atOnce, candidateCount - first);
+            launch(first, end);
+            inputLaunches.Mark(FinishPieces);
+            first = end;
+            if (first == candidateCount) break;
+            const double milliseconds = inputLaunches.WaitForLast();
+            if (milliseconds < 0.0) continue;   // (not known: as many again)
+            const double fits = 0.7 * configuration.launchMilliseconds / std::max(milliseconds, 0.01);
+            atOnce = static_cast<std::uint32_t>(std::clamp(atOnce * std::min(fits, 8.0), 256.0, double{1u << 20u}));
         }
     }
 
@@ -11131,7 +11154,7 @@ struct CudaSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
-                ForInputs(slotCount, [&](std::uint32_t first, std::uint32_t) {
+                ForFinishes(slotCount, [&](std::uint32_t first, std::uint32_t end) {
                 cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
                          SimulationBlockSize>>>(
@@ -11181,10 +11204,10 @@ struct CudaSearchExecutor::Impl {
                         cancellation.Get(),
                         slotCount,
                         first,
-                        first + std::min(InputsAtOnce(FinishPieces), slotCount - first),
+                        end,
                         poolTaken.Get(),
                         ScriptLaunch());
-                }, FinishPieces);
+                });
             };
             const auto launchForShapes = [&](auto withScripts) {
                 if (eightOrderedEllipsoids) {
