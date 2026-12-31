@@ -3,8 +3,7 @@
 
   matrix_table.py FILE.jsonl...                  one table per engine and batch size, slowest first
   matrix_table.py --against OLD.jsonl NEW.jsonl  the speed ratio of each row and whether the results are the same
-  matrix_table.py --across OLD.jsonl NEW.jsonl   the same between two engines that have to agree (delegate and cuda,
-                                                 twin-cpu and twin-gpu)
+  matrix_table.py --across OLD.jsonl NEW.jsonl   the same between two engines that have to agree (cuda and hip)
 
 ratio: simulated ticks per second against the plain search on the first map with a "plain" row, same engine and
 asked batch. window: the same against the plain velocity search in the row's own window (what the kind itself costs,
@@ -15,8 +14,8 @@ under 0.70 is a cliff (marked *). M ticks/s/TFLOPS uses 19.18 (RTX 5060); --tflo
 import json, sys
 from collections import defaultdict
 
-CPUS = ("cpu", "twin-cpu", "delegate")
-TWINS = {"finish": "finish-plain", "checkpoint": "checkpoint-plain", "mid": "plain", "short": "window-short", "long": "window-long", "race": "window-race"}
+CPUS = ("cpu",)
+PLAIN = {"finish": "finish-plain", "checkpoint": "checkpoint-plain", "mid": "plain", "short": "window-short", "long": "window-long", "race": "window-race"}
 
 def read(paths):
     rows = []
@@ -41,7 +40,7 @@ def tables(rows, tflops):
         groups[k[:2]].append((k, r))
     for (engine, batch), members in sorted(groups.items(), key=str):
         base = next((r for k, r in members if k[3] == "plain"), None)
-        gpu = engine in ("cuda", "hip", "twin-gpu")
+        gpu = engine in ("cuda", "hip")
         print("\n## %s, batch %s%s\n" % (engine, batch, " (plain: %.2f M ticks/s, %.0f attempts/s on %s)" % (
             base["ticks_per_s"] / 1e6, base["attempts_per_s"], base["map"]) if base else ""))
         print("| ratio | window | atts | map | kind | batch | attempts/s | M ticks/s | %s | ticks/attempt | launches/batch | longest ms | MiB | path |" %
@@ -50,7 +49,7 @@ def tables(rows, tflops):
         out = []
         for k, r in members:
             ratio = r["ticks_per_s"] / base["ticks_per_s"] if base else None
-            own = done.get((engine, batch, k[2], TWINS.get(r["window"])))
+            own = done.get((engine, batch, k[2], PLAIN.get(r["window"])))
             window = r["ticks_per_s"] / own["ticks_per_s"] if own else None
             attempts = r["attempts_per_s"] / own["attempts_per_s"] if own else None
             out.append((ratio if ratio is not None else 0.0, k, r, window, attempts))

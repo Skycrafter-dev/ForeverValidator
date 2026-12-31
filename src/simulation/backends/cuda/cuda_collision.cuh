@@ -335,7 +335,7 @@ __device__ inline CudaCollisionSearchReference OrderedCollisionAt(
                     scratch.slot]);
 }
 
-// Contacts that are kept in another form (twin/fv/twin_script_car.cuh).
+// Contacts that are kept in another form (core/near.cuh, core/order.cuh).
 template <typename Contacts>
 __device__ inline auto OrderedCollisionAt(
         const Contacts &contacts,

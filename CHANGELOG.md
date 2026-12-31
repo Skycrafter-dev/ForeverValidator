@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Remove Twin, the approximate engine: `SimulationBackend::Twin`, its options,
+  error codes, headers, tests and tools. Its last version is on the branch and
+  tag `twin-final`. The exact engines and the numbers of what stays are
+  unchanged.
 - Read more of the game's own replays: those marked `E` (United's stunt medals),
   those of game 2.11.4 (United's race medals) and TMr.6 replays with several
   ghosts, whose inputs can now be read. A replay that holds no inputs says so

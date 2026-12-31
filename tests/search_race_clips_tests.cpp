@@ -1,16 +1,13 @@
 // Searches on maps whose clips or triggers change the car, or whose blocks
 // move: every new best of a search engine, driven again on the reference CPU
 // engine from the start, gives the same car at the same tick, bit for bit, and
-// the same distance to a finish that moves (Twin's: by Twin's own car).
+// the same distance to a finish that moves.
 // Searched from the start of the race and from a tick in the middle of it.
-// <replays folder> [cuda|hip|twin|twin-gpu ...] [part=1/3] (no engine: what the
-// build has, but for the last; a part: every third of the Pieces)
+// <replays folder> [cuda|hip ...] [part=1/3] (no engine: what the build has; a
+// part: every third of the Pieces)
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
-#if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
-#include <forevervalidator/experimental/twin.h>
-#endif
 #include <forevervalidator/native.h>
 #include <forevervalidator/validation.h>
 
@@ -57,8 +54,6 @@ struct Replay {
     std::uint32_t givesUpAtMs = 0u;
     // How long before one of the times above the changes begin.
     std::uint32_t changesMs = 2000u;
-    // Twin takes several seconds to prepare its map: one search only.
-    bool largeMap = false;
 };
 
 constexpr Replay Replays[] = {
@@ -113,25 +108,11 @@ constexpr Replay Replays[] = {
         // (maps without any: a Coast car, whose own shapes have spheres, and
         // an ordinary car)
         {"tmunlimiter-04-blocks.Replay.Gbx"},
-        {"recorded-countdown.Replay.Gbx", 0u, 0u, 5000u, 0u, 0u, 4000u, true},
+        {"recorded-countdown.Replay.Gbx", 0u, 0u, 5000u, 0u, 0u, 4000u},
         // The finish of a Stunts map (another environment's, and its car),
         // whose recording has a finish of its own among the inputs.
         {"stunts-late-finish.Replay.Gbx", 65700u},
 };
-
-bool InTwinTest(const Replay &replay) {
-    return std::strstr(replay.name, "clip-frames") != nullptr ||
-           std::strstr(replay.name, "20-other-car") != nullptr ||
-           std::strstr(replay.name, "car-size") != nullptr ||
-           std::strstr(replay.name, "moving-block") != nullptr ||
-           std::strstr(replay.name, "scaled") != nullptr ||
-           std::strstr(replay.name, "clip-script") != nullptr ||
-           std::strstr(replay.name, "20-script") != nullptr ||
-           std::strstr(replay.name, "04-blocks") != nullptr ||
-           std::strstr(replay.name, "recorded-countdown") != nullptr ||
-           replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u ||
-           replay.untilMs != 0u;
-}
 
 // The searches of one test: a replay's, or, where these would take a graphics
 // card most of a minute, one of them or one batch of one.
@@ -151,15 +132,11 @@ Cut CutOf(const Replay &replay) {
 struct Engine {
     const char *name;
     SimulationBackend backend;
-    bool twin;
-    bool twinGpu;
 };
 
 constexpr Engine Engines[] = {
-        {"cuda", SimulationBackend::Cuda, false, false},
-        {"hip", SimulationBackend::Hip, false, false},
-        {"twin", SimulationBackend::OptimizedCpu, true, false},
-        {"twin-gpu", SimulationBackend::OptimizedCpu, true, true},
+        {"cuda", SimulationBackend::Cuda},
+        {"hip", SimulationBackend::Hip},
 };
 
 template <class Result>
@@ -186,15 +163,12 @@ struct Search {
     std::uint32_t round;
 };
 
-std::vector<Search> Searches(const Engine &engine, const Replay &replay) {
+std::vector<Search> Searches(const Replay &replay) {
     if (LongestMs(replay) == RaceMs) {
-        // (Twin takes longer: one search from each start)
-        if (engine.twin) return {{0u, 0u}, {400u, 1u}};
         return {{0u, 0u}, {0u, 1u}, {400u, 0u}, {400u, 1u}};
     }
     // (a finish: changes near it, or hardly any candidate still gets there)
     const std::uint32_t start = (LongestMs(replay) - replay.changesMs) / 10u;
-    if (engine.twin && replay.largeMap) return {{start, 1u}};
     return {{start, 0u}, {start, 1u}};
 }
 
@@ -209,13 +183,10 @@ struct Piece {
     std::string name;   // among its replay's
 };
 
-std::vector<Piece> Pieces(const Engine &engine) {
+std::vector<Piece> Pieces() {
     std::vector<Piece> pieces;
     for (const Replay &replay : Replays) {
-        // (Twin has its own clip test on every tick of a race:
-        // twin_race_clips_tests)
-        if (engine.twin && !InTwinTest(replay)) continue;
-        const auto searches = Searches(engine, replay);
+        const auto searches = Searches(replay);
         const Cut cut = CutOf(replay);
         if (cut == Cut::None) {
             pieces.push_back({&replay, searches, 0u, true, ""});
@@ -312,7 +283,7 @@ bool Same(const PhysicsSandboxCarState &left,
 }
 
 PhysicsSandboxCudaSearchConfiguration Configuration(
-        const Engine &engine, const Replay &replay, std::int64_t fromMs,
+        const Replay &replay, std::int64_t fromMs,
         std::uint32_t round) {
     const std::int64_t longestMs = LongestMs(replay);
     PhysicsSandboxCudaSearchConfiguration configuration;
@@ -343,19 +314,12 @@ PhysicsSandboxCudaSearchConfiguration Configuration(
         configuration.evaluator = PhysicsSandboxCudaPointEvaluator{
                 {512.0, 40.0, 512.0}};
     }
-    if (engine.twin) {
-        PhysicsSandboxTwinSearchOptions twin;
-        twin.threads = 2u;
-        twin.gpu = engine.twinGpu;
-        configuration.twin = twin;
-    }
     return configuration;
 }
 
-// From the car to the finish, wherever that is: at the tick's contact checks,
-// or as the tick ends (Twin's).
+// From the car to the finish, wherever that is, at the tick's contact checks.
 double DistanceToFinish(const PhysicsSandboxSceneView &scene,
-                        const PhysicsSandboxStateView &state, bool atTickEnd) {
+                        const PhysicsSandboxStateView &state) {
     namespace metric = car_trigger_distance;
     const auto vec = [](const Vector3 &v) { return metric::Vec{v.x, v.y, v.z}; };
     const auto times = [](const Vector3 &a, const Vector3 &b) {
@@ -395,25 +359,6 @@ double DistanceToFinish(const PhysicsSandboxSceneView &scene,
             }
         }
     };
-    if (atTickEnd) {
-        const PhysicsSandboxCarState &car = state.car;
-        const std::uint32_t carNumber = state.contactChecks.back().carNumber;
-        const auto &ellipsoids =
-                carNumber == 0u ? scene.carEllipsoids
-                                : scene.otherCars[carNumber - 1u].carEllipsoids;
-        for (const PhysicsSandboxEllipsoid &shape : ellipsoids) {
-            measure(metric::BodyPose(
-                            vec(car.position),
-                            {car.rotationX, car.rotationY, car.rotationZ,
-                             car.rotationW},
-                            times(shape.position, state.carScale),
-                            {shape.rotationX, shape.rotationY, shape.rotationZ,
-                             shape.rotationW},
-                            radii(shape, state.carScale)),
-                    state.blockClockMs);
-        }
-        return nearest;
-    }
     for (const PhysicsSandboxContactCheck &check : state.contactChecks) {
         const auto &car = check.carNumber == 0u
                 ? scene.carEllipsoids
@@ -433,50 +378,6 @@ double DistanceToFinish(const PhysicsSandboxSceneView &scene,
     return nearest;
 }
 
-// The same for Twin's own car, which leaves the exact one a little after a
-// change: Twin alone, tick by tick from where the search began.
-double TwinDistanceToFinish(
-        [[maybe_unused]] const PhysicsSandboxSceneView &scene,
-        [[maybe_unused]] PhysicsSandboxStateView at,
-        [[maybe_unused]] const PhysicsSandbox &searched,
-        [[maybe_unused]] const PhysicsSandboxState &from,
-        [[maybe_unused]] std::uint32_t fromMs,
-        [[maybe_unused]] const std::vector<PhysicsSandboxInputEvent> &inputs) {
-#if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
-    const auto world = Require(twin::CompileTwinWorld(searched));
-    twin::TwinState car = Require(twin::TwinImportState(*world, from));
-    const auto word = [&](const char *field, std::uint32_t *words,
-                          std::uint32_t count) {
-        if (twin::TwinReadField(car, field, words, count) != count) {
-            throw std::runtime_error(std::string("no ") + field);
-        }
-    };
-    std::uint32_t tickMs = 0u;
-    word("world.tick_ms", &tickMs, 1u);
-    const std::uint32_t count = (at.timeMs - fromMs) / 10u;
-    const auto controls = Require(twin::TwinControlsFromEvents(
-            *world, inputs, 10u, tickMs / 10u + count + 1u));
-    if (twin::TwinStepStream(*world, car, controls, tickMs / 10u, count) !=
-        count) {
-        throw std::runtime_error("Twin alone does not get that far");
-    }
-    float position[3], rotation[4];
-    std::uint32_t words[4];
-    word("body.pos", words, 3u);
-    std::memcpy(position, words, sizeof position);
-    word("body.quat", words, 4u);
-    std::memcpy(rotation, words, sizeof rotation);
-    at.car.position = {position[0], position[1], position[2]};
-    at.car.rotationX = rotation[0];
-    at.car.rotationY = rotation[1];
-    at.car.rotationZ = rotation[2];
-    at.car.rotationW = rotation[3];
-    return DistanceToFinish(scene, at, true);
-#else
-    throw std::runtime_error("no Twin in this build");
-#endif
-}
-
 // That a race on its own gives up when it should, and stays that way.
 void CheckGivingUp(PhysicsSandbox box, const Replay &replay,
                    const std::vector<PhysicsSandboxInputEvent> &inputs) {
@@ -494,50 +395,6 @@ void CheckGivingUp(PhysicsSandbox box, const Replay &replay,
                     " at " + std::to_string(state.timeMs) + " ms");
         }
     }
-}
-
-// A best of Twin's made again on the exact engine, as an app does with it. `best`
-// is where its own inputs bring the exact car: Twin's is as far from there as
-// from the new run, by what the two are said to be apart.
-void CheckExactRebuild(PhysicsSandbox &cpu, const PhysicsSandboxState &raceStart,
-                       PhysicsSandbox &branch, const PhysicsSandboxState &from,
-                       std::uint32_t fromMs,
-                       const std::vector<PhysicsSandboxInputEvent> &inputs,
-                       const PhysicsSandboxStateView &best) {
-#if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
-    static_cast<void>(Require(branch.RestoreState(from)));
-    if (best.timeMs <= fromMs) return;
-    const auto bridge = Require(twin::CreateTwinBridge(branch));
-    twin::TwinBridgeOptions options;
-    options.threads = 2u;
-    options.lookTicks = 10u;   // (the default takes ten times as long)
-    const std::uint32_t ticks = (best.timeMs - fromMs) / 10u;
-    const auto made = Require(bridge->Run(inputs, ticks, options));
-    auto state = Require(cpu.RestoreState(raceStart));
-    static_cast<void>(Require(cpu.ReplaceInputs(made.inputs)));
-    while (state.timeMs < best.timeMs) state = Require(cpu.AdvanceTicks(1u));
-    const double apart = std::hypot(
-            double(state.car.position.x) - double(best.car.position.x),
-            double(state.car.position.y) - double(best.car.position.y),
-            double(state.car.position.z) - double(best.car.position.z));
-    std::cout << "  rebuilt over " << made.ticks << " ticks: "
-              << made.finalDriftMeters * 1000.0 << " mm apart at the end, "
-              << made.maxDriftMeters * 1000.0 << " mm at most ("
-              << made.passOneMaxDriftMeters * 1000.0 << " mm as it was"
-              << (made.solved ? ")" : ", kept)") << std::endl;
-    if (made.ticks != ticks || made.maxDriftMeters > made.passOneMaxDriftMeters ||
-        apart > (made.solved ? made.finalDriftMeters + made.passOneMaxDriftMeters
-                             : 0.0) + 1.0e-6) {
-        throw std::runtime_error(
-                "the best's exact run of " + std::to_string(made.ticks) + " of " +
-                std::to_string(ticks) + " ticks ends " + std::to_string(apart) +
-                " m from that of its own inputs");
-    }
-#else
-    static_cast<void>(cpu), static_cast<void>(raceStart), static_cast<void>(branch);
-    static_cast<void>(from), static_cast<void>(fromMs), static_cast<void>(inputs);
-    static_cast<void>(best);
-#endif
 }
 
 // The number of bests compared; throws on the first that differs.
@@ -560,11 +417,7 @@ std::uint32_t Check(const std::string &packs,
     if (replay.givesUpAtMs != 0u && piece.first) {
         CheckGivingUp(Load(packs, bytes, replay, SimulationBackend::Reference),
                       replay, recorded);
-        // (the race alone, on one thread of a card, takes over a minute)
-        if (engine.backend == SimulationBackend::OptimizedCpu) {
-            CheckGivingUp(Load(packs, bytes, replay, engine.backend), replay,
-                          recorded);
-        }
+        // (on one thread of a card the race alone takes over a minute)
     }
     for (const auto &[startTicks, round] : piece.searches) {
         auto box = Load(packs, bytes, replay, engine.backend);
@@ -572,13 +425,10 @@ std::uint32_t Check(const std::string &packs,
         if (startTicks != 0u) {
             static_cast<void>(Require(box.AdvanceTicks(startTicks)));
         }
-        const auto from = Require(box.CaptureState());
         const std::int64_t fromMs =
                 static_cast<std::int64_t>(startTicks) * 10 + 10;
         auto search = Require(CreatePhysicsSandboxCudaSearchSession(
-                box, Configuration(engine, replay, fromMs, round)));
-        std::optional<std::pair<std::vector<PhysicsSandboxInputEvent>,
-                                PhysicsSandboxStateView>> last;
+                box, Configuration(replay, fromMs, round)));
         for (std::uint32_t batch = 0u; batch <= Batches; ++batch) {
             if (piece.batch != 0u && batch != 0u && batch != piece.batch) {
                 continue;
@@ -589,9 +439,6 @@ std::uint32_t Check(const std::string &packs,
                                           1u + (batch - 1u) * BatchSize,
                                           BatchSize));
             if (!result.bestChanged) continue;
-            if (result.bestIsMutation) {
-                last.emplace(result.bestInputs, result.bestState);
-            }
             auto state = Require(cpu.RestoreState(start));
             static_cast<void>(
                     Require(cpu.ReplaceInputs(result.bestInputs)));
@@ -609,9 +456,7 @@ std::uint32_t Check(const std::string &packs,
                                   state.finishTime->estimatedNs) /
                                   1000000.0
                         : 0.0;
-                // (Twin's own time: its car drifts a little after a change)
-                const double allowedMs = engine.twin ? 1.0 : 0.0000005;
-                if (std::abs(result.bestTimeMs - cpuMs) > allowedMs) {
+                if (std::abs(result.bestTimeMs - cpuMs) > 0.0000005) {
                     throw std::runtime_error(
                             "best of batch " + std::to_string(batch) +
                             " finishes at " +
@@ -624,12 +469,7 @@ std::uint32_t Check(const std::string &packs,
                 continue;
             }
             if (replay.nearFinishAtMs != 0u) {
-                const double distance =
-                        engine.twin
-                        ? TwinDistanceToFinish(scene, state, box, from,
-                                               startTicks * 10u,
-                                               result.bestInputs)
-                        : DistanceToFinish(scene, state, false);
+                const double distance = DistanceToFinish(scene, state);
                 if (!(distance < 4.0) ||
                     std::abs(result.bestDetail0 - distance) > 1.0e-6) {
                     throw std::runtime_error(
@@ -665,10 +505,6 @@ std::uint32_t Check(const std::string &packs,
             ++compared;
             mutations += result.bestIsMutation ? 1u : 0u;
         }
-        if (engine.twin && last) {
-            CheckExactRebuild(cpu, start, box, from, startTicks * 10u,
-                              last->first, last->second);
-        }
     }
     if (compared == 0u) throw std::runtime_error("no best");
     // (The line comes to the car, so a change hardly ever finishes earlier:
@@ -680,11 +516,7 @@ std::uint32_t Check(const std::string &packs,
     return compared;
 }
 
-bool Compiled(const Engine &engine) {
-    if (engine.twinGpu) return false;  // (named on the command line only)
-#if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
-    if (engine.twin) return true;
-#endif
+bool Compiled([[maybe_unused]] const Engine &engine) {
 #if defined(FOREVERVALIDATOR_HAS_CUDA) && FOREVERVALIDATOR_HAS_CUDA
     if (engine.backend == SimulationBackend::Cuda) return true;
 #endif
@@ -718,9 +550,9 @@ int RunTests(int argc, char **argv) {
             return std::strcmp(a, engine.name) == 0;
         });
         if (argc > 2 && !named) continue;
-        if (!Compiled(engine) && !(engine.twinGpu && named)) continue;
+        if (!Compiled(engine)) continue;
         unsigned index = 0u;
-        for (const Piece &piece : Pieces(engine)) {
+        for (const Piece &piece : Pieces()) {
             const Replay &replay = *piece.replay;
             if (index++ % parts != part - 1u) continue;
             ++ran;
@@ -754,13 +586,9 @@ int RunTests(int argc, char **argv) {
 int main(int argc, char **argv) { return RunTests(argc, argv); }
 #else
 // A search has to be set up and run in the 1 MB of stack that a thread gets on
-// Windows. Its compilers use far more of it than GCC, so this is less, but for
-// a graphics card, whose driver alone takes more than that on Linux.
-std::size_t TestStackBytes(const std::string &backend) {
-    const bool usesDriver =
-            backend == "cuda" || backend == "hip" || backend == "twin-gpu";
-    return (usesDriver ? 1024u : 384u) * 1024u;
-}
+// Windows. (Its compilers use far more of it than GCC, but the card's driver
+// takes more on Linux.)
+constexpr std::size_t TestStackBytes = 1024u * 1024u;
 
 int main(int argc, char **argv) {
     struct Arguments {
@@ -771,8 +599,7 @@ int main(int argc, char **argv) {
     pthread_attr_t attributes;
     pthread_t thread;
     if (pthread_attr_init(&attributes) != 0 ||
-        pthread_attr_setstacksize(
-                &attributes, TestStackBytes(argc > 2 ? argv[2] : "")) != 0 ||
+        pthread_attr_setstacksize(&attributes, TestStackBytes) != 0 ||
         pthread_create(&thread, &attributes, [](void *raw) -> void * {
             auto &given = *static_cast<Arguments *>(raw);
             given.result = RunTests(given.argc, given.argv);

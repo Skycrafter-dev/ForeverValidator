@@ -25,13 +25,13 @@
 
 #include "engine/game/race_script_frame.h"
 #include "simulation/runtime/replay_simulation_session.h"
-#include "validation/api/physics_sandbox_twin_test_access.h"
+#include "validation/api/physics_sandbox_runtime_test_access.h"
 
 namespace {
 
 using namespace forevervalidator;
 using namespace forevervalidator::experimental;
-using Access = twin_test::PhysicsSandboxTwinTestAccess;
+using Access = runtime_test::PhysicsSandboxRuntimeTestAccess;
 
 constexpr const char *ReplayFileName =
         "tmunlimiter-20-block-groups.Replay.Gbx";

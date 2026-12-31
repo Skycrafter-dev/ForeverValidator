@@ -26,7 +26,7 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bounds_overlap.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/runtime/replay_simulation_session.h"
-#include "validation/api/physics_sandbox_twin_test_access.h"
+#include "validation/api/physics_sandbox_runtime_test_access.h"
 
 namespace {
 
@@ -47,7 +47,7 @@ namespace {
 
 using namespace forevervalidator;
 using namespace forevervalidator::experimental;
-using Access = twin_test::PhysicsSandboxTwinTestAccess;
+using Access = runtime_test::PhysicsSandboxRuntimeTestAccess;
 
 constexpr const char *ReplayFileName = "tmunlimiter-20-script-curve.Replay.Gbx";
 constexpr std::uint32_t Ticks = 400u;

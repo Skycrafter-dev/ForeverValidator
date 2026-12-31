@@ -1,7 +1,7 @@
 #ifndef FOREVERVALIDATOR_HIP_SCRATCH_GUARD_H
 #define FOREVERVALIDATOR_HIP_SCRATCH_GUARD_H
 
-#include "twin/gpu/tw_gpu_capacity.h"
+#include "simulation/backends/hip/hip_scratch_size.h"
 
 #include <hip/hip_runtime.h>
 
@@ -25,7 +25,7 @@ inline bool Safe(std::initializer_list<std::pair<const char *, const void *>> ke
         const bool known = error == hipSuccess && attributes.localSizeBytes >= 0;
         // (0: the kernel uses none)
         if (known && (attributes.localSizeBytes == 0 ||
-                      tw::gpu::ScratchSizeSafe(static_cast<std::size_t>(attributes.localSizeBytes)))) {
+                      ScratchSizeSafe(static_cast<std::size_t>(attributes.localSizeBytes)))) {
             continue;
         }
         if (diagnostic != nullptr) {

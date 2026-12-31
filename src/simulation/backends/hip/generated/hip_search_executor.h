@@ -277,7 +277,6 @@ struct HipSearchOtherCar {
     double bodyRadius = 0.0;
     float wheelRadii[4][3]{};
     std::uint32_t wheelRound[4]{};
-    float wheelShapeRestPoses[4][12]{};  // as HipSearchEvaluatorConfiguration's
 };
 
 struct HipSearchEvaluatorConfiguration {
@@ -327,10 +326,6 @@ struct HipSearchEvaluatorConfiguration {
     const std::uint64_t *aroundWallsOffsets = nullptr;
     double bodyCenter[3]{};
     double bodyRadius = 0.0;
-    // The wheels' rest poses on the body (basis X, Y, Z, translation), for
-    // the twin: it places a wheel's collision shape from its suspension
-    // (WheelShapeDistance).
-    float wheelShapeRestPoses[4][12]{};
     std::uint32_t wheelRound[4]{};  // PhysicsSandboxEllipsoid::sphere
     // The conditions' windowed rules (always/once, ConditionWindowsTick), the
     // `once` ones the base met before the first simulated tick, and the last
@@ -522,8 +517,8 @@ struct HipSearchExecutorConfiguration {
     std::function<bool(const std::vector<std::uint32_t> &,
                        std::vector<HipCandidateState> *)> baselineStates;
     bool orderedAdmission = false;
-    // Approximate physics: 0, or a new baseline comes only before a candidate
-    // whose ID is a multiple of this.
+    // 0, or a new baseline comes only before a candidate whose ID is a
+    // multiple of this.
     std::uint64_t candidatesPerBaseline = 0u;
     std::vector<HipSearchConditionValue> scoringReadFields;
 };

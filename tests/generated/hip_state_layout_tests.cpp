@@ -190,8 +190,17 @@ int main() {
     encoded = valid;
     encoded.stuntEvents.count = 2049u;
     if (DecodeHipCandidateState(encoded, &decoded) !=
-        HipStateConversionResult::StuntEventOverflow) {
-        std::cerr << "stunt event overflow was not rejected\n";
+                HipStateConversionResult::Success ||
+        decoded.race.stuntEvents.size() != 2048u) {
+        std::cerr << "a state with more stunt events than it has room for does "
+                     "not give the first 2,048\n";
+        return 1;
+    }
+    decoded.race.stuntEvents.resize(3000u);
+    if (EncodeHipCandidateState(decoded, 0u, 0u, 0u, 1u, &encoded) !=
+                HipStateConversionResult::Success ||
+        encoded.stuntEvents.count != 3000u) {
+        std::cerr << "a race with 3,000 stunt events was not encoded\n";
         return 1;
     }
     encoded = valid;

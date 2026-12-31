@@ -1185,7 +1185,7 @@ std::unique_ptr<VulkanSearchExecutor> VulkanSearchExecutor::Create(
         std::string *diagnostic) noexcept {
     try {
         // This optional backend has a separate shader interpreter, not the
-        // CUDA/HIP/Twin interpreter. Do not silently score new sources as zero.
+        // CUDA/HIP interpreter. Do not silently score new sources as zero.
         const auto &script = configuration.evaluator.scriptedInstructions;
         const auto bodyAngular = [](const CudaSearchConditionInstruction &instruction) {
             return instruction.value == CudaSearchConditionValue::BodyAngularVelocity ||
