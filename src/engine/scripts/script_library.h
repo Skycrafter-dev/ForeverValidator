@@ -52,6 +52,24 @@ public:
         return true;
     }
 
+    // Math.rand
+    FV_SCRIPT_HD static std::uint32_t AnyBetween(ScriptMemory &memory,
+                                                 std::uint32_t low,
+                                                 std::uint32_t high) {
+        const double part = static_cast<double>(memory.Random()) / 32768.0;
+        const double grown =
+                math::Round24(part * FromUnsigned(high - low + 1u));
+        const double sum = math::Round24(grown + FromUnsigned(low));
+        return static_cast<std::uint32_t>(math::ToInt64(sum));
+    }
+    FV_SCRIPT_HD static float AnyBetween(ScriptMemory &memory, float low,
+                                         float high) {
+        const float part = static_cast<float>(memory.Random()) / 32767.0f;
+        const float span = high - low;
+        const float grown = span * part;
+        return grown + low;
+    }
+
 private:
     FV_SCRIPT_HD std::uint32_t A(std::uint32_t index) const {
         return m.Argument(index);
@@ -769,20 +787,11 @@ private:
             m.Return((A(0u) & 0x7fffffffu) == 0x7f800000u ? 1u : 0u);
             break;
         case F::MathRandUintUint: {
-            const double part = static_cast<double>(m.Memory().Random()) /
-                                32768.0;
-            const double grown = math::Round24(
-                    part * FromUnsigned(A(1u) - A(0u) + 1u));
-            const double sum = math::Round24(grown + FromUnsigned(A(0u)));
-            m.Return(static_cast<std::uint32_t>(math::ToInt64(sum)));
+            m.Return(AnyBetween(m.Memory(), A(0u), A(1u)));
             break;
         }
         case F::MathRandFloatFloat: {
-            const float part =
-                    static_cast<float>(m.Memory().Random()) / 32767.0f;
-            const float span = R(1u) - x;
-            const float grown = span * part;
-            m.ReturnReal(grown + x);
+            m.ReturnReal(AnyBetween(m.Memory(), x, R(1u)));
             break;
         }
         case F::MathDegToRad: {

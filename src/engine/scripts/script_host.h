@@ -128,6 +128,49 @@ public:
         if (!library.Call(called, type)) CallRace(machine, called);
     }
 
+    // What a function gives that looks something up and changes nothing but the
+    // place in the random numbers: scripts ask such things in every loop, and a
+    // graphics card answers them without the call. None: it is to be called.
+    // first, second: what the script pushed last.
+    FV_SCRIPT_HD HostAnswer Answer(HostFunction function, std::uint32_t first,
+                                   std::uint32_t second,
+                                   std::uint32_t *answer) {
+        HostObject object = HostObject::Player;
+        std::uint32_t index = 0u;
+        switch (function) {
+        case F::MathRandUintUint:
+            *answer = AnyNumber(first, second);
+            return HostAnswer::Number;
+        case F::RaceGetPlayingPlayer:
+        case F::PhysicalContactGetPlayer: break;
+        case F::PlayerGetVehicleCar: object = HostObject::Car; break;
+        case F::VehicleCarGetHmsDyna: object = HostObject::Dyna; break;
+        case F::VehicleCarGetCarTunings: object = HostObject::Tunings; break;
+        case F::VehicleCarGetWheel:
+            object = HostObject::Wheel;
+            index = second;
+            break;
+        case F::VehicleCarGetWheelCount: object = HostObject::Count; break;
+        case F::TuningsGetTuningFromIndex:
+            if (second != 0u) return HostAnswer::None;
+            object = HostObjectOf(first) == HostObject::ModelTunings
+                             ? HostObject::ModelTuning
+                             : HostObject::Tuning;
+            break;
+        default: return HostAnswer::None;
+        }
+        if (first == 0u) return HostAnswer::None;
+        const bool several = object == HostObject::Wheel;
+        if (object == HostObject::Count) {
+            *answer = race_.WheelCount();
+            return HostAnswer::Number;
+        }
+        *answer = several && index >= race_.WheelCount()
+                          ? 0u
+                          : HostAddress(object, index);
+        return HostAnswer::Object;
+    }
+
     // The numbers a parameter set gives a value are no longer the scripts'.
     FV_SCRIPT_HD bool RunSet(std::uint32_t set) {
         std::uint32_t *host = memory_.At(facts_.hostMemory);
@@ -154,6 +197,12 @@ public:
 
 private:
     using F = HostFunction;
+
+    FV_SCRIPT_CALL std::uint32_t AnyNumber(std::uint32_t low,
+                                           std::uint32_t high) {
+        return ScriptLibrary<ScriptMachine<ScriptHost>>::AnyBetween(memory_, low,
+                                                                    high);
+    }
 
     FV_SCRIPT_HD void SwitchBlocks(std::uint32_t set) {
         const std::uint32_t list = facts_.blocksOfSets + set * 8u;
