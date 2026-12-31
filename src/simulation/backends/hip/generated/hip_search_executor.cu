@@ -5514,6 +5514,32 @@ union SearchStateStorage {
     State value;
 };
 
+// The lanes' cars, behind their mesh cells: on the stack one would be 4 KB of
+// every thread that the card can hold, whatever the batch (250 MB on an
+// RTX 5060). A map with scripts has them there: it is this kernel's alone.
+constexpr std::size_t StateScratchWords =
+        (sizeof(HipSearchStuntState) + 7u) / 8u * 2u;
+struct NoSearchStateStorage {};
+template <typename State, bool Scripted>
+using OwnStateStorage = std::conditional_t<
+        Scripted, SearchStateStorage<State>, NoSearchStateStorage>;
+template <typename State, bool Scripted>
+__device__ State &StateOf(OwnStateStorage<State, Scripted> &own,
+                          std::uint32_t *meshCellScratch,
+                          std::uint32_t scratchStride, std::uint32_t worker) {
+    if constexpr (Scripted) {
+        return own.value;
+    } else {
+        static_assert(sizeof(State) <= StateScratchWords * 4u &&
+                      alignof(State) <= 8u);
+        return *reinterpret_cast<State *>(
+                meshCellScratch +
+                static_cast<std::size_t>(scratchStride) *
+                        hip::collision::NearCellStorageWords +
+                worker * StateScratchWords);
+    }
+}
+
 // (into its place: a copy on the way is 4 KB more of every thread's stack, and the driver keeps a stack for all that the card can hold)
 template <typename State, bool SimulateStunts>
 __device__ void LoadSearchState(
@@ -5832,8 +5858,9 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         return false;
     }
 
-    SearchStateStorage<State> stateStorage;
-    State &state = stateStorage.value;
+    OwnStateStorage<State, Scripted> stateStorage;
+    State &state = StateOf<State, Scripted>(
+            stateStorage, meshCellScratch, scratchStride, worker);
     // (0: the branch itself)
     const std::uint32_t snapshot =
             resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
@@ -6449,7 +6476,7 @@ __global__ void RefineSearchFinishTimesKernel(
         std::uint32_t eventCapacity,
         DeviceSample *candidateBestSamples,
         hip::finish::Refinement *finishRefinements,
-        const HipCandidatePhysicsState *finishCheckpointStates,
+        HipCandidatePhysicsState *finishCheckpointStates,
         const std::uint32_t *finishCheckpointTicks,
         const HipSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
@@ -6532,11 +6559,19 @@ __global__ void RefineSearchFinishTimesKernel(
     HipSearchInputEvent nextEvent{};
     bool hasNextEvent =
             eventCount != 0u && inputCursor.Next(&nextEvent);
-    SearchStateStorage<State> stateStorage;
-    State &state = stateStorage.value;
+    OwnStateStorage<State, Scripted> stateStorage;
+    State &state = StateOf<State, Scripted>(
+            stateStorage, meshCellScratch, scratchStride, worker);
     LoadSearchState<State, SimulateStunts>(state, branchState);
     state.candidateId =
             static_cast<std::uint32_t>(sample.candidateId);
+    // (a finish search has the records' place for it: read by then)
+    std::conditional_t<Scripted, hip::finish::KeptCar, NoSearchStateStorage>
+            ownKept;
+    HipCandidatePhysicsState &kept = [&]() -> HipCandidatePhysicsState & {
+        if constexpr (Scripted) return ownKept.car;
+        else return finishCheckpointStates[slot];
+    }();
     hip::collision::HipCollisionSearchScratch candidateScratch{
             0u,
             0u,
@@ -6718,6 +6753,7 @@ __global__ void RefineSearchFinishTimesKernel(
                         hip::race_scripts::CarConfiguration(
                                 configurationData, state, scripts),
                         state, tick, candidateScratch, refinement,
+                        kept,
                         1u,
                         incumbentUpperNs, scripts);
         if (answered(physicsStatus)) return;
@@ -7885,8 +7921,14 @@ struct HipSearchExecutor::Impl {
         bytesPerSlot = (perCandidate - making) / configuration.maximumBatchSize + 1u;
     }
 
+    // (its mesh cells, and its car where that is not on the stack)
+    std::size_t MeshCellWords() const {
+        return hip::collision::NearCellStorageWords +
+                (Scripted() ? 0u : StateScratchWords);
+    }
+
     // The scratch memory of one lane; a lane alone holds a whole tile's.
-    static std::uint64_t LaneBytes(std::uint32_t shapes) {
+    std::uint64_t LaneBytes(std::uint32_t shapes) const {
         using namespace hip::collision;
         const std::uint64_t tiled =
                 static_cast<std::uint64_t>(sizeof(HipCollisionSearchTile)) *
@@ -7898,7 +7940,7 @@ struct HipSearchExecutor::Impl {
                 static_cast<std::uint64_t>(SurfaceHitCapacity) *
                         (sizeof(HipCollisionSurfaceHit) +
                          sizeof(HipCollisionMeshRange)) +
-                static_cast<std::uint64_t>(NearCellStorageWords) *
+                static_cast<std::uint64_t>(MeshCellWords()) *
                         sizeof(std::uint32_t) +
                 static_cast<std::uint64_t>(CollisionCapacity) *
                         sizeof(std::uint16_t);
@@ -8474,7 +8516,7 @@ struct HipSearchExecutor::Impl {
                 surfaceHitSlots64;
         const std::uint64_t meshCellSlots64 =
                 static_cast<std::uint64_t>(lanes) *
-                hip::collision::NearCellStorageWords;
+                MeshCellWords();
         if (eventSlots64 >
                     std::numeric_limits<std::size_t>::max() ||
             compactValueSlots64 >
@@ -11299,7 +11341,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                 lanes * hip::collision::SurfaceHitCapacity;
         const std::size_t meshRangeSlots = surfaceHitSlots;
         const std::size_t meshCellSlots =
-                lanes * hip::collision::NearCellStorageWords;
+                lanes * impl->MeshCellWords();
         const std::size_t compactValueSlots =
                 impl->compactRandomSteeringPipeline
                 ? candidates * impl->compactInputCount

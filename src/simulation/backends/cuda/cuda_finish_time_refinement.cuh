@@ -11,6 +11,12 @@
 
 namespace forevervalidator::simulation::cuda::finish {
 
+// Room for a car, empty.
+union KeptCar {
+    __device__ KeptCar() {}
+    CudaCandidatePhysicsState car;
+};
+
 struct Refinement {
     bool present = false;
     bool failed = false;
@@ -224,6 +230,7 @@ __device__ inline physics::Status StepAndRefine(
         const CudaControlTick &tick,
         Scratch &scratch,
         Refinement &output,
+        CudaCandidatePhysicsState &preSubstep,   // (for the car as a substep begins)
         std::uint64_t targetResolutionNs = 1u,
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
@@ -282,7 +289,7 @@ __device__ inline physics::Status StepAndRefine(
                     ? exact::Divide(
                               dt, exact::FromUnsignedInteger(substeps))
                     : remaining;
-            const CudaCandidatePhysicsState preSubstep = candidate;
+            preSubstep = candidate;
             if constexpr (Scripts::Runs) scripts.Keep();
             const bool wasFinished =
                     preSubstep.race.progress.raceCompleted;
