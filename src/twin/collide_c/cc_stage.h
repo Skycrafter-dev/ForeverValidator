@@ -98,6 +98,8 @@ struct StageStats {
 class CcCache final : public step::CollisionCache {
 public:
     CcCache();
+    CcCache(const CcCache &) = delete;
+    CcCache &operator=(const CcCache &) = delete;
     void Flush() override;
     std::size_t Bytes() const;
 
@@ -113,6 +115,13 @@ public:
     };
     Last last;
     std::uint64_t refills = 0, reuses = 0, lastHits = 0;
+    // The memo of the last call: m, or one of the thread's shared ones (SharedMemos in cc_stage.cpp), which stays until
+    // 16 other caches of the thread had theirs.
+    Memo *used = &m;
+    const void *shared = nullptr;       // the thread's shared memos and which of them, while it is the last one used
+    std::uint32_t sharedPlace = 0;
+    bool dense = false;                 // the last refill found so many triangles that the next one is to be shared
+    std::uint32_t entries = 0;    // the memo's, at its refill
 
     static const char kKind;
 };
@@ -163,6 +172,9 @@ private:
     void Shapes(const collide::ShapePose shapes[8], step::SubstepContacts &out, CcCache &cc, StageStats *stats) const;
     // boxes, memo, shape filters and Filter: the per-shape survivors in cc.lists. False: stopped (stopAfter).
     bool Prepare(const collide::ShapePose shapes[8], CcCache &cc, StageStats *stats, std::uint64_t *t0, Survivors *sink = nullptr) const;
+    // The memo that holds for the union box u, refilled if the cache has none that does; also cc.used.
+    Memo &MemoFor(const Box3 &u, CcCache &cc, StageStats *stats = nullptr) const;
+    void FindMemo(const Box3 &u, const float center[3], CcCache &cc, StageStats *stats) const;   // where its own does not hold
     // The front of one call with lane = shape (8 lanes; DetectPose): ShapePoses, ShapeBoxes and ShapeFilters' operations
     // per lane (DetectLanes16's per (candidate, shape), the same bits), the shape poses also as rows (AoS) for the narrow
     // phase; then memo and Filter.
@@ -196,14 +208,14 @@ private:
     StageOptions opt_{};
     std::uint64_t id_ = 0;
     struct WorldTables {
-        Bvh4 bvh;
+        Bvh4 bvh;                             // the legacy refill's
         FvBvh fvb;                            // the memo's refill query (FV order, no sort)
         std::vector<OutRec> outRec;           // per world triangle
         std::vector<exact::FastTri> fast;     // per pack model triangle
         std::vector<exact::TriVerts> verts;   // per pack model triangle: mesh-local vertices, FV order
         std::vector<float> modelAbs;          // per model: max |vertex coordinate|
     };
-    static std::shared_ptr<const WorldTables> BuildTables(const world::WorldPackView &view);
+    static std::shared_ptr<const WorldTables> BuildTables(const world::WorldPackView &view, bool legacy);
     std::shared_ptr<const WorldTables> tables_;   // and into it:
     const Bvh4 *bvh_ = nullptr;
     const FvBvh *fvb_ = nullptr;

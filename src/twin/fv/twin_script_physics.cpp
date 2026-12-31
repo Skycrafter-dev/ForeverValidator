@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 #include "engine/game/race_script_plan.h"
 #include "simulation/backends/cuda/cuda_scene_storage.h"
@@ -13,6 +14,7 @@
 #include "simulation/runtime/replay_simulation_session.h"
 #include "../gpu/tw_gpu.h"
 #include "../gpu/tw_gpu_session.h"
+#include "host_car.h"
 #include "tw_collision_choice.h"
 #include "tw_fpenv.h"
 #include "tw_sized_collision.h"
@@ -164,6 +166,7 @@ struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
         std::string why;
         if (!stage->Init(packs.view, clips, world.collision, packs.collision, packs.collisionC, &why)) return false;
         shapesInUse = car.shapes;
+        usualShapes = std::memcmp(&shapesInUse, &packs.shapes, sizeof shapesInUse) == 0;
         sized = std::move(stage);
         UseCollision(sized.get());
         return true;
@@ -203,7 +206,11 @@ struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
     }
     bool Works() const { return car.failed == 0u && !run.Failed(); }
 
+    // One tick alone; or its two ends, around what the lanes make of it (batch/host_cars.h).
     bool Step(const ReplayControlTick &tick);
+    void TakeEvents(const tw::step::TickContext &t);
+    struct Tick;
+    std::shared_ptr<Tick> together;
 
     const TwinWorldPacks &packs;
     const ScriptWorld &world;
@@ -218,6 +225,7 @@ struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
     tw::step::TwinPacks step;
     std::unique_ptr<tw::collision_choice::SizedCollision> sized;
     tw::collide::CarShapes shapesInUse{};
+    bool usualShapes = false;   // they are the world's
     tw::collide::MovingCollision blocks;
     std::unique_ptr<tw::step::CollisionCache> cache;
     tw::step::Events events;
@@ -284,7 +292,9 @@ struct ScriptStages : tw::step::TwinStages {
         elapsed += static_cast<double>(duration);
         duration = h;
         if (s.raceCompleted == 0u) std::memcpy(&start, &s, sizeof start);
-        if (of.car.changed == 0u) return;
+        if (of.car.changed != 0u) Remake();
+    }
+    void Remake() {
         scripts::MakeCar(of.map, of.run, of.car, of.k);
         scripts::GiveFeedback(of.car, now->in);
         TakeShapes();
@@ -351,6 +361,85 @@ struct ScriptStages : tw::step::TwinStages {
 
 }  // namespace
 
+// A tick of this car beside others: ScriptStages' steps, called from the lanes.
+struct ScriptPhysics::Impl::Tick final : tw::step::HostCar {
+    Impl &of;
+    std::optional<ScriptStages> stages;
+    tw::step::TickContext now;
+    sim::CudaControlTick flat;
+    const ReplayControlTick *given = nullptr;
+
+    explicit Tick(Impl &impl) : of(impl) {
+        state = &of.s;
+        car = &of.k;
+        water = of.step.water;
+        changed = &of.car.changed;
+        push = &of.car.state.body.current.linearCorrectionSpeed.x;
+        tick = &now;
+        ownDetect = of.map.changesShapes != 0u || of.packs.clips.blocks != nullptr;
+        respondsAlone = of.map.configuration->scripts.handlesContacts != 0u;
+    }
+    void Begin() override {
+        flat = sim::FlattenCudaControlTick(*given);
+        stages.emplace(of);
+        stages->tick = &flat;
+        stages->inputs = &given->scriptInputs;
+        now = tw::step::TickContext{};
+        stages->TickBegin(of.s, now);
+        now.plan = stages->Plan(of.s, now);
+    }
+    void Change() override { stages->Remake(); }
+    void Move(float h, model::CarForceOut &out, model::M3 &post) override {
+        stages->Forces(of.s, now, h, out);
+        stages->TwinStages::Integrate(of.s, out, h);
+        post = stages->Rpost;
+    }
+    void Detect(tw::step::SubstepContacts &out) override { stages->Detect(of.s, out); }
+    bool DetectsAlone() override {
+        return (of.map.changesShapes != 0u && !of.usualShapes) || (of.packs.clips.blocks != nullptr && of.blocks.LooksItself(of.s));
+    }
+    bool Accepts(const tw::step::SubstepContacts &found) override { return of.packs.clips.blocks == nullptr || !of.blocks.LooksAgain(found); }
+    void Respond(const model::CarForceOut &f, const model::M3 &post, const tw::step::SubstepContacts &contacts, const TwinState &start,
+                 double elapsed, float h, model::RespTick &counts) override {
+        stages->start = start;
+        stages->elapsed = elapsed;
+        stages->duration = h;
+        stages->shift = {pushed[0], pushed[1], pushed[2]};
+        stages->Rpost = post;
+        stages->respTick = counts;
+        tw::step::SubstepPose pose;
+        std::memcpy(pose.pos, f.posePos, sizeof pose.pos);
+        std::memcpy(pose.rot, f.poseRot, sizeof pose.rot);
+        model::RespOut out;
+        stages->Respond(of.s, pose, contacts, out);
+        if (out.triggerCount != 0u) stages->RaceHits(of.s, contacts, out, now);
+        counts = stages->respTick;
+    }
+    void End(const model::RespTick &counts, bool finished) override {
+        stages->respTick = counts;
+        tw::step::FinishSubstep finish;
+        finish.found = finished;
+        stages->TickEnd(of.s, now, finish);
+        of.TakeEvents(now);
+    }
+};
+
+void ScriptPhysics::StepTogether(const tw::isa::TickTable &table, void *lanes, ScriptPhysics *const *cars, const ReplayControlTick *const *ticks,
+                                 int count, bool *works) {
+    math::FpGuard guard;
+    tw::step::HostCar *list[16];
+    for (int l = 0; l < count; ++l) {
+        list[l] = nullptr;
+        if (cars[l] == nullptr) continue;
+        Impl &car = *cars[l]->impl_;
+        if (!car.together) car.together = std::make_shared<Impl::Tick>(car);
+        car.together->given = ticks[l];
+        list[l] = car.together.get();
+    }
+    table.tickHostCars(lanes, count, list);
+    for (int l = 0; l < count; ++l) works[l] = cars[l] != nullptr && cars[l]->impl_->Works();
+}
+
 bool ScriptPhysics::Impl::Step(const ReplayControlTick &tick) {
     math::FpGuard guard;
     const sim::CudaControlTick flat = sim::FlattenCudaControlTick(tick);
@@ -359,6 +448,11 @@ bool ScriptPhysics::Impl::Step(const ReplayControlTick &tick) {
     stages.inputs = &tick.scriptInputs;
     tw::step::TickContext t;
     RunTick(stages, s, 0u, t);
+    TakeEvents(t);
+    return Works();
+}
+
+void ScriptPhysics::Impl::TakeEvents(const tw::step::TickContext &t) {
     respawnsBefore = t.respawned - respawnsAfter;
     events = {};
     events.ticks = 1u;
@@ -373,7 +467,56 @@ bool ScriptPhysics::Impl::Step(const ReplayControlTick &tick) {
     events.finished = t.finished;
     events.finishTickMs = t.finishTickMs;
     if (t.finished && s.finishPresent) events.finishLowerNs = (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0];
-    return Works();
+}
+
+struct ScriptPhysics::Place {
+    std::vector<std::uint32_t> memory, own;   // ScriptPhysics::Impl::words but the stack, which is empty between ticks
+    scripts::Run run;
+    scripts::ScriptCar car;
+    CarForceConsts k;
+    TwinState s;
+};
+std::shared_ptr<const ScriptPhysics::Place> ScriptPhysics::Save() const {
+    auto place = std::make_shared<Place>();
+    // (as much of the memory as the scripts use: RaceScriptRun::Keep)
+    constexpr std::uint32_t memory = sim::CudaRaceScriptPlaces::Memory;
+    const std::uint32_t used = memory + impl_->words[memory + forevervalidator::scripts::ScriptMemory::HeapTop];
+    place->memory.assign(impl_->words.begin(), impl_->words.begin() + std::min(used, impl_->map.places.stack));
+    place->own.assign(impl_->words.begin() + impl_->map.places.car, impl_->words.end());
+    place->run = impl_->run;
+    place->car = impl_->car;
+    place->k = impl_->k;
+    place->s = impl_->s;
+    return place;
+}
+void ScriptPhysics::Resume(const Place &place) {
+    std::copy(place.memory.begin(), place.memory.end(), impl_->words.begin());
+    std::copy(place.own.begin(), place.own.end(), impl_->words.begin() + impl_->map.places.car);
+    impl_->car = place.car;
+    // The run points into its own words, and so do some sections of the car's configuration there, which are counted from it.
+    scripts::Run &run = impl_->run;
+    run = sim::cuda::race_scripts::Open(impl_->car.state, impl_->map.configuration, impl_->map.scene, impl_->map.places, impl_->words.data());
+    run.setup = place.run.setup;
+    run.written = place.run.written;
+    run.materialsWritten = place.run.materialsWritten;
+    run.unsupported = place.run.unsupported;
+    run.timeMs = place.run.timeMs;
+    run.controls = place.run.controls;
+    run.ownRespawns = place.run.ownRespawns;
+    run.contactSurface = place.run.contactSurface;
+    if (run.car == place.run.car) return Take(place);
+    const std::uint64_t before = reinterpret_cast<std::uint64_t>(place.run.car), now = reinterpret_cast<std::uint64_t>(run.car);
+    const std::uint64_t first = reinterpret_cast<std::uint64_t>(place.run.state), size = impl_->words.size() * sizeof(std::uint32_t);
+    for (sim::CudaStaticConfigurationSection *section :
+         {&run.car->curveKeys, &run.car->transmissionValues, &run.car->collisionShapes, &run.car->materials, &run.car->materialIndexByNaturalId,
+          &run.car->fakeContactTextureRgb, &run.car->forceFields, &run.car->waterOccupancy, &run.car->waterPlaneIndices, &run.car->waterPlanes,
+          &run.car->ticksWithoutFrame})
+        if (before + section->offset - first >= size) section->offset += before - now;   // (the map's own)
+    Take(place);
+}
+void ScriptPhysics::Take(const Place &place) {
+    impl_->k = place.k;
+    impl_->s = place.s;
 }
 
 ScriptPhysics::ScriptPhysics(const TwinWorldPacks &packs) : impl_(new Impl(packs)) {}

@@ -31,9 +31,9 @@ constexpr Case Cases[] = {
         {"mirrored", {-1.0f, -1.0f, -1.0f}, 2, 4.0, 3.0},
 };
 
-void PutPlane(CudaSearchEvaluatorConfiguration &evaluator, int axis, double at) {
+void PutPlane(CudaSearchTriggerTables &tables, int axis, double at) {
     const double across[3][2] = {{-100.0, -100.0}, {0.0, 100.0}, {100.0, -100.0}};
-    double *const trigger = evaluator.distanceTriggers[0];
+    double *const trigger = tables.triggers[0].data();
     trigger[0] = -1.0;   // a finish line
     trigger[1] = 0.0;
     trigger[2] = 1.0;
@@ -43,7 +43,7 @@ void PutPlane(CudaSearchEvaluatorConfiguration &evaluator, int axis, double at) 
     }
     trigger[3 + axis] = trigger[6 + axis] = at;
     for (int corner = 0; corner < 3; ++corner) {
-        double *const point = evaluator.distanceTriangles[0] + corner * 3;
+        double *const point = tables.triangles[0].data() + corner * 3;
         point[axis] = at;
         point[(axis + 1) % 3] = across[corner][0];
         point[(axis + 2) % 3] = across[corner][1];
@@ -78,6 +78,14 @@ int main() {
     evaluator->values[6] = 3.5;
     evaluator->distanceTriggerCount = evaluator->carTriggerExpressionCount = 1u;
     evaluator->distanceTriangleCount = 1u;
+    CudaSearchTriggerTables tables;
+    tables.triggers.resize(1u);
+    tables.triangles.resize(1u);
+    tables.roughTriggers.resize(1u);
+    tables.roughTriangles.resize(1u);
+    tables.triggerMotions.resize(1u);
+    tables.aroundWallsOffsets.resize(1u);
+    tables.PointAtThem(evaluator.get());
     evaluator->distanceShapeCount = 2u;
     const double shapes[2][10] = {{0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.5, 2.0},
                                   {3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.5, 0.5}};
@@ -104,7 +112,7 @@ int main() {
         passed = false;
     };
     for (const Case &each : Cases) {
-        PutPlane(*evaluator, each.axis, each.plane);
+        PutPlane(tables, each.axis, each.plane);
         state->raceClips.carScale = each.size;
         bool reported = false;
         const auto sample = twin_search::EvaluateSearchState(*evaluator, *state, {}, {}, 0.0, 10.0, 0u, &reported);

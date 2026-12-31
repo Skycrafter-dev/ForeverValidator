@@ -60,6 +60,10 @@ public:
         still_->DetectRotated(s, R, cache, out);
         if (places_ != nullptr && TouchesGone(out)) DetectNear(s, R, out, true);
     }
+    // For whoever has the still stage's contacts already (batch/host_cars.h): whether they may not be the ones of this stage,
+    // before they are looked for and when they are there.
+    bool LooksItself(const model::TwinState &s) const { return NearSwept(s); }
+    bool LooksAgain(const step::SubstepContacts &still) const { return places_ != nullptr && TouchesGone(still); }
     void MeetMovingTriggers(const model::TwinState &s, const model::M3 &R, std::vector<std::uint32_t> *triggers) const override {
         triggers->clear();
         if (clips_->blocks->triggerSurfaceCount == 0u || !NearSwept(s)) return;

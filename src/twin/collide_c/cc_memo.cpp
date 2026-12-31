@@ -433,6 +433,17 @@ void Refill(const world::WorldPackView &view, const Bvh4 &bvh, const float *mode
             for (int a = 0; a < 3; ++a) { m.lo[a][i] = 1e30f; m.hi[a][i] = -1e30f; }
         }
 #if CC_AVX512
+        m.blocks = 0u;
+        if (n >= kBlocksFrom) {   // a box around every 16 entries (FilterPass16 passes over those the car is not in)
+            const std::uint32_t blocks = (n + 15u) / 16u, padded = (blocks + 15u) & ~15u;
+            for (int a = 0; a < 3; ++a) { Grow(m.blo[a], padded); Grow(m.bhi[a], padded); }
+            for (std::uint32_t b = 0; b < padded; ++b)
+                for (int a = 0; a < 3; ++a) {
+                    m.blo[a][b] = b < blocks ? _mm512_reduce_min_ps(_mm512_loadu_ps(m.lo[a].data() + 16u * b)) : 1e30f;
+                    m.bhi[a][b] = b < blocks ? _mm512_reduce_max_ps(_mm512_loadu_ps(m.hi[a].data() + 16u * b)) : -1e30f;
+                }
+            m.blocks = blocks;
+        }
         if (fast != nullptr) {   // every entry's planes now, 16 per pass (MakePlanes' operations per lane)
             MakePlanes16(view, fast, m, n);
             m.allReady = true;
@@ -1004,12 +1015,12 @@ bool FilterPass16(Memo *const *memos, const ShapeTable *st, const Box3 *u, std::
         // the memo's six arrays as locals (the row stores may alias the vectors: reloaded per block otherwise)
         const float *const ml0 = m.lo[0].data(), *const ml1 = m.lo[1].data(), *const ml2 = m.lo[2].data();
         const float *const mh0 = m.hi[0].data(), *const mh1 = m.hi[1].data(), *const mh2 = m.hi[2].data();
-        for (std::size_t b = 0; b < n; b += 16) {
+        const auto block = [&](std::size_t b) __attribute__((always_inline)) {
             const __mmask16 valid = static_cast<__mmask16>(n - b >= 16 ? 0xFFFFu : (1u << (n - b)) - 1u);
             const F lx = _mm512_loadu_ps(ml0 + b), ly = _mm512_loadu_ps(ml1 + b), lz = _mm512_loadu_ps(ml2 + b);
             const F hx = _mm512_loadu_ps(mh0 + b), hy = _mm512_loadu_ps(mh1 + b), hz = _mm512_loadu_ps(mh2 + b);
             const __mmask16 mk = BoxMask(lx, ly, lz, hx, hy, hz, ul.lo[0], ul.lo[1], ul.lo[2], ul.hi[0], ul.hi[1], ul.hi[2], valid);
-            if (!mk) continue;
+            if (!mk) return;
             const __m512i idx = _mm512_add_epi32(_mm512_set1_epi32(static_cast<int>(b)), lane);
             _mm512_storeu_si512(nearL + nn, _mm512_maskz_compress_epi32(mk, idx));
             _mm512_storeu_ps(lo0 + nn, _mm512_maskz_compress_ps(mk, lx));
@@ -1019,6 +1030,16 @@ bool FilterPass16(Memo *const *memos, const ShapeTable *st, const Box3 *u, std::
             _mm512_storeu_ps(hi1 + nn, _mm512_maskz_compress_ps(mk, hy));
             _mm512_storeu_ps(hi2 + nn, _mm512_maskz_compress_ps(mk, hz));
             nn += static_cast<std::uint32_t>(__builtin_popcount(mk));
+        };
+        if (m.blocks == 0u) {
+            for (std::size_t b = 0; b < n; b += 16) block(b);
+        } else {
+            for (std::uint32_t g = 0; g < m.blocks; g += 16) {
+                const F lx = _mm512_loadu_ps(m.blo[0].data() + g), ly = _mm512_loadu_ps(m.blo[1].data() + g), lz = _mm512_loadu_ps(m.blo[2].data() + g);
+                const F hx = _mm512_loadu_ps(m.bhi[0].data() + g), hy = _mm512_loadu_ps(m.bhi[1].data() + g), hz = _mm512_loadu_ps(m.bhi[2].data() + g);
+                for (unsigned mb = BoxMask(lx, ly, lz, hx, hy, hz, ul.lo[0], ul.lo[1], ul.lo[2], ul.hi[0], ul.hi[1], ul.hi[2], 0xFFFFu); mb != 0u; mb &= mb - 1u)
+                    block(16u * std::size_t(g + static_cast<unsigned>(__builtin_ctz(mb))));
+            }
         }
         // index 0 past the lane's end (its slack): phase A loads a whole block's rows without a per-row select
         _mm512_storeu_si512(nearL + nn, _mm512_setzero_si512());

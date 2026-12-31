@@ -4,10 +4,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <forevervalidator/experimental/temporal_ticks.h>
@@ -221,10 +223,7 @@ inline constexpr std::uint32_t CudaSearchMaximumScriptedObjectives = 16u;
 inline constexpr std::uint32_t CudaSearchMaximumScriptedInstructions = 2048u;
 inline constexpr std::uint32_t CudaSearchVulkanMaximumScriptedInstructions = 256u;
 inline constexpr std::uint32_t CudaSearchMaximumCustomVolumeVertices = 256u;
-inline constexpr std::uint32_t CudaSearchMaximumDistanceTriangles = 1024u;
 inline constexpr std::uint32_t CudaSearchMaximumDistanceShapes = 16u;
-inline constexpr std::uint32_t CudaSearchMaximumDistanceTriggers = 128u;
-inline constexpr std::uint32_t CudaSearchMaximumDistanceMotionKeys = 1024u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t CudaSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t CudaSearchEntrySpeed = 0x100u;
@@ -238,6 +237,15 @@ struct CudaSearchScriptedObjective {
     std::uint32_t firstInstruction = 0u;
     std::uint32_t instructionCount = 0u;
     double target = 0.0;
+};
+
+// A trigger that stays where it is, in small numbers from a place in the
+// middle of it. Not of one that is large or far out: they round too much there.
+struct CudaSearchRoughTrigger {
+    float place[3]{};
+    std::uint32_t isRough = 0u;   // else the rest means nothing
+    float lower[3]{};
+    float upper[3]{};
 };
 
 // What moves a trigger of the Distance targets and conditions
@@ -285,20 +293,23 @@ struct CudaSearchEvaluatorConfiguration {
     // Distance: triggers (map slot or -1 for a finish line, first
     // triangle, triangle count, box min xyz, box max xyz), their triangles
     // (a, b, c) in world space, and the car's collision shapes, car-local
-    // (centre, rotation x y z w, radii).
+    // (centre, rotation x y z w, radii). A map has as many triggers as it
+    // likes: they lie in CudaSearchTriggerTables, and all pointers here are
+    // set by whoever reads or uploads them.
     std::uint32_t distanceTriggerCount = 0u;  // prefix for the ordinary Distance target
     std::uint32_t distanceTriangleCount = 0u;
     std::uint32_t distanceShapeCount = 0u;
-    double distanceTriggers[CudaSearchMaximumDistanceTriggers][9]{};
-    double distanceTriangles[CudaSearchMaximumDistanceTriangles][9]{};
+    const double (*distanceTriggers)[9] = nullptr;
+    const double (*distanceTriangles)[9] = nullptr;
+    // The same in small numbers, the triangles from their trigger's place.
+    const CudaSearchRoughTrigger *distanceRoughTriggers = nullptr;
+    const float (*distanceRoughTriangles)[9] = nullptr;
     double distanceShapes[CudaSearchMaximumDistanceShapes][10]{};
     // Each trigger's motion from 1, 0 for one that stays; a moving one's
     // triangles and box are where the map places it.
-    std::uint32_t distanceTriggerMotions[CudaSearchMaximumDistanceTriggers]{};
-    std::uint32_t distanceMotionCount = 0u;
-    std::uint32_t distanceMotionKeyCount = 0u;
-    CudaSearchTriggerMotion distanceMotions[CudaSearchMaximumDistanceTriggers]{};
-    tmunlimiter_motion::Key distanceMotionKeys[CudaSearchMaximumDistanceMotionKeys]{};
+    const std::uint32_t *distanceTriggerMotions = nullptr;
+    const CudaSearchTriggerMotion *distanceMotions = nullptr;
+    const tmunlimiter_motion::Key *distanceMotionKeys = nullptr;
     // where each of those shapes is in the configuration's collision shapes:
     // a contact check places it there
     std::uint32_t distanceShapeSources[CudaSearchMaximumDistanceShapes]{};
@@ -307,7 +318,7 @@ struct CudaSearchEvaluatorConfiguration {
     // the car's body sphere (car-local centre, radius) the tables were
     // built for.
     const unsigned char *aroundWalls = nullptr;
-    std::uint64_t aroundWallsOffsets[CudaSearchMaximumDistanceTriggers]{};
+    const std::uint64_t *aroundWallsOffsets = nullptr;
     double bodyCenter[3]{};
     double bodyRadius = 0.0;
     // The wheels' rest poses on the body (basis X, Y, Z, translation), for
@@ -349,6 +360,61 @@ struct CudaSearchEvaluatorConfiguration {
     // the Custom target's lines, one after the other (scriptedObjectives)
     CudaSearchConditionInstruction
             scriptedInstructions[CudaSearchMaximumScriptedInstructions]{};
+};
+
+// What the evaluator's distance pointers point to, for the host or to be
+// uploaded.
+struct CudaSearchTriggerTables {
+    std::vector<std::array<double, 9>> triggers;
+    std::vector<std::array<double, 9>> triangles;
+    std::vector<CudaSearchRoughTrigger> roughTriggers;
+    std::vector<std::array<float, 9>> roughTriangles;
+    std::vector<std::uint32_t> triggerMotions;
+    std::vector<CudaSearchTriggerMotion> motions;
+    std::vector<tmunlimiter_motion::Key> motionKeys;
+    std::vector<std::uint64_t> aroundWallsOffsets;
+
+    // Calls each(pointer, data, bytes) with each of the evaluator's pointers
+    // and what belongs there.
+    template <typename Evaluator, typename Each>
+    void Visit(Evaluator &evaluator, const Each &each) const {
+        each(evaluator.distanceTriggers, triggers.data(), triggers.size() * sizeof(triggers[0]));
+        each(evaluator.distanceTriangles, triangles.data(), triangles.size() * sizeof(triangles[0]));
+        each(evaluator.distanceRoughTriggers, roughTriggers.data(), roughTriggers.size() * sizeof(roughTriggers[0]));
+        each(evaluator.distanceRoughTriangles, roughTriangles.data(), roughTriangles.size() * sizeof(roughTriangles[0]));
+        each(evaluator.distanceTriggerMotions, triggerMotions.data(), triggerMotions.size() * sizeof(triggerMotions[0]));
+        each(evaluator.distanceMotions, motions.data(), motions.size() * sizeof(motions[0]));
+        each(evaluator.distanceMotionKeys, motionKeys.data(), motionKeys.size() * sizeof(motionKeys[0]));
+        each(evaluator.aroundWallsOffsets, aroundWallsOffsets.data(),
+             aroundWallsOffsets.size() * sizeof(aroundWallsOffsets[0]));
+    }
+    // For the host: good for as long as these tables stay as they are.
+    void PointAtThem(CudaSearchEvaluatorConfiguration *evaluator) const {
+        Visit(*evaluator, [](auto &pointer, const void *data, std::size_t bytes) {
+            pointer = bytes == 0u ? nullptr : static_cast<std::remove_reference_t<decltype(pointer)>>(data);
+        });
+    }
+    static constexpr std::size_t Padded(std::size_t bytes) { return (bytes + 15u) & ~std::size_t{15u}; }
+    // For a device: all of them one after the other, and the pointers as they
+    // are once the bytes lie at the device's address.
+    std::size_t PackedBytes(void) const {
+        std::size_t total = 0u;
+        CudaSearchEvaluatorConfiguration unused;
+        Visit(unused, [&](auto &, const void *, std::size_t bytes) { total += Padded(bytes); });
+        return total;
+    }
+    std::vector<unsigned char> PackedFor(const unsigned char *address,
+                                         CudaSearchEvaluatorConfiguration *evaluator) const {
+        std::vector<unsigned char> packed(PackedBytes());
+        std::size_t at = 0u;
+        Visit(*evaluator, [&](auto &pointer, const void *data, std::size_t bytes) {
+            pointer = bytes == 0u ? nullptr
+                    : reinterpret_cast<std::remove_reference_t<decltype(pointer)>>(address + at);
+            if (bytes != 0u) std::memcpy(packed.data() + at, data, bytes);
+            at += Padded(bytes);
+        });
+        return packed;
+    }
 };
 
 struct CudaSearchConditionConfiguration {
@@ -400,6 +466,8 @@ struct CudaSearchExecutorConfiguration {
     std::uint32_t changedSegmentCount = 1u;
     std::vector<double> smoothWeights;
     CudaSearchEvaluatorConfiguration evaluator{};
+    // Its triggers; its pointers to them are null.
+    CudaSearchTriggerTables triggerTables;
     // The evaluator's around-walls tables, uploaded with it. Corners the
     // batches need are filled on demand (around_walls_table.h); after each
     // fill, aroundWallsFilled (if set) gets the table's index and bytes.

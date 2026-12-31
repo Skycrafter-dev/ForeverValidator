@@ -2,6 +2,7 @@
 // triggers, triangles, shapes and cars, near and far, with cutoffs around the answer. Below the cutoff the numbers are the same
 // bits; else both say that nothing is below it. And whole judges (OnTickTargets) on random runs: the same best as FV's order of
 // evaluation gives, except where a candidate cannot beat the incumbent.
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -54,11 +55,21 @@ static void Shapes(fj::CudaSearchEvaluatorConfiguration &e) {
     e.values[6] = reach * (One(4) ? 0.7 : 1.0);   // (FV's own radius is used as it is)
 }
 
+// The evaluator's tables; of the last one that Triggers made.
+static std::vector<std::array<double, 9>> triggerRows, triangleRows;
+static std::vector<std::uint32_t> motionRows;
+
 static void Triggers(fj::CudaSearchEvaluatorConfiguration &e) {
-    e.distanceTriggerCount = One(2) ? 1u : 1u + rng() % 6u;
+    e.distanceTriggerCount = One(2) ? 1u : One(4) ? 1u + rng() % 150u : 1u + rng() % 6u;
     e.distanceTriangleCount = 0u;
+    triggerRows.assign(e.distanceTriggerCount, {});
+    triangleRows.assign(16u * e.distanceTriggerCount, {});
+    motionRows.assign(e.distanceTriggerCount, 0u);
+    e.distanceTriggers = reinterpret_cast<const double (*)[9]>(triggerRows.data());
+    e.distanceTriangles = reinterpret_cast<const double (*)[9]>(triangleRows.data());
+    e.distanceTriggerMotions = motionRows.data();
     for (std::uint32_t i = 0u; i < e.distanceTriggerCount; ++i) {
-        double *t = e.distanceTriggers[i];
+        double *t = triggerRows[i].data();
         const double at[3] = {In(0.0, 1024.0), In(0.0, 200.0), In(0.0, 1024.0)};
         const std::uint32_t count = 1u + rng() % 16u;
         t[0] = One(4) ? -1.0 : static_cast<double>(rng() % 40u);
@@ -67,7 +78,7 @@ static void Triggers(fj::CudaSearchEvaluatorConfiguration &e) {
         for (int k = 0; k < 3; ++k) t[3 + k] = 1e300, t[6 + k] = -1e300;
         const double size = One(3) ? 2.0 : 16.0;
         for (std::uint32_t n = 0u; n < count; ++n) {
-            double *c = e.distanceTriangles[e.distanceTriangleCount++];
+            double *c = triangleRows[e.distanceTriangleCount++].data();
             const bool flat = One(2);   // on a plane across an axis, as gates are
             const int axis = static_cast<int>(rng() % 3u);
             const double off = In(-size, size);
@@ -105,7 +116,7 @@ static Car Place(const fj::CudaSearchEvaluatorConfiguration &e) {
 
 static void Distances() {
     auto e = std::make_unique<fj::CudaSearchEvaluatorConfiguration>();
-    const auto f = std::make_unique<fj::DistanceFast>();
+    std::vector<unsigned char> made;
     const fj::GmVec3 one{1.0f, 1.0f, 1.0f};
     unsigned near = 0u, below = 0u, total = 0u;
     for (int n = 0; n < 4000 && failures < 5; ++n) {
@@ -114,7 +125,9 @@ static void Distances() {
         e->values[3] = One(2) ? -1.0 : 0.0;
         Shapes(*e);
         Triggers(*e);
-        if (!fj::BuildDistanceFast(*e, f.get())) {
+        made = fj::BuildDistanceFast(*e);
+        const auto *const f = reinterpret_cast<const fj::DistanceFast *>(made.data());
+        if (made.empty()) {
             std::printf("FAILED: no bounds for evaluator %d\n", n);
             ++failures;
             return;
@@ -142,7 +155,7 @@ static void Distances() {
 // Runs judged with and without what the cards leave out: driving at a trigger, sometimes through it.
 static void Judges() {
     auto e = std::make_unique<fj::CudaSearchEvaluatorConfiguration>();
-    const auto f = std::make_unique<fj::DistanceFast>();
+    std::vector<unsigned char> made;
     unsigned reached = 0u, dropped = 0u, equal = 0u;
     for (int n = 0; n < 6000 && failures < 5; ++n) {
         e = std::make_unique<fj::CudaSearchEvaluatorConfiguration>();
@@ -162,8 +175,9 @@ static void Judges() {
         c.requiredLaps = 1u;
         c.targets = 1u;
         c.evaluator = e.get();
-        if (distance && !fj::BuildDistanceFast(*e, f.get())) ++failures;
-        c.distanceFast = distance && !One(5) ? f.get() : nullptr;
+        made = distance ? fj::BuildDistanceFast(*e) : std::vector<unsigned char>{};
+        if (distance && made.empty()) ++failures;
+        c.distanceFast = distance && !One(5) ? made.data() : nullptr;
         const unsigned reachAt = One(2) ? ~0u : rng() % 60u;
         const Car start = Place(*e);
         const float v[3] = {static_cast<float>(In(-1.0, 1.0)), static_cast<float>(In(-0.2, 0.2)), static_cast<float>(In(-1.0, 1.0))};

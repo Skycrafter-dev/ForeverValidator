@@ -909,7 +909,7 @@ struct SearchEngine::Dev {
     DevBuffer packs;   // the world's DevPacks (the lane runner reads them through a pointer)
     DevBuffer tables;                         // SetTargets
     struct Targets {
-        DevBuffer evaluator, condition, fast;
+        DevBuffer evaluator, condition, fast, triggers;
         bool hasFast = false;   // BuildDistanceFast
         std::size_t conditionBytes = 0u;
     };
@@ -1576,9 +1576,9 @@ std::uint64_t *SearchEngine::TemporalSeeds(int set, std::size_t rows, bool own, 
     return static_cast<std::uint64_t *>(js.hTemporalSeeds.p);
 }
 
-bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes, std::size_t tablesField,
-                              const unsigned char *tables, std::size_t tableBytes, const void *condition, std::size_t conditionBytes,
-                              std::string *error) {
+bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes, const std::vector<TargetTable> &triggers,
+                              std::size_t tablesField, const unsigned char *tables, std::size_t tableBytes, const void *condition,
+                              std::size_t conditionBytes, std::string *error) {
     if (!dev_) return *error = "SearchEngine: not initialized", false;
     Dev &d = *dev_;
     if (tablesField + sizeof(void *) > evaluatorBytes) return *error = "SearchEngine: tables field out of the evaluator", false;
@@ -1588,12 +1588,29 @@ bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes,
     std::memcpy(copy.data() + tablesField, &device, sizeof device);
     // into the buffers the sets in flight do not read, grown only when too small, the copies waited for: as SetStarts
     Dev::Targets &t = d.targets[1 - d.targetsAt];
+    const auto padded = [](std::size_t bytes) { return (bytes + 15u) & ~std::size_t{15u}; };
+    std::size_t triggerBytes = 0u;
+    for (const TargetTable &table : triggers) triggerBytes += padded(table.bytes);
+    if (t.triggers.bytes < triggerBytes && !t.triggers.Alloc(triggerBytes, error)) return false;
+    std::vector<unsigned char> placed(triggerBytes);
+    std::size_t at = 0u;
+    for (const TargetTable &table : triggers) {
+        if (table.field + sizeof(void *) > evaluatorBytes) return *error = "SearchEngine: table field out of the evaluator", false;
+        const void *const there = table.bytes != 0u ? static_cast<const unsigned char *>(t.triggers.ptr) + at : nullptr;
+        std::memcpy(copy.data() + table.field, &there, sizeof there);
+        if (table.bytes != 0u) std::memcpy(placed.data() + at, table.data, table.bytes);
+        at += padded(table.bytes);
+    }
+    if (triggerBytes != 0u &&
+        !Check(cudaMemcpy(t.triggers.ptr, placed.data(), triggerBytes, cudaMemcpyHostToDevice), "triggers H2D", error))
+        return false;
     t.hasFast = false;
     if (evaluatorBytes == sizeof(fvjudge::CudaSearchEvaluatorConfiguration) && tableBytes == 0u) {
-        const auto fast = std::make_unique<fvjudge::DistanceFast>();
-        if (fvjudge::BuildDistanceFast(*reinterpret_cast<const fvjudge::CudaSearchEvaluatorConfiguration *>(copy.data()), fast.get())) {
-            if ((t.fast.bytes < sizeof *fast && !t.fast.Alloc(sizeof *fast, error)) ||
-                !Check(cudaMemcpy(t.fast.ptr, fast.get(), sizeof *fast, cudaMemcpyHostToDevice), "distance H2D", error))
+        const std::vector<unsigned char> fast =
+                fvjudge::BuildDistanceFast(*static_cast<const fvjudge::CudaSearchEvaluatorConfiguration *>(evaluator));
+        if (!fast.empty()) {
+            if ((t.fast.bytes < fast.size() && !t.fast.Alloc(fast.size(), error)) ||
+                !Check(cudaMemcpy(t.fast.ptr, fast.data(), fast.size(), cudaMemcpyHostToDevice), "distance H2D", error))
                 return false;
             t.hasFast = true;
         }
