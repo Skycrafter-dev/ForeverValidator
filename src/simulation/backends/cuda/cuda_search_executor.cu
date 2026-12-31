@@ -7795,12 +7795,8 @@ struct CudaSearchExecutor::Impl {
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
-        if (coreScripted) {   // (the contacts' materials are the core's own table)
-            const auto *numbers = reinterpret_cast<const CudaScriptTuning *>(reinterpret_cast<const char *>(car.data()) + packed.scripts.tunings.offset);
-            for (std::uint32_t i = 0u; i < packed.scripts.tunings.count; ++i) {
-                if (numbers[i].kind != CudaScriptTuning::Kind::Unused && numbers[i].kind != CudaScriptTuning::Kind::Curve && numbers[i].place == offsetof(CudaVehicleTuning, contactResponse.singleMaterial)) return refuse("scripts that change the wheels' material");
-            }
-        }
+        // (The wheels' own material, which a script may write, plays no part: only a contact that the car does not absorb asks for it, and
+        // the core takes such a car's searches not at all, nor scripts that handle contacts.)
         coreConstants = std::make_unique<CoreConstants>();
         std::memcpy(coreConstants->configuration, car.data(), std::min(kept, CoreConstants::Room));
         nearlist::AnyShapes *const any = coreWide ? &coreConstants->any : nullptr;
