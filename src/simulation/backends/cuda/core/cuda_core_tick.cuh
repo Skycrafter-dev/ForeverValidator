@@ -205,7 +205,7 @@ struct Lane {
                 const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
                 const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (attempt == 0u ? NEAR_AHEAD : 0.0f)));
                 const float margin = attempt == 0u ? 0.1f : 0.03f;
-                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, block, back, attempt == 0u ? alive : turn && rank < cars,
+                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, (car.plain >> 8u) != 0u, block, back, attempt == 0u ? alive : turn && rank < cars,
                               {lower.x + fminf(travel.x, 0.0f) - margin, lower.y + fminf(travel.y, 0.0f) - margin, lower.z + fminf(travel.z, 0.0f) - margin},
                               {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh);
                 if (block.failed == 0u || cars == 1u) break;

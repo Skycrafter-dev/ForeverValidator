@@ -626,8 +626,14 @@ public:
     double LongestMilliseconds() const { return longest_; }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
-    // Asked with each slice that is over, in their order: its slot, whether it ran to its time limit, its milliseconds.
+    // Asked with each slice that is over, in their order: its slot, whether it ran to its time limit, its milliseconds (with all that was done before its
+    // kernel: LongestMilliseconds() and the next slices' length go by the kernel alone, where KernelBegins() said when that is).
     std::function<void(std::uint32_t, bool, double)> measured;
+    // From within 'launch': the slice's kernel comes now, and what went before it were others (the map table's), or the processor's time.
+    void KernelBegins() {
+        Slice &slice = slices_[(first_ + queued_) % kSlots];
+        slice.apart = slice.kernel.Valid() && cudaEventRecord(slice.kernel.Get()) == cudaSuccess;
+    }
     // So many slices one after the other in which no attempt ended are an error: every slice takes a tick of each at least, and
     // a kernel that never gets further must not hold the search for ever.
     std::uint32_t mostStalls = UINT32_MAX;
@@ -639,9 +645,11 @@ private:
     static constexpr std::uint32_t kDepth = 2u;
     struct Slice {
         Event started;
+        Event kernel;
         Event finished;
         std::uint32_t slot = 0u;
         bool timed = false;
+        bool apart = false;   // (kernel is recorded)
     };
 
     SliceLimits Limits() const {
@@ -663,6 +671,7 @@ private:
             return cudaErrorMemoryAllocation;
         }
         cudaEventRecord(slice.started.Get());
+        slice.apart = false;
         cudaError_t error = cudaMemsetAsync(runningDevice + slot, 0, sizeof(*runningDevice));
         if (error == cudaSuccess) {
             error = launch(resumed, limits, runningDevice + slot);
@@ -715,9 +724,10 @@ private:
         float milliseconds = 0.0f;
         if (cudaEventElapsedTime(&milliseconds, slice.started.Get(),
                                  slice.finished.Get()) == cudaSuccess) {
+            if (measured) measured(slice.slot, timed, milliseconds);
+            if (float its = 0.0f; slice.apart && cudaEventElapsedTime(&its, slice.kernel.Get(), slice.finished.Get()) == cudaSuccess) milliseconds = its;
             longest_ = std::max(longest_, static_cast<double>(milliseconds));
             if (Traces()) trace_.push_back({milliseconds, lastRunning_});
-            if (measured) measured(slice.slot, timed, milliseconds);
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
@@ -4150,6 +4160,15 @@ struct BaselineSnapshots {
     __device__ const std::uint32_t *ScriptsAt(std::uint32_t snapshot, const std::uint32_t *atBranch) const {
         return snapshot == 0u || scripts == nullptr ? atBranch : scripts + static_cast<std::size_t>(snapshot) * scriptWords;
     }
+    // What the baseline's programs remembered at each (TemporalHistory and
+    // the lines behind it; null: they remember nothing).
+    const std::uint64_t *histories = nullptr;
+
+    // Into a candidate's own place, of 'words' words.
+    __device__ void CopyHistory(std::uint32_t snapshot, std::uint32_t words, void *to) const {
+        const std::uint64_t *const from = histories + static_cast<std::size_t>(snapshot) * words;
+        for (std::uint32_t i = 0u; i < words; ++i) static_cast<std::uint64_t *>(to)[i] = from[i];
+    }
     __device__ std::uint32_t At(std::uint32_t slot) const {
         const std::uint32_t tick =
                 startTicks[slot] < lastTick ? startTicks[slot] : lastTick;
@@ -6624,7 +6643,10 @@ __global__ __launch_bounds__(
     std::uint32_t windowsMet = configuredEvaluator.conditionWindowsMetBefore;
     // (kept in its buffer from one slice to the next)
     experimental::TemporalHistory *history = temporal.At(slot);
-    if (history != nullptr && !resumed) history->Clear();
+    if (history != nullptr && !resumed) {
+        if (snapshot != 0u) snapshots.CopyHistory(snapshot, temporal.wordStride / 2u, history);
+        else history->Clear();
+    }
     bool targetDone = false;
     experimental::VelocityHold velocityHold;
     const bool holdVelocity =
@@ -8096,14 +8118,6 @@ bool MapFillMayRun() {
 constexpr bool CarOrderMayRun() { return true; }
 constexpr bool MapFillMayRun() { return true; }
 #endif
-// (off on Radeon cards until one has run it: FOREVERVALIDATOR_RADEON_MAP=1 for that)
-bool MapTableIsProven() {
-#if defined(__HIP_PLATFORM_AMD__)
-    return std::getenv("FOREVERVALIDATOR_RADEON_MAP") != nullptr;
-#else
-    return true;
-#endif
-}
 cudaError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
     nearlist::FillForget<<<std::min((count - 1u) / nearlist::FillThreads + 1u, 1024u), nearlist::FillThreads>>>(bricks, count);
     return cudaGetLastError();
@@ -8245,6 +8259,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> startKeys;
     DeviceAllocation<std::uint32_t> startCounts;
     DeviceAllocation<std::uint32_t> snapshotWords;
+    DeviceAllocation<std::uint64_t> snapshotHistories;   // (TemporalWords() for each)
     DeviceAllocation<std::uint32_t> snapshotRunning;
     DeviceAllocation<std::uint32_t> snapshotScripts;   // (BaselineSnapshots::scripts)
     std::uint32_t snapshotCount = 0u;
@@ -8345,8 +8360,9 @@ struct CudaSearchExecutor::Impl {
     // it stays there to its end, it comes back when it has driven some ticks, or all of the batch is the present kernel's from the start.
     struct MoverWay {
         enum Way : std::uint32_t { Stays, Present, ComesBack, Ways };
-        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch, when each was last tried)
-        std::uint32_t slots = 0u, batches = 0u;
+        double milliseconds[Ways] = {-1.0, -1.0, -1.0};   // (of a batch of slots, as each was when last tried)
+        std::uint32_t triedAt[Ways]{}, slots = 0u, batches = 0u;
+        bool resized = false;
         Way way = Stays;
         std::chrono::steady_clock::time_point began;
         double Fastest() const {
@@ -8355,12 +8371,17 @@ struct CudaSearchExecutor::Impl {
             return least;
         }
         void Begin(std::uint32_t slotCount) {
-            if (slotCount > 2u * slots || slots > 2u * slotCount) { *this = MoverWay{}; slots = slotCount; }
+            // (Batches grow, and larger ones run ahead between smaller ones: what is known goes with them.)
+            resized = slots != 0u && slotCount != slots;
+            if (resized) for (double &one : milliseconds) if (Known(one)) one *= static_cast<double>(slotCount) / slots;
+            slots = slotCount;
             std::uint32_t next = 0u;
             while (next < Ways && milliseconds[next] >= 0.0) ++next;
             if (next == Ways) {   // (now and then one of the others again: the search has gone on)
                 next = 0u;
                 for (std::uint32_t one = 1u; one < Ways; ++one) if (milliseconds[one] < milliseconds[next]) next = one;
+                const double least = milliseconds[next];
+                for (std::uint32_t one = 0u; one < Ways; ++one) if (one != next && Known(milliseconds[one]) && slotCount / 8u >= triedAt[one] && milliseconds[one] < 4.0 * least) { next = one; break; }
                 if (++batches % 48u == 0u) {
                     const std::uint32_t other = (next + 1u + batches / 48u % 2u) % Ways;
                     if (milliseconds[other] < 2.0 * milliseconds[next]) next = other;
@@ -8372,7 +8393,13 @@ struct CudaSearchExecutor::Impl {
         double Elapsed() const { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(); }
         // near, driven: the ticks that this batch left to the present kernel and those that it did not.
         void End(std::uint32_t near, std::uint32_t driven) {
-            milliseconds[way] = Elapsed();
+            const double took = Elapsed();
+            if (resized && Known(milliseconds[way]) && milliseconds[way] > 0.0) {   // (a larger batch takes less than so many times as long: the others' would too)
+                const double less = took / milliseconds[way];
+                for (std::uint32_t one = 0u; one < Ways; ++one) if (one != way && Known(milliseconds[one])) milliseconds[one] *= less;
+            }
+            milliseconds[way] = took;
+            triedAt[way] = std::max(triedAt[way], slots);
             if (way != Stays) return;
             // Where hardly a car comes near them the other ways have nothing to win.
             const auto pointless = [this](Way other, bool so) { if (so) milliseconds[other] = Never; else if (milliseconds[other] == Never) milliseconds[other] = -1.0; };
@@ -8380,6 +8407,7 @@ struct CudaSearchExecutor::Impl {
             pointless(ComesBack, near == 0u);
         }
         static constexpr double Never = 1.0e30;
+        static bool Known(double one) { return one >= 0.0 && one != Never; }
         // The ticks that a car leaves to the present kernel at once. (Coming back may take many launches: not for much longer than the others took.)
         std::uint32_t Ticks(std::uint32_t timeline) const {
             if (const std::uint32_t said = Said(); said != 0u) return said;
@@ -8503,6 +8531,7 @@ struct CudaSearchExecutor::Impl {
             if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, its, &kinds.back().any)) return refuse("a car of the clips");
             farthest(its);
             usual.reach = std::max(usual.reach, its.reach); usual.flatness = std::max(usual.flatness, its.flatness);
+            usual.plain |= its.plain & 0xff00u;   // (whether any of them has spheres)
         }
         if (std::all_of(kinds.begin(), kinds.end(), [&](const nearlist::Kind &one) { return std::memcmp(&one, &kinds[0], sizeof one) == 0; }) || kinds.size() > 65535u) {
             if (kinds.size() > 65535u) return refuse("clips with too many cars");
@@ -8526,7 +8555,7 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && !coreJudged && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        const bool tabled = properties.major >= 8 && !coreScripted && !coreJudged && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : coreJudged ? "plain judged" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
@@ -8612,6 +8641,13 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t scriptStackWords = 1024u;
     CudaCandidateScripts globalBestScripts;
 
+    // Of the map table's fillings (of 256 blocks at the most, four kernels one after the other), as far as this session has seen.
+    double LongestFilling() const {
+#if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
+        if (coreMap.Get() != nullptr) return coreMap.Get()->LongestFilling();
+#endif
+        return 0.0;
+    }
     bool Scripted() const { return configuration.scripts.has_value(); }
 
     CudaRaceScriptPlaces ScriptPlaces() const {
@@ -8714,6 +8750,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(startKeys);
         ADD_BYTES(startCounts);
         ADD_BYTES(snapshotWords);
+        ADD_BYTES(snapshotHistories);
         ADD_BYTES(snapshotRunning);
         ADD_BYTES(snapshotScripts);
         ADD_BYTES(poolTaken);
@@ -10012,7 +10049,8 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_SEARCH_CORE
     // One slice of the core search: the core kernel, then the present one for
     // what that left to it. left: the attempts that go on, as an earlier slice said (0: none did yet).
-    cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running, std::uint32_t left) {
+    cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running, SlicedLaunch &slices) {
+        const std::uint32_t left = slices.LastRunning();
         CoreArguments a{};
         a.scene = configuration.deviceScene;
         a.clipDrives = coreDrives.Get();
@@ -10032,6 +10070,7 @@ struct CudaSearchExecutor::Impl {
         const bool wantsTable = coreMap.Get() != nullptr && (coreWay != nullptr ? coreWay->Next() : coreLaunches % 16u != 15u);
         if (wantsTable) {
             PrepareCoreMap(a.map);
+            slices.KernelBegins();
             if (coreWay != nullptr && a.map.bricks == nullptr) coreWay->Without();
         }
 #endif
@@ -10242,7 +10281,7 @@ struct CudaSearchExecutor::Impl {
     // (0: only at the branch). Up to the first tick judged, no program has
     // read anything of the attempt.
     std::uint32_t LastStartTick() const {
-        if (TemporalWords() != 0u || timelineTickCount < 2u) {
+        if (timelineTickCount < 2u) {
             return 0u;
         }
         if (!ProgramsReadSearch()) return timelineTickCount - 1u;
@@ -10267,6 +10306,7 @@ struct CudaSearchExecutor::Impl {
         snapshots.order = laneOrder.Get();
         snapshots.scripts = snapshotScripts.Get();
         snapshots.scriptWords = SnapshotScriptWords();
+        snapshots.histories = snapshotHistories.Get();
         return snapshots;
     }
     // Of a candidate's scripts what lasts (CudaRaceScriptPlaces).
@@ -10399,6 +10439,7 @@ struct CudaSearchExecutor::Impl {
     void ReleaseSnapshots() {
         snapshotCount = 0u;
         snapshotWords.Reset();
+        snapshotHistories.Reset();
         snapshotRunning.Reset();
         snapshotScripts.Reset();
     }
@@ -10419,8 +10460,9 @@ struct CudaSearchExecutor::Impl {
         if (!snapshotWords.Allocate(
                     static_cast<std::size_t>(records) *
                     SimulationRecordWords()) ||
-            !snapshotRunning.Allocate(records) ||
-            (Scripted() && !snapshotScripts.Allocate(static_cast<std::size_t>(records) * SnapshotScriptWords()))) {
+            !snapshotHistories.Allocate(static_cast<std::size_t>(records) * TemporalWords()) ||
+            (Scripted() && !snapshotScripts.Allocate(static_cast<std::size_t>(records) * SnapshotScriptWords())) ||
+            !snapshotRunning.Allocate(records)) {
             static_cast<void>(cudaGetLastError());
             ReleaseSnapshots();
             return false;
@@ -10443,7 +10485,7 @@ struct CudaSearchExecutor::Impl {
             const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PROCESSOR_SNAPSHOTS");
             return said == nullptr || std::atoi(said) != 0;
         }();
-        if (!wanted || !states || Scripted() ||
+        if (!wanted || !states || Scripted() || TemporalWords() != 0u ||
             configuration.evaluator.conditionWindowCount != 0u ||
             !ReserveSnapshots()) {
             return;
@@ -10556,6 +10598,12 @@ struct CudaSearchExecutor::Impl {
                             snapshotScripts.Get() + record * std::size_t{SnapshotScriptWords()},
                             scriptWords.Get(),
                             SnapshotScriptWords() * sizeof(std::uint32_t),
+                            cudaMemcpyDeviceToDevice);
+                }
+                if (error == cudaSuccess && TemporalWords() != 0u) {   // (the baseline has the first place)
+                    error = cudaMemcpyAsync(
+                            snapshotHistories.Get() + static_cast<std::size_t>(record) * TemporalWords(),
+                            temporalHistories.Get(), TemporalWords() * sizeof(std::uint64_t),
                             cudaMemcpyDeviceToDevice);
                 }
             }
@@ -10984,7 +11032,7 @@ struct CudaSearchExecutor::Impl {
                                           std::uint32_t *running) {
             if (pooled) {
 #if FOREVERVALIDATOR_SEARCH_CORE
-                if (byCore) return LaunchCore(simulation, resumed, limits, running, simulationSlices.LastRunning());
+                if (byCore) return LaunchCore(simulation, resumed, limits, running, simulationSlices);
 #endif
                 GroupLanes(simulation, slices++);
             }
@@ -11044,11 +11092,15 @@ struct CudaSearchExecutor::Impl {
                     std::fprintf(stderr, "\n");
                 }
 #if FOREVERVALIDATOR_CORE_MAP
-                if (coreWay != nullptr) std::fprintf(stderr, "the way to the contacts: %s, at the last decision the table was %.2f times as fast\n", coreWay->Name(), coreWay->Gain());
+                if (coreWay != nullptr) {
+                    std::fprintf(stderr, "the way to the contacts: %s, at the last decision the table was %.2f times as fast (round by round", coreWay->Name(), coreWay->Gain());
+                    for (const double one : coreWay->Trial()) std::fprintf(stderr, " %.2f", one);
+                    std::fprintf(stderr, ")\n");
+                }
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
-                    std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card), made anew %u times%s\n",
-                                 whys[CoreWaited], whys[CoreRefused], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Waits(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
+                    std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card, the longest filling %.1f ms), made anew %u times%s\n",
+                                 whys[CoreWaited], whys[CoreRefused], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Waits(), map->LongestFilling(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
                 }
 #endif
             }
@@ -11215,7 +11267,7 @@ struct CudaSearchExecutor::Impl {
                     simulationSlices.Finish();
                     MeasurePieces();
                     result.simulationLaunches = simulationSlices.Launches();
-                    result.longestLaunchMilliseconds = std::max(inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds());
+                    result.longestLaunchMilliseconds = std::max({inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds(), LongestFilling()});
                     return result;
                 }
             }
@@ -11450,6 +11502,7 @@ struct CudaSearchExecutor::Impl {
                 {fresh ? inputLaunches.LongestMilliseconds() : 0.0,
                  Sliced() ? simulationSlices.LongestMilliseconds()
                           : result.simulationKernelMilliseconds,
+                 LongestFilling(),
                  result.winnerReductionKernelMilliseconds,
                  Sliced() ? captureSlices.LongestMilliseconds()
                           : result.winnerStateCaptureKernelMilliseconds,
