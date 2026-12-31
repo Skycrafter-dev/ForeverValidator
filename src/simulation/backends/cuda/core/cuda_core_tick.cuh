@@ -115,7 +115,7 @@ struct Lane {
 #endif
     std::uint32_t why = 0u;
     // What every round asks, in one word: apart, each is read from the stack again, and the warp waits for each.
-    // (They begin at 0: a lane is made with braces, and C++17 has no initializers for bit-fields.)
+    // (Empty: C++17 has no initializers for bit-fields, and nvcc leaves what braces do not name unwritten.)
     std::uint32_t left : 11;                  // substeps that the car's tick still has
     std::uint32_t first : 1;                  // the next one is the tick's first
     std::uint32_t held : 1;                   // the warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts
@@ -132,6 +132,7 @@ struct Lane {
     std::uint32_t targetDone : 1;
     std::uint32_t measures : 1;               // the time of its finish, which is in this tick, is being measured
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
+    __device__ __forceinline__ void Empty() { left = first = held = has = goes = finishes = looks = judging = waits = stops = hasNextEvent = evaluatorReported = raceCompleted = targetDone = 0u; }
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
