@@ -31,8 +31,6 @@ constexpr std::uint32_t MadeAtOnce = FOREVERVALIDATOR_SEARCH_MADE_AT_ONCE;   // 
 static_assert((MadeAtOnce & (MadeAtOnce - 1u)) == 0u);
 
 struct Storage {
-    // Ordinal is the major dimension so adjacent candidate lanes access
-    // adjacent words while walking the same part of their streams.
     std::uint32_t *references = nullptr;
     std::uint32_t *snapshotReferences = nullptr;
     Event *edits = nullptr;
@@ -43,6 +41,10 @@ struct Storage {
     std::uint32_t editCapacity = 0u;
     std::uint32_t madeAtOnce = MadeAtOnce;   // a power of two
     bool narrow = false;                     // references of 16 bits (NarrowFits)
+    // A candidate's words lie side by side (or neighbouring candidates' of the
+    // same ordinal: lanes that walk their lists each at their own pace then
+    // fetch a line of memory for every word).
+    bool together = true;
 
     FOREVERVALIDATOR_SPARSE_HD std::uint32_t Edits() const {
         return editCapacity != 0u ? editCapacity : eventCapacity;
@@ -52,10 +54,12 @@ struct Storage {
 FOREVERVALIDATOR_SPARSE_HD inline std::uint64_t Offset(
         const Storage &storage,
         std::uint32_t candidate,
-        std::uint32_t ordinal) {
-    return static_cast<std::uint64_t>(ordinal) *
-                    storage.candidateStride +
-            candidate;
+        std::uint32_t ordinal,
+        std::uint32_t capacity) {
+    return storage.together
+            ? static_cast<std::uint64_t>(candidate) * capacity + ordinal
+            : static_cast<std::uint64_t>(ordinal) * storage.candidateStride +
+                      candidate;
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline std::uint32_t ScratchStride(
@@ -66,10 +70,15 @@ FOREVERVALIDATOR_SPARSE_HD inline std::uint32_t ScratchStride(
 FOREVERVALIDATOR_SPARSE_HD inline std::uint64_t ScratchOffset(
         const Storage &storage,
         std::uint32_t candidate,
-        std::uint32_t ordinal) {
-    return static_cast<std::uint64_t>(ordinal) *
-                    ScratchStride(storage.candidateStride, storage.madeAtOnce) +
-            (candidate & (storage.madeAtOnce - 1u));
+        std::uint32_t ordinal,
+        std::uint32_t capacity) {
+    const std::uint32_t made = candidate & (storage.madeAtOnce - 1u);
+    return storage.together
+            ? static_cast<std::uint64_t>(made) * capacity + ordinal
+            : static_cast<std::uint64_t>(ordinal) *
+                              ScratchStride(storage.candidateStride,
+                                            storage.madeAtOnce) +
+                      made;
 }
 
 // A reference takes 16 bits where every event and edit has a number below
@@ -111,7 +120,7 @@ FOREVERVALIDATOR_SPARSE_HD inline std::uint32_t LoadReference(
         const Storage &storage,
         std::uint32_t candidate,
         std::uint32_t ordinal) {
-    return ReadReference(storage.references, Offset(storage, candidate, ordinal), storage.narrow);
+    return ReadReference(storage.references, Offset(storage, candidate, ordinal, storage.eventCapacity), storage.narrow);
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline void StoreReference(
@@ -119,24 +128,24 @@ FOREVERVALIDATOR_SPARSE_HD inline void StoreReference(
         std::uint32_t candidate,
         std::uint32_t ordinal,
         std::uint32_t reference) {
-    WriteReference(storage.references, Offset(storage, candidate, ordinal), storage.narrow, reference);
+    WriteReference(storage.references, Offset(storage, candidate, ordinal, storage.eventCapacity), storage.narrow, reference);
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline std::uint32_t LoadSnapshotReference(
         const Storage &storage, std::uint32_t candidate, std::uint32_t ordinal) {
-    return ReadReference(storage.snapshotReferences, ScratchOffset(storage, candidate, ordinal), storage.narrow);
+    return ReadReference(storage.snapshotReferences, ScratchOffset(storage, candidate, ordinal, storage.eventCapacity), storage.narrow);
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline void StoreSnapshotReference(
         const Storage &storage, std::uint32_t candidate, std::uint32_t ordinal, std::uint32_t reference) {
-    WriteReference(storage.snapshotReferences, ScratchOffset(storage, candidate, ordinal), storage.narrow, reference);
+    WriteReference(storage.snapshotReferences, ScratchOffset(storage, candidate, ordinal, storage.eventCapacity), storage.narrow, reference);
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline Event LoadEdit(
         const Storage &storage,
         std::uint32_t candidate,
         std::uint32_t editIndex) {
-    return storage.edits[Offset(storage, candidate, editIndex)];
+    return storage.edits[Offset(storage, candidate, editIndex, storage.Edits())];
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline void StoreEdit(
@@ -144,14 +153,14 @@ FOREVERVALIDATOR_SPARSE_HD inline void StoreEdit(
         std::uint32_t candidate,
         std::uint32_t editIndex,
         const Event &event) {
-    storage.edits[Offset(storage, candidate, editIndex)] = event;
+    storage.edits[Offset(storage, candidate, editIndex, storage.Edits())] = event;
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline Event LoadScratchEdit(
         const Storage &storage,
         std::uint32_t candidate,
         std::uint32_t editIndex) {
-    return storage.scratchEdits[ScratchOffset(storage, candidate, editIndex)];
+    return storage.scratchEdits[ScratchOffset(storage, candidate, editIndex, storage.Edits())];
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline void StoreScratchEdit(
@@ -159,7 +168,7 @@ FOREVERVALIDATOR_SPARSE_HD inline void StoreScratchEdit(
         std::uint32_t candidate,
         std::uint32_t editIndex,
         const Event &event) {
-    storage.scratchEdits[ScratchOffset(storage, candidate, editIndex)] = event;
+    storage.scratchEdits[ScratchOffset(storage, candidate, editIndex, storage.Edits())] = event;
 }
 
 FOREVERVALIDATOR_SPARSE_HD inline Event EventForReference(
@@ -220,13 +229,14 @@ public:
     FOREVERVALIDATOR_SPARSE_HD bool InitializeEditAt(
             std::uint32_t ordinal,
             const Event &event) {
-        const std::uint32_t editIndex = AllocateEdit(event);
-        if (editIndex == UINT32_MAX) {
+        // (the list is not whole yet: nothing to be made room in)
+        if (editCount_ >= storage_.Edits()) {
             return false;
         }
+        StoreEdit(storage_, candidate_, editCount_, event);
         StoreReference(
                 storage_, candidate_, ordinal,
-                SparseReference(editIndex));
+                SparseReference(editCount_++));
         return true;
     }
 
@@ -243,6 +253,11 @@ public:
         return EventForReference(
                 baseline_, storage_, candidate_,
                 LoadReference(storage_, candidate_, ordinal));
+    }
+
+    // The baseline's own event at its own place.
+    FOREVERVALIDATOR_SPARSE_HD bool IsBaselineAt(std::uint32_t ordinal) const {
+        return LoadReference(storage_, candidate_, ordinal) == ordinal;
     }
 
     FOREVERVALIDATOR_SPARSE_HD Event SnapshotEventAt(
@@ -301,9 +316,12 @@ public:
     FOREVERVALIDATOR_SPARSE_HD void EraseSortedOrdinals(
             const std::uint32_t *ordinals,
             std::uint32_t ordinalCount) {
-        std::uint32_t destination = 0u;
+        if (ordinalCount == 0u) {
+            return;
+        }
+        std::uint32_t destination = ordinals[0];
         std::uint32_t erased = 0u;
-        for (std::uint32_t source = 0u;
+        for (std::uint32_t source = destination;
              source < count_; ++source) {
             if (erased < ordinalCount && source == ordinals[erased]) {
                 ++erased;
@@ -448,38 +466,51 @@ public:
             }
         }
 
-        for (std::uint32_t index = 0u; index < rangeBegin; ++index) {
-            StoreSnapshotReference(storage_, candidate_, index, LoadReference(storage_, candidate_, index));
-        }
+        // The run is put together in the snapshot's list; what is before it
+        // stays, and what is after it is moved as it is.
         std::uint32_t input = rangeBegin;
         std::uint32_t output = rangeBegin;
+        std::uint32_t reference = 0u;
+        Event event{};
+        const auto read = [&]() {
+            if (input < count_) {
+                reference = LoadReference(storage_, candidate_, input);
+                event = EventForReference(
+                        baseline_, storage_, candidate_, reference);
+            }
+        };
+        const auto put = [&](std::uint32_t what) {
+            if (output >= storage_.eventCapacity) {
+                return false;
+            }
+            StoreSnapshotReference(storage_, candidate_, output++, what);
+            return true;
+        };
+        read();
         for (std::int64_t time = start;
              time <= end; time += tickDurationMs) {
-            while (input < count_ && EventAt(input).timeMs < time) {
-                const std::uint32_t reference =
-                        LoadReference(storage_, candidate_, input++);
-                const Event event = EventForReference(
-                        baseline_, storage_, candidate_, reference);
+            while (input < count_ && event.timeMs < time) {
                 if (event.action == 4u && event.valueKind == 2u) {
                     state = event.value;
                 }
-                StoreSnapshotReference(storage_, candidate_, output++, reference);
-            }
-
-            const std::uint32_t groupBegin = input;
-            while (input < count_ && EventAt(input).timeMs == time) {
+                if (!put(reference)) {
+                    return false;
+                }
                 ++input;
+                read();
             }
-            const std::uint32_t groupEnd = input;
-            std::uint32_t steeringOrdinal = UINT32_MAX;
-            for (std::uint32_t index = groupBegin;
-                 index < groupEnd; ++index) {
-                const Event event = EventAt(index);
-                if (event.action == 4u && event.valueKind == 2u) {
+            std::uint32_t steering = UINT32_MAX;
+            while (input < count_ && event.timeMs == time) {
+                if (steering == UINT32_MAX && event.action == 4u &&
+                    event.valueKind == 2u) {
                     state = event.value;
-                    steeringOrdinal = index;
-                    break;
+                    steering = output;
                 }
+                if (!put(reference)) {
+                    return false;
+                }
+                ++input;
+                read();
             }
 
             const std::uint64_t distance =
@@ -506,50 +537,51 @@ public:
             if (editIndex == UINT32_MAX) {
                 return false;
             }
-            const std::uint32_t replacementReference =
-                    SparseReference(editIndex);
-
-            for (std::uint32_t index = groupBegin;
-                 index < groupEnd; ++index) {
-                if (output >= storage_.eventCapacity) {
-                    return false;
-                }
-                StoreSnapshotReference(storage_, candidate_, output++, index == steeringOrdinal
-                        ? replacementReference
-                        : LoadReference(storage_, candidate_, index));
-            }
-            if (steeringOrdinal == UINT32_MAX) {
-                if (output >= storage_.eventCapacity) {
-                    return false;
-                }
-                StoreSnapshotReference(storage_, candidate_, output++, replacementReference);
-            }
-        }
-        while (input < count_) {
-            if (output >= storage_.eventCapacity) {
+            if (steering != UINT32_MAX) {
+                StoreSnapshotReference(
+                        storage_, candidate_, steering,
+                        SparseReference(editIndex));
+            } else if (!put(SparseReference(editIndex))) {
                 return false;
             }
-            StoreSnapshotReference(storage_, candidate_, output++, LoadReference(storage_, candidate_, input++));
         }
-        for (std::uint32_t index = 0u; index < output; ++index) {
-            StoreReference(
-                    storage_, candidate_, index,
-                    LoadSnapshotReference(storage_, candidate_, index));
-        }
-        count_ = output;
-        return true;
+        return ReplaceRange(rangeBegin, input, output);
     }
 
     // Stable ordering preserves source order for shifted events with equal
     // timestamps. Deduplication keeps the first output position and the last
     // value, matching NormalizeSuffix without copying Event arrays.
+    // (A list that is in order already is read once and not written.)
     FOREVERVALIDATOR_SPARSE_HD void Canonicalize() {
+        if (count_ == 0u) {
+            return;
+        }
+        // From here on two events of one time may have the same action.
+        std::uint32_t begin = UINT32_MAX;
+        std::int32_t latest = EventAt(0u).timeMs;
         for (std::uint32_t index = 1u; index < count_; ++index) {
             const std::uint32_t reference =
                     LoadReference(storage_, candidate_, index);
             const Event event = EventForReference(
                     baseline_, storage_, candidate_, reference);
+            if (latest < event.timeMs) {
+                latest = event.timeMs;
+                continue;
+            }
             std::uint32_t insertion = index;
+            if (latest == event.timeMs) {
+                for (std::uint32_t previous = index;
+                     previous != 0u && begin > index;) {
+                    const Event other = EventAt(--previous);
+                    if (other.timeMs != event.timeMs) {
+                        break;
+                    }
+                    if (other.action == event.action) {
+                        begin = previous;
+                    }
+                }
+                continue;
+            }
             while (insertion != 0u &&
                    EventAt(insertion - 1u).timeMs > event.timeMs) {
                 StoreReference(
@@ -560,16 +592,28 @@ public:
             }
             StoreReference(
                     storage_, candidate_, insertion, reference);
+            if (insertion < begin) {
+                begin = insertion;
+            }
+        }
+        if (begin == UINT32_MAX) {
+            return;
+        }
+        const std::int32_t groupTime = EventAt(begin).timeMs;
+        while (begin != 0u && EventAt(begin - 1u).timeMs == groupTime) {
+            --begin;
         }
 
-        std::uint32_t output = 0u;
-        for (std::uint32_t index = 0u; index < count_; ++index) {
+        std::uint32_t output = begin;
+        latest = INT32_MIN;
+        for (std::uint32_t index = begin; index < count_; ++index) {
             const std::uint32_t reference =
                     LoadReference(storage_, candidate_, index);
             const Event event = EventForReference(
                     baseline_, storage_, candidate_, reference);
             std::uint32_t duplicate = UINT32_MAX;
-            std::uint32_t previous = output;
+            std::uint32_t previous = event.timeMs == latest ? output : 0u;
+            latest = event.timeMs;
             while (previous != 0u) {
                 const Event candidate = EventForReference(
                         baseline_, storage_, candidate_,
@@ -584,12 +628,15 @@ public:
                     break;
                 }
             }
-            if (duplicate == UINT32_MAX) {
-                StoreReference(
-                        storage_, candidate_, output++, reference);
-            } else {
+            if (duplicate != UINT32_MAX) {
                 StoreReference(
                         storage_, candidate_, duplicate, reference);
+            } else {
+                if (output != index) {
+                    StoreReference(
+                            storage_, candidate_, output, reference);
+                }
+                ++output;
             }
         }
         count_ = output;
@@ -616,17 +663,18 @@ public:
 
     // Input insertion is sequential within each control channel, but applying
     // every interval with immediate ordered erases/inserts repeatedly moves the
-    // whole global event stream. Keep the pass-start stream as a snapshot,
-    // record the compact interval boundaries, and merge the final result once.
-    FOREVERVALIDATOR_SPARSE_HD std::uint32_t BeginInsertionBatch() {
-        const std::uint32_t snapshotCount = Snapshot();
-        editCount_ = 0u;
-        return snapshotCount;
+    // whole global event stream. The stream stays as it is at the pass's start,
+    // the compact interval boundaries are kept in the scratch edits, and the
+    // final result is merged once, from the first interval to the last.
+    // (There is to be room for two edits an operation.)
+    FOREVERVALIDATOR_SPARSE_HD std::uint32_t BeginInsertionBatch(
+            std::uint32_t mostOperations) {
+        static_cast<void>(EnsureEditCapacity(mostOperations * 2u));
+        return count_;
     }
 
     FOREVERVALIDATOR_SPARSE_HD std::int32_t
     InsertionBatchChannelStateAt(
-            std::uint32_t snapshotCount,
             const std::int32_t *operationTimes,
             std::uint32_t firstOperation,
             std::uint32_t operationCount,
@@ -636,10 +684,9 @@ public:
             std::int32_t initialState) const {
         bool present = false;
         Event best{};
-        std::uint32_t snapshotIndex = SnapshotUpperBoundTime(
-                snapshotCount, timeMs);
+        std::uint32_t snapshotIndex = UpperBoundTime(timeMs);
         while (snapshotIndex != 0u) {
-            const Event event = SnapshotEventAt(--snapshotIndex);
+            const Event event = EventAt(--snapshotIndex);
             if (event.action != action || event.valueKind != valueKind ||
                 OperationRangeCovers(
                         operationTimes, firstOperation,
@@ -654,7 +701,7 @@ public:
         for (std::uint32_t relative = 0u;
              relative < operationCount; ++relative) {
             const std::uint32_t operation = firstOperation + relative;
-            const Event start = LoadEdit(
+            const Event start = LoadScratchEdit(
                     storage_, candidate_, operation * 2u);
             if (start.timeMs <= timeMs &&
                 !OperationRangeCovers(
@@ -665,7 +712,7 @@ public:
                 best = start;
                 present = true;
             }
-            const Event end = LoadEdit(
+            const Event end = LoadScratchEdit(
                     storage_, candidate_, operation * 2u + 1u);
             if (end.action != UINT32_MAX && end.timeMs <= timeMs &&
                 !OperationRangeCovers(
@@ -694,21 +741,22 @@ public:
         operationTimes[operation * 2u] = start.timeMs;
         operationTimes[operation * 2u + 1u] =
                 hasEnd ? end.timeMs : start.timeMs;
-        StoreEdit(storage_, candidate_, operation * 2u, start);
-        StoreEdit(
+        StoreScratchEdit(storage_, candidate_, operation * 2u, start);
+        StoreScratchEdit(
                 storage_, candidate_, operation * 2u + 1u,
                 hasEnd ? end
                        : Event{start.timeMs, UINT32_MAX, 0u, 0});
-        editCount_ = static_cast<std::uint32_t>(required);
         return true;
     }
 
     FOREVERVALIDATOR_SPARSE_HD bool FinishInsertionBatch(
-            std::uint32_t snapshotCount,
             const std::int32_t *operationTimes,
             std::uint32_t steeringOperationCount,
             std::uint32_t accelerateOperationCount,
-            std::uint32_t brakeOperationCount) {
+            std::uint32_t brakeOperationCount,
+            // (steering that changes nothing is left out)
+            bool leavesOutHeldSteering = false,
+            std::int32_t initialSteering = 0) {
         const std::uint32_t accelerateFirst = steeringOperationCount;
         const std::uint32_t brakeFirst =
                 accelerateFirst + accelerateOperationCount;
@@ -726,7 +774,7 @@ public:
                                : totalOperations);
             for (std::uint32_t boundary = 0u;
                  boundary < 2u; ++boundary) {
-                const Event event = LoadEdit(
+                const Event event = LoadScratchEdit(
                         storage_, candidate_, operation * 2u + boundary);
                 if (event.action == UINT32_MAX ||
                     OperationRangeCovers(
@@ -735,7 +783,7 @@ public:
                             event.timeMs)) {
                     continue;
                 }
-                StoreEdit(
+                StoreScratchEdit(
                         storage_, candidate_, liveBoundaryCount++, event);
             }
         }
@@ -744,20 +792,20 @@ public:
         // boundaries, exactly matching repeated UpperBound insertions.
         for (std::uint32_t index = 1u;
              index < liveBoundaryCount; ++index) {
-            const Event event = LoadEdit(storage_, candidate_, index);
+            const Event event = LoadScratchEdit(storage_, candidate_, index);
             std::uint32_t insertion = index;
             while (insertion != 0u &&
-                   LoadEdit(
+                   LoadScratchEdit(
                            storage_, candidate_,
                            insertion - 1u).timeMs > event.timeMs) {
-                StoreEdit(
+                StoreScratchEdit(
                         storage_, candidate_, insertion,
-                        LoadEdit(
+                        LoadScratchEdit(
                                 storage_, candidate_,
                                 insertion - 1u));
                 --insertion;
             }
-            StoreEdit(storage_, candidate_, insertion, event);
+            StoreScratchEdit(storage_, candidate_, insertion, event);
         }
 
         const std::uint32_t mergedSteeringOperationCount =
@@ -773,10 +821,32 @@ public:
                         const_cast<std::int32_t *>(operationTimes),
                         brakeFirst, brakeOperationCount);
 
-        editCount_ = liveBoundaryCount;
-        count_ = 0u;
-        std::uint32_t snapshotIndex = 0u;
-        std::uint32_t boundaryIndex = 0u;
+        if (liveBoundaryCount > storage_.Edits() - editCount_) {
+            return false;
+        }
+        if (totalOperations == 0u) {
+            return true;
+        }
+        // Nothing before the first operation or after the last one changes.
+        std::int32_t firstTime = INT32_MAX;
+        std::int32_t lastTime = INT32_MIN;
+        const auto reach = [&](std::uint32_t first, std::uint32_t operations) {
+            if (operations == 0u) {
+                return;
+            }
+            if (operationTimes[first * 2u] < firstTime) {
+                firstTime = operationTimes[first * 2u];
+            }
+            const std::int32_t end =
+                    operationTimes[(first + operations - 1u) * 2u + 1u];
+            if (end > lastTime) {
+                lastTime = end;
+            }
+        };
+        reach(0u, mergedSteeringOperationCount);
+        reach(accelerateFirst, mergedAccelerateOperationCount);
+        reach(brakeFirst, mergedBrakeOperationCount);
+
         std::uint32_t steeringRange = 0u;
         std::uint32_t accelerateRange = 0u;
         std::uint32_t brakeRange = 0u;
@@ -810,55 +880,75 @@ public:
                                     (firstOperation + *range) * 2u] <=
                                     event.timeMs;
                 };
-        while (true) {
-            while (snapshotIndex < snapshotCount) {
-                const Event event = SnapshotEventAt(snapshotIndex);
-                if (!coveredByMergedRanges(event)) {
+        const std::uint32_t rangeBegin = LowerBoundTime(firstTime);
+        std::int32_t held = initialSteering;
+        if (leavesOutHeldSteering) {
+            for (std::uint32_t index = rangeBegin; index != 0u;) {
+                const Event event = EventAt(--index);
+                if (event.action == 4u && event.valueKind == 2u) {
+                    held = event.value;
                     break;
                 }
-                ++snapshotIndex;
-            }
-            if (snapshotIndex >= snapshotCount &&
-                boundaryIndex >= liveBoundaryCount) {
-                break;
-            }
-            const bool takeSnapshot =
-                    snapshotIndex < snapshotCount &&
-                    (boundaryIndex >= liveBoundaryCount ||
-                     SnapshotEventAt(snapshotIndex).timeMs <=
-                             LoadEdit(
-                                     storage_, candidate_,
-                                     boundaryIndex).timeMs);
-            if (count_ >= storage_.eventCapacity) {
-                return false;
-            }
-            if (takeSnapshot) {
-                const std::uint32_t snapshotReference =
-                        LoadSnapshotReference(storage_, candidate_, snapshotIndex++);
-                if (!IsSparseReference(snapshotReference)) {
-                    StoreReference(
-                            storage_, candidate_, count_++,
-                            snapshotReference);
-                    continue;
-                }
-                if (editCount_ >= storage_.Edits()) {
-                    return false;
-                }
-                StoreEdit(
-                        storage_, candidate_, editCount_,
-                        LoadScratchEdit(
-                                storage_, candidate_,
-                                ReferenceIndex(snapshotReference)));
-                StoreReference(
-                        storage_, candidate_, count_++,
-                        SparseReference(editCount_++));
-            } else {
-                StoreReference(
-                        storage_, candidate_, count_++,
-                        SparseReference(boundaryIndex++));
             }
         }
-        return true;
+        std::uint32_t input = rangeBegin;
+        std::uint32_t output = rangeBegin;
+        std::uint32_t boundary = 0u;
+        while (true) {
+            // The next event that stays, as far as the operations reach.
+            std::uint32_t reference = 0u;
+            Event event{};
+            bool present = false;
+            while (input < count_) {
+                reference = LoadReference(storage_, candidate_, input);
+                event = EventForReference(
+                        baseline_, storage_, candidate_, reference);
+                if (event.timeMs > lastTime) {
+                    break;
+                }
+                if (!coveredByMergedRanges(event)) {
+                    present = true;
+                    break;
+                }
+                ++input;
+            }
+            // The boundaries before it. (At the same time it is first.)
+            while (boundary < liveBoundaryCount) {
+                const Event edge =
+                        LoadScratchEdit(storage_, candidate_, boundary);
+                if (present && event.timeMs <= edge.timeMs) {
+                    break;
+                }
+                ++boundary;
+                if (leavesOutHeldSteering && edge.action == 4u &&
+                    edge.valueKind == 2u) {
+                    if (edge.value == held && !HasEvent(edge)) {
+                        continue;
+                    }
+                    held = edge.value;
+                }
+                if (output >= storage_.eventCapacity) {
+                    return false;
+                }
+                StoreEdit(storage_, candidate_, editCount_, edge);
+                StoreSnapshotReference(
+                        storage_, candidate_, output++,
+                        SparseReference(editCount_++));
+            }
+            if (!present) {
+                break;
+            }
+            if (output >= storage_.eventCapacity) {
+                return false;
+            }
+            StoreSnapshotReference(
+                    storage_, candidate_, output++, reference);
+            if (event.action == 4u && event.valueKind == 2u) {
+                held = event.value;
+            }
+            ++input;
+        }
+        return ReplaceRange(rangeBegin, input, output);
     }
 
     FOREVERVALIDATOR_SPARSE_HD void CompactEdits() {
@@ -887,6 +977,55 @@ public:
     }
 
 private:
+    FOREVERVALIDATOR_SPARSE_HD bool HasEvent(const Event &event) const {
+        for (std::uint32_t index = LowerBoundTime(event.timeMs);
+             index < count_; ++index) {
+            const Event other = EventAt(index);
+            if (other.timeMs != event.timeMs) {
+                break;
+            }
+            if (other.action == event.action &&
+                other.valueKind == event.valueKind &&
+                other.value == event.value) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The snapshot's references from 'begin' to 'end' take the place of the
+    // list's from 'begin' to 'oldEnd'.
+    FOREVERVALIDATOR_SPARSE_HD bool ReplaceRange(
+            std::uint32_t begin,
+            std::uint32_t oldEnd,
+            std::uint32_t end) {
+        const std::uint32_t after = count_ - oldEnd;
+        if (after > storage_.eventCapacity - end) {
+            return false;
+        }
+        if (end > oldEnd) {
+            for (std::uint32_t index = after; index != 0u; --index) {
+                StoreReference(
+                        storage_, candidate_, end + index - 1u,
+                        LoadReference(
+                                storage_, candidate_, oldEnd + index - 1u));
+            }
+        } else if (end < oldEnd) {
+            for (std::uint32_t index = 0u; index < after; ++index) {
+                StoreReference(
+                        storage_, candidate_, end + index,
+                        LoadReference(storage_, candidate_, oldEnd + index));
+            }
+        }
+        for (std::uint32_t index = begin; index < end; ++index) {
+            StoreReference(
+                    storage_, candidate_, index,
+                    LoadSnapshotReference(storage_, candidate_, index));
+        }
+        count_ = end + after;
+        return true;
+    }
+
     FOREVERVALIDATOR_SPARSE_HD static bool OperationRangeCovers(
             const std::int32_t *operationTimes,
             std::uint32_t firstOperation,
@@ -1013,37 +1152,18 @@ private:
         return first;
     }
 
-    FOREVERVALIDATOR_SPARSE_HD bool EditReferenced(
-            std::uint32_t editIndex) const {
-        for (std::uint32_t index = 0u; index < count_; ++index) {
-            const std::uint32_t reference =
-                    LoadReference(storage_, candidate_, index);
-            if (IsSparseReference(reference) &&
-                ReferenceIndex(reference) == editIndex) {
-                return true;
-            }
-        }
-        return false;
-    }
-
+    // (Edits that no reference has any more leave their places when all are
+    // taken.)
     FOREVERVALIDATOR_SPARSE_HD std::uint32_t AllocateEdit(
             const Event &event) {
-        std::uint32_t editIndex = UINT32_MAX;
-        if (editCount_ < storage_.Edits()) {
-            editIndex = editCount_++;
-        } else {
-            for (std::uint32_t index = 0u;
-                 index < storage_.Edits(); ++index) {
-                if (!EditReferenced(index)) {
-                    editIndex = index;
-                    break;
-                }
+        if (editCount_ >= storage_.Edits()) {
+            CompactEdits();
+            if (editCount_ >= storage_.Edits()) {
+                return UINT32_MAX;
             }
         }
-        if (editIndex != UINT32_MAX) {
-            StoreEdit(storage_, candidate_, editIndex, event);
-        }
-        return editIndex;
+        StoreEdit(storage_, candidate_, editCount_, event);
+        return editCount_++;
     }
 
     const Event *baseline_ = nullptr;

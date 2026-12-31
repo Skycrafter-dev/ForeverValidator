@@ -34,6 +34,23 @@ struct SegmentSelection {
         return false;
     }
 
+    // The segment that is the ordinal-th of the selected ones (count: none).
+    FOREVERVALIDATOR_SEGMENT_HD std::uint32_t Place(std::uint32_t ordinal) const {
+        std::uint64_t state = seed;
+        std::uint32_t needed = changed;
+        for (std::uint32_t current = 0u; current < count; ++current) {
+            state += UINT64_C(0x9e3779b97f4a7c15);
+            std::uint64_t value = state;
+            value = (value ^ (value >> 30u)) * UINT64_C(0xbf58476d1ce4e5b9);
+            value = (value ^ (value >> 27u)) * UINT64_C(0x94d049bb133111eb);
+            value ^= value >> 31u;
+            if (value % (count - current) >= needed) continue;
+            if (changed - needed == ordinal) return current;
+            --needed;
+        }
+        return count;
+    }
+
     FOREVERVALIDATOR_SEGMENT_HD bool Contains(
             const HipSearchMutationSegment* segments,
             std::int64_t timeMs) const {
@@ -98,11 +115,16 @@ FOREVERVALIDATOR_SEGMENT_HD inline DeviceControlState ControlsBeforeEveryEvent(
 
 // Mixed analog/digital priority still needs two distinct sub-tick slots.
 // Pure digital pedals instead restore only missing switches on the next tick.
-FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
+// Says how many events do it, at the most MostRestoredControls; eventAt(i) is the i-th
+// of the candidate's, in the order of time.
+constexpr std::uint32_t MostRestoredControls = 6u;
+template <typename EventAt>
+FOREVERVALIDATOR_SEGMENT_HD inline std::uint32_t SegmentControlsToRestore(
         const HipSearchInputEvent* baseline, std::uint32_t baselineCount,
-        HipSearchInputEvent* events, std::uint32_t* eventCount,
-        std::uint32_t capacity, DeviceControlState initial,
-        std::int64_t endTimeMs, std::uint32_t tickDurationMs) {
+        const EventAt& eventAt, std::uint32_t eventCount,
+        DeviceControlState initial,
+        std::int64_t endTimeMs, std::uint32_t tickDurationMs,
+        HipSearchInputEvent (&events)[MostRestoredControls]) {
     DeviceControlState expected = ControlsBeforeEveryEvent(initial);
     DeviceControlState actual = expected;
     const auto priorityEndTime = endTimeMs + 2;
@@ -118,10 +140,11 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
         if (event.timeMs <= priorityEndTime) ApplyControlEvent(expected, event);
         else if (event.timeMs <= nextTickTime) expectedEdges.Apply(event);
     }
-    for (std::uint32_t index = 0u; index < *eventCount; ++index) {
-        const auto& event = events[index];
+    for (std::uint32_t index = 0u; index < eventCount; ++index) {
+        const HipSearchInputEvent event = eventAt(index);
         if (event.timeMs <= priorityEndTime) ApplyControlEvent(actual, event);
         else if (event.timeMs <= nextTickTime) actualEdges.Apply(event);
+        else break;
     }
     const bool steerChanged =
             expected.steerValue != actual.steerValue ||
@@ -143,19 +166,16 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
     const bool restoreBrake = !baselineHasAnalogGas &&
             nextBrake != (actualEdges.brake >= 0
                     ? actualEdges.brake != 0 : actual.brake);
-    const std::uint32_t growth = (steerChanged ? 3u : 0u) +
-                                 (restoreMixedPedals ? 3u : 0u) +
-                                 restoreAccelerate + restoreBrake;
-    if (growth > capacity - *eventCount) return false;
+    std::uint32_t growth = 0u;
     if (steerChanged) {
         const auto analogTime = static_cast<std::int32_t>(
                 endTimeMs + (AnalogSteeringWins(expected) ? 2 : 1));
         const auto digitalTime = static_cast<std::int32_t>(
                 endTimeMs + (AnalogSteeringWins(expected) ? 1 : 2));
-        events[(*eventCount)++] = {analogTime, 4u, 2u, expected.steerValue};
-        events[(*eventCount)++] = {digitalTime, 5u, 1u,
+        events[growth++] = {analogTime, 4u, 2u, expected.steerValue};
+        events[growth++] = {digitalTime, 5u, 1u,
                                    expected.steerLeft ? 1 : 0};
-        events[(*eventCount)++] = {digitalTime, 6u, 1u,
+        events[growth++] = {digitalTime, 6u, 1u,
                                    expected.steerRight ? 1 : 0};
     }
     if (restoreMixedPedals) {
@@ -164,16 +184,33 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
                 endTimeMs + (analogWins ? 2 : 1));
         const auto digitalTime = static_cast<std::int32_t>(
                 endTimeMs + (analogWins ? 1 : 2));
-        events[(*eventCount)++] = {analogTime, 2u, 2u, expected.gasValue};
-        events[(*eventCount)++] = {digitalTime, 1u, 1u,
+        events[growth++] = {analogTime, 2u, 2u, expected.gasValue};
+        events[growth++] = {digitalTime, 1u, 1u,
                                    expected.accelerate ? 1 : 0};
-        events[(*eventCount)++] = {digitalTime, 3u, 1u, expected.brake ? 1 : 0};
+        events[growth++] = {digitalTime, 3u, 1u, expected.brake ? 1 : 0};
     } else {
         const auto digitalTime = static_cast<std::int32_t>(nextTickTime);
         if (restoreAccelerate)
-            events[(*eventCount)++] = {digitalTime, 1u, 1u, nextAccelerate ? 1 : 0};
+            events[growth++] = {digitalTime, 1u, 1u, nextAccelerate ? 1 : 0};
         if (restoreBrake)
-            events[(*eventCount)++] = {digitalTime, 3u, 1u, nextBrake ? 1 : 0};
+            events[growth++] = {digitalTime, 3u, 1u, nextBrake ? 1 : 0};
+    }
+    return growth;
+}
+
+FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
+        const HipSearchInputEvent* baseline, std::uint32_t baselineCount,
+        HipSearchInputEvent* events, std::uint32_t* eventCount,
+        std::uint32_t capacity, const DeviceControlState& initial,
+        std::int64_t endTimeMs, std::uint32_t tickDurationMs) {
+    HipSearchInputEvent restored[MostRestoredControls];
+    const std::uint32_t growth = SegmentControlsToRestore(
+            baseline, baselineCount,
+            [&](std::uint32_t index) { return events[index]; }, *eventCount,
+            initial, endTimeMs, tickDurationMs, restored);
+    if (growth > capacity - *eventCount) return false;
+    for (std::uint32_t index = 0u; index < growth; ++index) {
+        events[(*eventCount)++] = restored[index];
     }
     return true;
 }
