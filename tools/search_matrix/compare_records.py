@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """compare_records.py OLD.jsonl OLD_DIR NEW.jsonl NEW_DIR [--stops]: two builds with the records patch (every attempt's result, 56 bytes each,
 written by "-S DIR"), the same searches. Without --stops every record has to be the same. With --stops the new build may have ended an attempt
-early (no result, or a poorer one) if the old result was no better than the best before its batch and is not the search's best.
+early (no result, or a poorer one) if the old result was no better than the best before its batch and is not the search's best, or may have kept
+one that the old build left out for the same reason ("kept").
 The summaries (hashes of best, ties, improvements, counts, totals) have to be the same in both ways. Nothing compared is a failure."""
 import json, os, struct, sys
 
@@ -28,7 +29,7 @@ def records(folder, key):
 
 
 old, new = rows(old_rows), rows(new_rows)
-total = dict(rows=0, attempts=0, stopped=0, poorer=0, differ=0, summaries=0, refused=0, missing=0)
+total = dict(rows=0, attempts=0, stopped=0, poorer=0, kept=0, differ=0, summaries=0, refused=0, missing=0)
 bad = []
 for key, a in sorted(old.items(), key=str):
     b = new.get(key)
@@ -56,6 +57,7 @@ for key, a in sorted(old.items(), key=str):
             beaten = valid and best is not None and sign * u[0] <= sign * best
             if stops and beaten and not v[7] & 1: total["stopped"] += 1
             elif stops and beaten and sign * v[0] <= sign * u[0]: total["poorer"] += 1
+            elif stops and best is not None and v[7] & 1 and sign * v[0] <= sign * best and (not valid or sign * u[0] <= sign * best): total["kept"] += 1
             else:
                 wrong += 1
                 if wrong <= 2: bad.append((key, "attempt %d: %s | %s" % (i // SIZE, u, v)))
