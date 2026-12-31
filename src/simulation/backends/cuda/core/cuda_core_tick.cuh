@@ -22,7 +22,7 @@ namespace forevervalidator::simulation::cuda::core {
 namespace nl = ::nearlist;
 
 // What ends a car's way here (0: nothing).
-enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves, NoBlockYet };
+enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves, NoBlockYet };   // (EventHere: with the substeps that were left, << 8)
 
 // (no constructor runs: it is copied in member by member, and stays in registers)
 union LaneState {
@@ -94,6 +94,7 @@ struct Lane {
     std::uint32_t evaluatorReported : 1 = 0u;
     std::uint32_t raceCompleted : 1 = 0u;
     std::uint32_t targetDone : 1 = 0u;
+    std::uint32_t measures : 1 = 0u;          // the time of its finish, which is in this tick, is being measured
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
@@ -341,7 +342,7 @@ struct Lane {
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && (!defined(FOREVERVALIDATOR_CORE_WIDE) || defined(FOREVERVALIDATOR_CORE_OTHERS))
         if (!nl::RespondTogether(scene, answer, state, touches, kept, answers)) { left = 0u; has = 0u; why = ResponseLeaves; }
         // (a finish: the present kernel keeps what its refinement needs)
-        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
 #else
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
@@ -355,12 +356,12 @@ struct Lane {
                 const bool answered = RespondAnyhow(scene, *Own(configuration), state, itsTouches, itsKept);
                 kept = itsKept;
                 if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
-                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
             } else
 #endif
             if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
-            else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+            else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | left << 8u; left = 0u; has = 0u; }
         }
 #endif
         __syncwarp();
