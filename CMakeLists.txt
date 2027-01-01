@@ -206,6 +206,11 @@ if(FOREVERVALIDATOR_ENABLE_HIP)
     file(GLOB FOREVERVALIDATOR_HIP_DEVICE_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/core/*.cu")
+    if(NOT FOREVERVALIDATOR_BUILD_TESTS)
+        # (kernels for single steps of the physics, which only the tests run)
+        list(FILTER FOREVERVALIDATOR_HIP_DEVICE_SOURCES EXCLUDE REGEX
+            "/hip_(arithmetic|dynamics|collision|physics_step|race|vehicle_prefix|vehicle_force)_certification[.]cu$")
+    endif()
     file(GLOB FOREVERVALIDATOR_HIP_HOST_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cpp")
     list(REMOVE_ITEM FOREVERVALIDATOR_HIP_HOST_SOURCES
@@ -440,17 +445,23 @@ endif()
 if(FOREVERVALIDATOR_ENABLE_CUDA)
     target_sources(forevervalidator_core PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_backend.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_arithmetic_certification.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_dynamics_certification.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_collision_certification.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_physics_step_certification.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_race_certification.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_vehicle_prefix_certification.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_vehicle_force_certification.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_stunt_certification.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_scene_storage.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_driver_shim.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_timeline_executor.cu")
+    # Kernels for single steps of the physics, which only the tests run.
+    if(FOREVERVALIDATOR_BUILD_TESTS)
+        target_sources(forevervalidator_core PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_arithmetic_certification.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_dynamics_certification.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_collision_certification.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_physics_step_certification.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_race_certification.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_vehicle_prefix_certification.cu"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_vehicle_force_certification.cu")
+        target_compile_definitions(forevervalidator_core PRIVATE
+            FOREVERVALIDATOR_GPU_CERTIFICATION=1)
+    endif()
     if(FOREVERVALIDATOR_CUDA_SEARCH_PREBUILT_OBJECT)
         if(NOT EXISTS "${FOREVERVALIDATOR_CUDA_SEARCH_PREBUILT_OBJECT}")
             message(FATAL_ERROR

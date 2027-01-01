@@ -1324,8 +1324,8 @@ struct CudaSearchExecutor::Impl {
 
     const void *SelectedSimulationKernel() const {
         // (scripts: the generic one, whatever the car)
-        const bool water = handlingSpecialization == CudaHandlingSpecialization::GearedDriveWater;
-        return Scripted() && !water ? CudaScriptSearchKernel(SimulatesStunts(), eightOrderedEllipsoids) : CudaSearchSimulationKernel(SimulatesStunts(), water, eightOrderedEllipsoids);
+        const bool geared = handlingSpecialization == CudaHandlingSpecialization::GearedDriveWater;
+        return Scripted() && !geared ? CudaScriptSearchKernel(SimulatesStunts(), eightOrderedEllipsoids) : CudaSearchSimulationKernel(SimulatesStunts(), geared, eightOrderedEllipsoids);
     }
 
     bool LoadSimulationKernelMetrics(
@@ -4263,12 +4263,10 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         impl->askedBatchSize = preparedConfiguration.maximumBatchSize;
         impl->simulationTimeScale = simulationTimeScale;
         impl->captureTimeScale = captureTimeScale;
-        // A kernel of its own only where it pays: the geared drive with
-        // water is a third faster than the generic kernel on full GPUs; dry,
-        // it is within 1% of it.
+        // (Stadium's cars: with water this kernel is a third faster than the
+        // generic one on full GPUs; dry, it is within 1% of it.)
         impl->handlingSpecialization =
-                gearedDrive && packedConfiguration.water.present &&
-                                !configuration.scripts.has_value()
+                gearedDrive && !configuration.scripts.has_value()
                 ? CudaHandlingSpecialization::GearedDriveWater
                 : CudaHandlingSpecialization::Generic;
         impl->eightOrderedEllipsoids = eightOrderedEllipsoids;

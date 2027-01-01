@@ -15,7 +15,7 @@ enum class SearchKernel {
 const void *CudaSearchKernel(SearchKernel which);
 const void *CudaSearchCandidatesKernel(SearchKernel which);   // (those of cuda_search_candidates.cu)
 // The kernels that drive attempts, for maps without scripts (the others: cuda_script_kernels.h).
-const void *CudaSearchSimulationKernel(bool stunts, bool gearedDriveWater, bool eightOrderedEllipsoids);
+const void *CudaSearchSimulationKernel(bool stunts, bool gearedDrive, bool eightOrderedEllipsoids);
 const void *CudaSearchFinishKernel(bool eightOrderedEllipsoids);
 const void *CudaSearchWinnerKernel();
 
