@@ -69,7 +69,13 @@ struct RaceScriptRun {
     std::uint32_t setup = 0xffffffffu;  // that `car` is from
     std::uint32_t written = 0u;         // which numbers scripts wrote in it
     bool materialsWritten = false;
-    bool sized = false;  // (the search core) scripts change the car's size
+    // The search core's, for scripts that change the car's size: the cars that
+    // were made for any candidate so far, the number of the launch, and where
+    // this car's numbers are as long as nothing but its size is written (null:
+    // in 'car', which has them in any case).
+    CudaSizedCar *sizes = nullptr;
+    std::uint32_t launch = 0u;
+    const CudaPackedStaticConfigurationHeader *shared = nullptr;
     // A curve that has more keys than there is room for, or an event that takes
     // too long.
     bool unsupported = false;
@@ -215,6 +221,36 @@ __device__ inline GmVec3 CarScale(
     return run.first[setup].carScale;
 }
 
+// The car of a setup with a scale (its words) that an earlier launch has made,
+// or null. What this one makes may still be half written.
+__device__ inline std::uint32_t TagOfSize(
+        std::uint32_t setup, std::uint32_t x, std::uint32_t y,
+        std::uint32_t z) {
+    std::uint32_t tag = setup + 1u;
+    for (const std::uint32_t word : {x, y, z}) {
+        tag = (tag ^ word) * 0x9e3779b1u;
+        tag ^= tag >> 15u;
+    }
+    return tag | 0x80000000u;
+}
+template<typename State>
+__device__ inline const CudaSizedCar *FindSized(
+        const RaceScriptRun<State> &run, std::uint32_t setup, std::uint32_t x,
+        std::uint32_t y, std::uint32_t z) {
+    const std::uint32_t tag = TagOfSize(setup, x, y, z);
+    for (std::uint32_t index = 0u; index < CudaSizedCar::Tries; ++index) {
+        const CudaSizedCar &one =
+                run.sizes[(tag + index) % CudaSizedCar::Count];
+        if (one.tag == 0u) return nullptr;
+        if (one.tag == tag && one.madeIn != 0u && one.madeIn != run.launch &&
+            one.setup == setup && one.scale[0] == x && one.scale[1] == y &&
+            one.scale[2] == z) {
+            return &one;
+        }
+    }
+    return nullptr;
+}
+
 // ReplayVehicleCollisionModel::SetScale and
 // ReplayVehicleSimulation::SetWheelScale in the car's configuration, which has
 // the numbers of its setup.
@@ -226,6 +262,32 @@ __device__ __noinline__ void ScaleCar(RaceScriptRun<State> &run) {
     const CudaVehicleCollisionShape *made =
             tuning::Section<CudaVehicleCollisionShape>(from,
                                                        from->collisionShapes);
+    if (run.sizes != nullptr) {
+        // (the wheels differ from the setup's in these numbers alone)
+        const std::uint32_t *const words =
+                HostWords(run, scripts::host_memory::CarScale);
+        const CudaSizedCar *const one =
+                FindSized(run, run.setup, words[0], words[1], words[2]);
+        run.shared = one != nullptr ? &one->numbers : nullptr;
+        if (one != nullptr) {
+            car.carScale = one->numbers.carScale;
+            car.collisionShapes.offset =
+                    reinterpret_cast<std::uint64_t>(one->shapes) -
+                    reinterpret_cast<std::uint64_t>(run.car);
+            for (std::uint32_t index = 0u;
+                 index < VehicleWheelSetDefinition::OfficialWheelCount;
+                 ++index) {
+                auto &wheel = const_cast<VehicleWheelDefinition &>(
+                        facts::Wheel(run.car, index));
+                const VehicleWheelDefinition &its =
+                        facts::Wheel(run.shared, index);
+                wheel.restSurfacePose.translation =
+                        its.restSurfacePose.translation;
+                wheel.rollingRadius = its.rollingRadius;
+            }
+            return;
+        }
+    }
     car.wheels = from->wheels;
     car.carScale = from->carScale;
     bool given = false;
@@ -286,7 +348,24 @@ template<typename State>
 __device__ inline void InstallScale(RaceScriptRun<State> &run) {
     if (run.packed->shapeCount == 0u) return;
     ScaleCar(run);
-    race_clips::detail::InstallSetup(*run.candidate, run.car);
+    race_clips::detail::InstallSetup(
+            *run.candidate, run.shared != nullptr ? run.shared : run.car);
+}
+
+// The sections of a copy of 'from': they are counted from the header, in 64
+// bits that wrap.
+__device__ inline void MoveSections(
+        CudaPackedStaticConfigurationHeader &car,
+        const CudaPackedStaticConfigurationHeader *from) {
+    const std::uint64_t moved = reinterpret_cast<std::uint64_t>(from) -
+                                reinterpret_cast<std::uint64_t>(&car);
+    for (CudaStaticConfigurationSection *section :
+         {&car.curveKeys, &car.transmissionValues, &car.collisionShapes,
+          &car.materials, &car.materialIndexByNaturalId,
+          &car.fakeContactTextureRgb, &car.forceFields, &car.waterOccupancy,
+          &car.waterPlaneIndices, &car.waterPlanes, &car.ticksWithoutFrame}) {
+        section->offset += moved;
+    }
 }
 
 // The setup's own numbers.
@@ -302,16 +381,7 @@ __device__ __noinline__ void TakeSetup(
     for (std::uint32_t word = 0u; word < sizeof(car) / 4u; ++word) {
         target[word] = source[word];
     }
-    // Sections are counted from the header, in 64 bits that wrap.
-    const std::uint64_t moved = reinterpret_cast<std::uint64_t>(from) -
-                                reinterpret_cast<std::uint64_t>(run.car);
-    for (CudaStaticConfigurationSection *section :
-         {&car.curveKeys, &car.transmissionValues, &car.collisionShapes,
-          &car.materials, &car.materialIndexByNaturalId,
-          &car.fakeContactTextureRgb, &car.forceFields, &car.waterOccupancy,
-          &car.waterPlaneIndices, &car.waterPlanes, &car.ticksWithoutFrame}) {
-        section->offset += moved;
-    }
+    MoveSections(car, from);
     if (run.packed->writtenCurves != 0u) {
         const CudaTuningCurveKey *own =
                 tuning::Section<CudaTuningCurveKey>(from, from->curveKeys);
