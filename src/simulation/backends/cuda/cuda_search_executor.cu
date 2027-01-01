@@ -534,7 +534,7 @@ struct CudaSearchExecutor::Impl {
     bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, corePlainScripts = false, coreJudged = false, coreFinishes = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
     std::uint32_t coreReads = ReadsAll;
     const void *CoreKernel() const { return corePlainScripts ? CudaCorePlainScriptSearchKernel() : coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : coreFinishes ? CudaCoreFinishSearchKernel() : CudaCoreSearchKernel(); }
-    const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreRich ? CudaCoreWideTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : coreFinishes ? CudaCoreFinishTableSearchKernel() : coreJudged ? CudaCoreJudgedTableSearchKernel() : CudaCoreTableSearchKernel(); }
+    const void *CoreTableKernel() const { return corePlainScripts ? CudaCorePlainScriptTableSearchKernel() : coreClips ? CudaCoreClipsTableSearchKernel() : coreRich ? CudaCoreWideTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : coreFinishes ? CudaCoreFinishTableSearchKernel() : coreJudged ? CudaCoreJudgedTableSearchKernel() : CudaCoreTableSearchKernel(); }
     static bool MeasuresFinishes() {
         static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
         return measures;
@@ -654,8 +654,8 @@ struct CudaSearchExecutor::Impl {
 #endif
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes, and no surface turned by what is no rotation: the table's rooms know nothing of these.
-        // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        bool tabled = properties.major >= 8 && !coreScripted && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        // Nor of cars whose size a script changes. Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
+        bool tabled = properties.major >= 8 && (!coreScripted || (corePlainScripts && packed.scripts.shapeCount == 0u)) && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
 #if !defined(__HIP_PLATFORM_AMD__)
         // (its stack may be the larger one: then it is the one that is taken, or the table isn't used)
@@ -718,7 +718,7 @@ struct CudaSearchExecutor::Impl {
         key.car = its[0] ^ its[1];
         coreMapSource.reset(new CoreMapSource{made, key});
         if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
-        coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u) | (coreJudged ? 16u : 0u), key.scene[0], key.scene[1], key.car,
+        coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u) | (coreJudged ? 16u : 0u) | (coreScripted ? 32u : 0u), key.scene[0], key.scene[1], key.car,
                                       static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely || coreFinishes || coreJudged || (coreRich && coreConstants->car.plain >> 8u == 0u));   // (a RTX 5060 at a finish of Stadium: 1.54 by the table)
 #endif
     }
@@ -2429,11 +2429,11 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : corePlainScripts ? 13 : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
+            const std::pair<int, int> here(device, byTable ? (corePlainScripts ? 14 : coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : corePlainScripts ? 13 : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreRich ? SetCudaCoreWideTableConstants : coreWide ? SetCudaCoreCarsTableConstants : coreFinishes ? SetCudaCoreFinishTableConstants : coreJudged ? SetCudaCoreJudgedTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
+                error = byTable ? (corePlainScripts ? SetCudaCorePlainScriptTableConstants : coreClips ? SetCudaCoreClipsTableConstants : coreRich ? SetCudaCoreWideTableConstants : coreWide ? SetCudaCoreCarsTableConstants : coreFinishes ? SetCudaCoreFinishTableConstants : coreJudged ? SetCudaCoreJudgedTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         corePlainScripts ? SetCudaCorePlainScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :

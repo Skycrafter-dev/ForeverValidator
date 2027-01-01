@@ -772,6 +772,54 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         return {ForCarScale(shape[0], carScale.x), ForCarScale(shape[1], carScale.y), ForCarScale(shape[2], carScale.z)};
     };
 
+    const auto selects = [&](const HipSearchRoughTrigger &trigger) {
+        // The table tags finish as -1; the script requests it as -2.
+        const std::int32_t wanted = static_cast<std::int32_t>(selector);
+        return wanted == -2 ? trigger.slot == -1 : wanted == -1 ? trigger.slot >= 0 : trigger.slot == wanted;
+    };
+    const auto wayFrom = [&](const HipSearchRoughTrigger &rough) -> metric::RoughVec {
+        return {body.position.x - rough.place[0], body.position.y - rough.place[1], body.position.z - rough.place[2]};
+    };
+    const auto roughSquare = [&](const HipSearchRoughTrigger &rough) {
+        return metric::RoughBoxSquare({rough.lower[0], rough.lower[1], rough.lower[2]},
+                                      {rough.upper[0], rough.upper[1], rough.upper[2]}, wayFrom(rough));
+    };
+    // What matters as a float that is no less.
+    const auto mattersAtMost = [&] {
+        const float least = static_cast<float>(matters);
+        return least + fabsf(least) * 1.2e-7f + 1.0e-30f;
+    };
+    const auto isFarFrom = [](float square, float reach, float most) {
+        const float within = (most + reach) * metric::kRoughShare + metric::kRoughMetres;
+        return within > 0.0f && square > within * within;
+    };
+    const bool ownShapes = state.raceClips.car == 0u && carScale.x == 1.0f && carScale.y == 1.0f && carScale.z == 1.0f;
+#if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
+    // On most ticks the whole car is farther from the triggers' boxes than what matters, and nothing else is asked.
+    if (ownShapes && matters >= 0.0 && matters < static_cast<double>(FLT_MAX)) {
+        float reach = evaluator.distanceBodyReach;
+        bool far = true, any = false;
+        for (std::uint32_t s = 0u; s < car.count && far; ++s) {
+            const std::int32_t wheel = car.wheels[s];
+            if (wheel < 0) continue;
+            if (static_cast<std::uint32_t>(wheel) >= hip::facts::WheelCount(state.vehicle)) { far = false; break; }
+            const metric::RoughVec at = asRough(state.vehicle.wheels.values[wheel].currentPose.translation);
+            reach = fmaxf(reach, sqrtf(metric::Dot(at, at)) + evaluator.distanceRoughShapes[s].longest);
+        }
+        const float beyond = mattersAtMost();
+        for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount && far; ++i) {
+            const HipSearchRoughTrigger &trigger = evaluator.distanceRoughTriggers[i];
+            if (!selects(trigger)) continue;
+            any = true;
+            far = trigger.isRough == HipSearchRoughTrigger::RoughAndClosed && isFarFrom(roughSquare(trigger), reach, beyond);
+        }
+        if (far && any) {
+            if (bounds != nullptr) { *bounds = {beyond, FLT_MAX, true}; return 0.0; }
+            return matters + 1.0;
+        }
+    }
+#endif
+
     // The shapes in small numbers, from the car's place.
     constexpr std::uint32_t MostShapes = sizeof(evaluator.distanceShapes) / sizeof(evaluator.distanceShapes[0]);
     metric::RoughShape rough[MostShapes];
@@ -780,7 +828,14 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     for (std::uint32_t s = 0u; s < car.count; ++s) {
         metric::RoughVec center, x, y, z;
         const std::int32_t wheel = car.wheels[s];
-        if (wheel < 0) {
+        const auto own = [&](const float *of) -> metric::RoughVec { return {of[0], of[1], of[2]}; };
+        const HipSearchRoughShape &known = evaluator.distanceRoughShapes[s];   // (if ownShapes)
+        if (wheel < 0 && ownShapes) {
+            center = own(known.center);
+            x = own(known.axes[0]);
+            y = own(known.axes[1]);
+            z = own(known.axes[2]);
+        } else if (wheel < 0) {
             const double *shape = car.shapes[s];
             const metric::RoughQuat turn{static_cast<float>(shape[3]), static_cast<float>(shape[4]),
                                          static_cast<float>(shape[5]), static_cast<float>(shape[6])};
@@ -800,7 +855,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         }
         rough[s] = metric::MakeRoughShape(metric::Rotate(roughRotation, center), metric::Rotate(roughRotation, x),
                                           metric::Rotate(roughRotation, y), metric::Rotate(roughRotation, z),
-                                          metric::Rough(radiiOf(s)));
+                                          ownShapes ? own(known.radii) : metric::Rough(radiiOf(s)));
         ++shapes;
     }
 
@@ -827,9 +882,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     const auto limit = [&] {
         measurable = true;
         if (lacksWheel || !(matters < static_cast<double>(FLT_MAX))) return;
-        float least = static_cast<float>(matters);
-        least += fabsf(least) * 1.2e-7f + 1.0e-30f;
-        if (least < most) most = least;
+        most = fminf(most, mattersAtMost());
     };
     const auto keepNearPairs = [&] {
         std::uint32_t kept = 0u;
@@ -911,23 +964,10 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         const float reach = sqrtf(metric::Dot(rough[s].center, rough[s].center)) + rough[s].longest;
         if (reach > carReach) carReach = reach;
     }
-    const auto isFar = [&](float square, float reach) {
-        const float within = (most + reach) * metric::kRoughShare + metric::kRoughMetres;
-        return within > 0.0f && square > within * within;
-    };
-    const auto selects = [&](const double *trigger) {
-        // The table tags finish as -1; the script requests it as -2.
-        return !(selector == -2.0 ? trigger[0] != -1.0 : selector == -1.0 ? trigger[0] < 0.0 : trigger[0] != selector);
-    };
-    const auto wayFrom = [&](const HipSearchRoughTrigger &rough) -> metric::RoughVec {
-        return {body.position.x - rough.place[0], body.position.y - rough.place[1], body.position.z - rough.place[2]};
-    };
+    const auto isFar = [&](float square, float reach) { return isFarFrom(square, reach, most); };
     const auto triggerSquare = [&](std::uint32_t i) {
         const HipSearchRoughTrigger &rough = evaluator.distanceRoughTriggers[i];
-        if (rough.isRough != 0u) {
-            return metric::RoughBoxSquare({rough.lower[0], rough.lower[1], rough.lower[2]},
-                                          {rough.upper[0], rough.upper[1], rough.upper[2]}, wayFrom(rough));
-        }
+        if (rough.isRough != 0u) return roughSquare(rough);
         const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
         const metric::Vec at = place.placed.AtRest(position);
         const double *const box = place.trigger;
@@ -947,7 +987,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     std::uint32_t nearest = UINT32_MAX;
     float nearestSquare = FLT_MAX;
     for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount; ++i) {
-        if (!selects(evaluator.distanceTriggers[i])) continue;
+        if (!selects(evaluator.distanceRoughTriggers[i])) continue;
         const float square = triggerSquare(i);
         if (nearest == UINT32_MAX || square < nearestSquare) {
             nearest = i;
@@ -969,20 +1009,9 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
 #if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
     // Of a few triangles (a box has twelve) each at once in doubles: the cars
     // of a warp then all do the same, which looking for the likely pairs costs
-    // more than it saves.
+    // more than it saves. (Not where it is compared: floats mostly tell.)
     constexpr double FewTriangles = 16.0;
-    if (bounds == nullptr && compared && shapes != 0u && !lacksWheel && evaluator.distanceTriggers[nearest][2] <= FewTriangles &&
-        static_cast<double>(nearestSquare) < matters * matters) {
-        // (its place is nearer than that: so is mostly the first shape)
-        const TriggerPlace place = PlaceTrigger(evaluator, nearest, state.raceClips.blockClockMs);
-        const auto first = static_cast<std::uint32_t>(place.trigger[1]);
-        const auto count = static_cast<std::uint32_t>(place.trigger[2]);
-        for (std::uint32_t t = first; t < first + count; ++t) {
-            const metric::RoughVec a = metric::Rough(place.Corner(t, 0) - position), b = metric::Rough(place.Corner(t, 1) - position), c = metric::Rough(place.Corner(t, 2) - position);
-            if (isLess(metric::MeasureRoughly(rough[0], a, b, c))) return surely > 0.0f ? static_cast<double>(surely) : 0.0;
-        }
-    }
-    if (bounds == nullptr && evaluator.distanceTriggers[nearest][2] <= FewTriangles) {
+    if (bounds == nullptr && !compared && evaluator.distanceTriggers[nearest][2] <= FewTriangles) {
         const TriggerPlace place = PlaceTrigger(evaluator, nearest, state.raceClips.blockClockMs);
         const auto first = static_cast<std::uint32_t>(place.trigger[1]);
         const auto count = static_cast<std::uint32_t>(place.trigger[2]);
@@ -1005,7 +1034,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
 #endif
     for (std::uint32_t turn = firstTurn; turn <= evaluator.carTriggerExpressionCount; ++turn) {
         const std::uint32_t i = turn == 0u ? nearest : turn - 1u;
-        if (turn != 0u && (i == nearest || !selects(evaluator.distanceTriggers[i]) || isFar(triggerSquare(i), carReach))) continue;
+        if (turn != 0u && (i == nearest || !selects(evaluator.distanceRoughTriggers[i]) || isFar(triggerSquare(i), carReach))) continue;
         const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
         const auto first = static_cast<std::uint32_t>(place.trigger[1]);
         const auto count = static_cast<std::uint32_t>(place.trigger[2]);
@@ -1406,6 +1435,21 @@ __device__ __forceinline__ bool SpeedComparison(
     return more || less;
 }
 
+// The car's distance to triggers against a number: without the stack of a program. False: it is something else.
+__device__ __forceinline__ bool TriggerComparison(
+        const HipSearchConditionInstruction *instructions, std::uint32_t count, const HipCandidatePhysicsState &state,
+        const HipSearchEvaluatorConfiguration *geometry, bool *holds) {
+    if (count != 3u || geometry == nullptr || instructions[0].opcode != HipSearchConditionOpcode::CarTriggerDistance ||
+        instructions[1].opcode != HipSearchConditionOpcode::Constant) return false;
+    const auto comparison = instructions[2].opcode;
+    const bool less = comparison == HipSearchConditionOpcode::Less, atMost = comparison == HipSearchConditionOpcode::LessOrEqual,
+               more = comparison == HipSearchConditionOpcode::Greater, atLeast = comparison == HipSearchConditionOpcode::GreaterOrEqual;
+    if (!less && !atMost && !more && !atLeast) return false;
+    const double than = instructions[1].x, distance = CarTriggerDistanceAtState(*geometry, state, instructions[0].x, than, true);
+    *holds = distance != DBL_MAX && isfinite(distance) && (less ? distance < than : atMost ? distance <= than : more ? distance > than : distance >= than);
+    return true;
+}
+
 __device__ bool EvaluateCondition(
         const HipSearchConditionInstruction *instructions,
         std::uint32_t instructionCount,
@@ -1421,7 +1465,7 @@ __device__ bool EvaluateCondition(
         const experimental::TemporalHistory *history = nullptr) {
 #if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
     bool holds = false;
-    if (SpeedComparison(instructions, instructionCount, state, &holds)) return holds;
+    if (SpeedComparison(instructions, instructionCount, state, &holds) || TriggerComparison(instructions, instructionCount, state, geometry, &holds)) return holds;
 #endif
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,

@@ -1,4 +1,5 @@
 // Generated from src/simulation/backends/cuda/core/cuda_core_scripts.cuh by tools/hipify_backend.py. Do not edit.
+#include "hip/hip_runtime.h"
 // The scripts of a map with any, in the search core (FOREVERVALIDATOR_CORE_SCRIPTED): the present kernel's own code
 // (hip_race_scripts.cuh), called between the ticks. What scripts have in the middle of a tick (a checkpoint that the car takes)
 // is left to the present kernel.

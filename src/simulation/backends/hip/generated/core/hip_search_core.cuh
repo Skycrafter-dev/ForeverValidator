@@ -15,7 +15,11 @@
 #endif
 
 // The wide core: conditions, programs as the target, cars of any kind.
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCorePlainScriptTableKernel
+#define HipCoreSearchKernel HipCorePlainScriptTableSearchKernel
+#define SetHipCoreConstants SetHipCorePlainScriptTableConstants
+#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS)
 #define SimulateSearchCoreKernel SimulateSearchCorePlainScriptKernel
 #define HipCoreSearchKernel HipCorePlainScriptSearchKernel
 #define SetHipCoreConstants SetHipCorePlainScriptConstants
@@ -884,10 +888,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #endif
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
         , a.map
-#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+#endif
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         , a.sizes, a.kindCount
 #if !defined(FOREVERVALIDATOR_CORE_OTHERS)
-        , whole->scripts.looksClosely != 0u
+        , warps != 0u && whole->scripts.looksClosely != 0u   // (a launch without cars comes before the constants, TakeCoreStack: what they point to is not there)
 #endif
 #endif
     };
