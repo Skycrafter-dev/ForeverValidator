@@ -397,9 +397,10 @@ struct HipSearchExecutor::Impl {
     // Lists or table, by what the launches have driven in their time (core/core_way.h): a slot of each slice, and what the batch had driven when the last one was over.
     std::shared_ptr<hip::CoreWay> coreWay;
     PinnedWords coreDriven;
-    struct CoreSlice { bool byTable = false, first = false; };
+    struct CoreSlice { bool byTable = false, first = false, making = false; };
     std::array<CoreSlice, SlicedLaunch::kSlots> coreSlices{};
     std::uint32_t coreDrivenBefore = 0u;
+    bool coreTableStuck = false;   // (CoreOtherWay)
     // Which way is expected to win (RX 9070 XT: the table 1.17 times the lists on a plain Stadium map, 1.55 at its finish, 1.13 for a distance; 0.52 on a very large map).
 #if defined(__HIP_PLATFORM_AMD__)
     static constexpr bool TableLikely = true;
@@ -416,9 +417,38 @@ struct HipSearchExecutor::Impl {
         if (coreWay == nullptr) return;
         const std::uint32_t before = coreSlices[slot].first ? 0u : coreDrivenBefore, now = coreDriven.Get()[slot];
         coreDrivenBefore = now;
-        coreWay->Over(coreSlices[slot].byTable, whole, now > before ? now - before : 0u, milliseconds);
+        coreWay->Over(coreSlices[slot].byTable, whole, now > before ? now - before : 0u, milliseconds, coreSlices[slot].making);
     }
 #endif
+    // What each slice of the core had driven in its batch when it was over, and how many cars it left to the present kernel: a slice with neither got nowhere.
+    // (A kernel that never ends is another matter: nobody can take it back from the card.)
+    PinnedWords coreProgress;
+    std::uint32_t coreDrivenSeen = 0u, coreBlocksSeen = 0u;
+    bool coreStuck = false;
+    bool CoreMoved(std::uint32_t slot) {
+        const std::uint32_t now = coreProgress.Get()[slot];
+        bool moved = std::exchange(coreDrivenSeen, now) != now || coreProgress.Get()[SlicedLaunch::kSlots + slot] != 0u;
+#if FOREVERVALIDATOR_CORE_MAP
+        if (const CoreMap *const map = coreMap.Get()) { const std::uint32_t made = map->Blocks() + map->Empty(); moved = std::exchange(coreBlocksSeen, made) != made || moved; }   // (or blocks were made that they wait for)
+#endif
+        return moved;
+    }
+    // Nearly all launches are such that no car got any further in them, whatever the reason is: the lists instead of the map's table, for the rest of the session. And if that
+    // does not help (or there was no table) the present kernel drives the batch from its beginning, and all that come (ExecuteFilled). The results are the same by every way.
+    bool CoreOtherWay() {
+        const bool says = std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr;
+#if FOREVERVALIDATOR_CORE_MAP
+        if (coreMap.Get() != nullptr && !coreTableStuck) {
+            if (says) std::fprintf(stderr, "search core: STUCK by the map's table, no car got any further in %u launches and more: by the lists from here on\n", SlicedLaunch::MostIdle);
+            coreTableStuck = true;
+            if (coreWay != nullptr) coreWay->Without();
+            return true;
+        }
+#endif
+        if (says) std::fprintf(stderr, "search core: STUCK by the lists, no car got any further in %u launches and more: the present kernel drives from here on\n", SlicedLaunch::MostIdle);
+        coreStuck = true;
+        return false;
+    }
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
     DeviceAllocation<HipSizedCar> coreSizes;       // (with scripts that change its size)
@@ -715,6 +745,7 @@ struct HipSearchExecutor::Impl {
             coreTriedAt = std::chrono::steady_clock::now();
             return refuse("memory");
         }
+        if (!coreProgress.Allocate(2u * SlicedLaunch::kSlots)) return refuse("memory");
         usesCore = true;
         coreLater.reset();
         ShareScratch();
@@ -1246,6 +1277,10 @@ struct HipSearchExecutor::Impl {
         }
         static_cast<void>(hipGetLastError());
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: its stack (%s)\n", hipGetErrorString(error));
+        return LeaveCore();
+    }
+    // The session goes on without the core. (False: the card has no memory for that.)
+    bool LeaveCore() {
         usesCore = false;
         coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreSizes.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
         ShareScratchAlone();
@@ -2312,7 +2347,7 @@ struct HipSearchExecutor::Impl {
         if (coreWay != nullptr && !resumed) coreWay->Begin();
         // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
         coreLaunches = resumed ? coreLaunches + 1u : 0u;
-        const bool wantsTable = coreMap.Get() != nullptr && (coreWay != nullptr ? coreWay->Next() : coreLaunches % 16u != 15u);
+        const bool wantsTable = coreMap.Get() != nullptr && !coreTableStuck && (coreWay != nullptr ? coreWay->Next() : coreLaunches % 16u != 15u);
         if (wantsTable) {
             PrepareCoreMap(a.map);
             slices.KernelBegins();
@@ -2468,12 +2503,15 @@ struct HipSearchExecutor::Impl {
             error = LaunchRuntimeKernelImpl(byTable ? CoreTableKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
                                             std::index_sequence_for<CoreArguments>{}, byTable ? 0u : CoreSharedBytes(blockWarps));
         }
+        const std::uint32_t progressSlot = static_cast<std::uint32_t>(running - sliceRunning.Get());
+        if (error == hipSuccess) error = hipMemcpyAsync(coreProgress.Get() + progressSlot, a.whys + CoreDrove, sizeof(std::uint32_t), hipMemcpyDeviceToHost);
+        if (error == hipSuccess) error = hipMemcpyAsync(coreProgress.Get() + SlicedLaunch::kSlots + progressSlot, a.cold, sizeof(std::uint32_t), hipMemcpyDeviceToHost);
         if (error != hipSuccess) return error;
 #if FOREVERVALIDATOR_CORE_MAP
         if (byTable) coreMap.Get()->Ask();
         if (coreWay != nullptr) {
             const std::uint32_t slot = static_cast<std::uint32_t>(running - sliceRunning.Get());
-            coreSlices[slot] = {byTable, !resumed};
+            coreSlices[slot] = {byTable, !resumed, byTable && coreMap.Get()->Making()};
             error = hipMemcpyAsync(coreDriven.Get() + slot, a.whys + CoreDrove, sizeof(std::uint32_t), hipMemcpyDeviceToHost);
             if (error != hipSuccess) return error;
         }
@@ -2987,6 +3025,20 @@ struct HipSearchExecutor::Impl {
             HipSearchBatchExecution result = Execute(
                     firstCandidateId, candidateCount, baseline, cancellationRequested, slotCount, 0u, true);
             result.aroundWallsReruns = reruns;
+#if FOREVERVALIDATOR_SEARCH_CORE
+            if (std::exchange(coreStuck, false)) {   // (nothing of it has been looked at yet: the best is the one of before)
+                hipDeviceSynchronize();
+#if FOREVERVALIDATOR_CORE_MAP
+                coreMap.Give(true);
+#endif
+                ReleaseSnapshots();
+                snapshotsTried = false;
+                if (LeaveCore()) { UpdateResidentBytes(); continue; }
+                result.status = HipSearchStatus::CapacityExceeded;
+                result.diagnostic = "HIP search device allocation failed: the search without its core needs more memory";
+                return result;
+            }
+#endif
             if (result.status == HipSearchStatus::ScriptMemoryExceeded) {
                 scriptMemoryWords = std::min(
                         scriptMemoryWords * 2u,
@@ -3298,7 +3350,12 @@ struct HipSearchExecutor::Impl {
         double simulationMostScale = 4.0;
 #if FOREVERVALIDATOR_SEARCH_CORE
         // (all of the core's blocks run at once; one that ends early had nothing left to do)
-        if (byCore && pooled) simulationMostScale = 1.0;
+        if (byCore && pooled) {
+            simulationMostScale = 1.0;
+            coreDrivenSeen = 0u;
+            simulationSlices.moved = [this](std::uint32_t slot) { return CoreMoved(slot); };
+            simulationSlices.otherWay = [this]() { return CoreOtherWay(); };
+        }
 #endif
 #if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
         if (byCore && pooled) {
@@ -3317,11 +3374,11 @@ struct HipSearchExecutor::Impl {
                           sliceRunningHost.Get(), launchSimulation,
                           cancelRequested, simulationMostScale)
                 : launchSimulation(false, SliceLimits{}, nullptr);
-        if (simulationLaunch != hipSuccess) {
+        if (simulationLaunch != hipSuccess || simulationSlices.Stuck()) {
             result.status = HipSearchStatus::DeviceFailure;
             result.diagnostic = HipFailure(
                     "running HIP simulation kernel",
-                    simulationLaunch);
+                    simulationLaunch != hipSuccess ? simulationLaunch : hipErrorUnknown);
             return result;
         }
         hipEventRecord(simulationFinished.Get());

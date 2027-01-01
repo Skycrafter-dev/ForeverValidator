@@ -232,6 +232,7 @@ struct MapFillPlan {
     std::uint32_t bins[3]{}; std::vector<std::uint32_t> binFirst, binned, large;
     static constexpr std::uint32_t Bin = 4u;   // blocks
     std::vector<float> lows, highs;   // of the pieces, grown, in blocks from the origin
+    std::vector<float> leasts, mosts;   // the same, but no farther from a triangle's own box than a shape can touch it from (TableMaker::BoxReach): which blocks a piece is for
     bool good = false;
     // region: TableMaker::Prepare.
     void Prepare(const void *packed, const Built &near, const Car &car, const double *region) {
@@ -240,11 +241,12 @@ struct MapFillPlan {
         MapTable &t = maker.table;
         reach = {float(maker.wheelReach) * 1.0000002f, float(maker.bodyAll) * 1.0000002f, float(maker.bodyAside) * 1.0000002f, float(maker.slack) + 1.0e-6f};
         for (int a = 0; a < 3; ++a) bins[a] = (t.size[a] + Bin - 1u) / Bin;
-        std::vector<TableMaker::Placed> kept; kept.reserve(maker.pieces.size()); pieces.reserve(maker.pieces.size()); lows.reserve(3u * maker.pieces.size()); highs.reserve(3u * maker.pieces.size());
+        std::vector<TableMaker::Placed> kept; kept.reserve(maker.pieces.size()); pieces.reserve(maker.pieces.size()); lows.reserve(3u * maker.pieces.size()); highs.reserve(3u * maker.pieces.size()); leasts.reserve(3u * maker.pieces.size()); mosts.reserve(3u * maker.pieces.size());
         for (const TableMaker::Placed &p : maker.pieces) {
             const double r = std::max(maker.bodyAll, maker.wheelReach) + std::max(p.box[0], p.box[1]) + maker.slack + 0.01;   // (a piece with no sure plane may ask for more room with a wheel)
             const double l[3] = {p.low.x - r, p.low.y - r, p.low.z - r}, h[3] = {p.high.x + r, p.high.y + r, p.high.z + r}; bool out = false; float lo[3], hi[3];
-            for (int a = 0; a < 3; ++a) { lo[a] = float((l[a] - t.origin[a]) / BlockSize - 1.0e-3); hi[a] = float((h[a] - t.origin[a]) / BlockSize + 1.0e-3); out = out || hi[a] < 0.0f || lo[a] > float(t.size[a]); }
+            const double far = maker.BoxReach(), least[3] = {p.boxLow.x - far, p.boxLow.y - far, p.boxLow.z - far}, most[3] = {p.boxHigh.x + far, p.boxHigh.y + far, p.boxHigh.z + far}; float from[3], to[3];
+            for (int a = 0; a < 3; ++a) { lo[a] = float((l[a] - t.origin[a]) / BlockSize - 1.0e-3); hi[a] = float((h[a] - t.origin[a]) / BlockSize + 1.0e-3); from[a] = std::max(lo[a], float((least[a] - t.origin[a]) / BlockSize - 1.0e-3)); to[a] = std::min(hi[a], float((most[a] - t.origin[a]) / BlockSize + 1.0e-3)); out = out || to[a] < 0.0f || from[a] > float(t.size[a]); }
             if (out) continue;
             FillPiece f{}; const double c0[3] = {p.corner[0].x, p.corner[0].y, p.corner[0].z};
             for (int a = 0; a < 3; ++a) f.anchor[a] = std::int32_t(std::floor((c0[a] - t.origin[a]) / BlockSize));
@@ -254,7 +256,7 @@ struct MapFillPlan {
             f.offset = float(offset); extent = std::max(extent, std::fabs(offset));
             f.normal[0] = float(p.normal.x); f.normal[1] = float(p.normal.y); f.normal[2] = float(p.normal.z);
             for (int k = 0; k < 2; ++k) { f.room[k] = float(p.room[k]) * 1.0000002f; f.box[k] = float(p.box[k]) * 1.0000002f; } f.extent = float(extent); f.kind = (p.two ? 1u : 0u) | (p.known ? 2u : 0u);
-            pieces.push_back(f); lows.insert(lows.end(), lo, lo + 3); highs.insert(highs.end(), hi, hi + 3);
+            pieces.push_back(f); lows.insert(lows.end(), lo, lo + 3); highs.insert(highs.end(), hi, hi + 3); leasts.insert(leasts.end(), from, from + 3); mosts.insert(mosts.end(), to, to + 3);
             kept.push_back(p);
         }
         maker.pieces.swap(kept); maker.flat.clear(); maker.named.clear();
@@ -267,7 +269,7 @@ struct MapFillPlan {
             if (pass == 1) { std::uint32_t sum = 0u; binFirst.resize(count.size()); for (std::size_t i = 0; i < count.size(); ++i) { binFirst[i] = sum; sum += count[i]; } binned.resize(sum); std::fill(count.begin(), count.end(), 0u); }
             for (std::uint32_t i = 0u; i < pieces.size(); ++i) {
                 std::uint32_t a[3], b[3]; double n = 1.0;
-                for (int k = 0; k < 3; ++k) { a[k] = std::uint32_t(std::max(0.0f, lows[3u * i + k])) / Bin; b[k] = std::min(bins[k] - 1u, std::uint32_t(std::max(0.0f, highs[3u * i + k])) / Bin); n *= double(b[k]) - a[k] + 1.0; }
+                for (int k = 0; k < 3; ++k) { a[k] = std::uint32_t(std::max(0.0f, leasts[3u * i + k])) / Bin; b[k] = std::min(bins[k] - 1u, std::uint32_t(std::max(0.0f, mosts[3u * i + k])) / Bin); n *= double(b[k]) - a[k] + 1.0; }
                 if (n > 4096.0) { if (pass == 0) large.push_back(i); continue; }
                 for (std::uint32_t z = a[2]; z <= b[2]; ++z) for (std::uint32_t y = a[1]; y <= b[1]; ++y) for (std::uint32_t x = a[0]; x <= b[0]; ++x) { const std::size_t bin = x + bins[0] * (y + std::size_t(bins[1]) * z); if (pass == 1) binned[binFirst[bin] + count[bin]] = i; ++count[bin]; }
             }
@@ -301,7 +303,7 @@ struct MapFillPlan {
         const auto &size = maker.table.size; std::vector<bool> reached(std::size_t(size[0]) * size[1] * size[2], false);
         for (std::size_t i = 0u; i < pieces.size(); ++i) {
             std::int64_t a[3], b[3];
-            for (int k = 0; k < 3; ++k) { a[k] = std::max<std::int64_t>(0, std::int64_t(std::ceil(lows[3u * i + k])) - 1); b[k] = std::min<std::int64_t>(std::int64_t(size[k]) - 1, std::int64_t(std::floor(highs[3u * i + k]))); }
+            for (int k = 0; k < 3; ++k) { a[k] = std::max<std::int64_t>(0, std::int64_t(std::ceil(leasts[3u * i + k])) - 1); b[k] = std::min<std::int64_t>(std::int64_t(size[k]) - 1, std::int64_t(std::floor(mosts[3u * i + k]))); }
             for (std::int64_t z = a[2]; z <= b[2]; ++z) for (std::int64_t y = a[1]; y <= b[1]; ++y) for (std::int64_t x = a[0]; x <= b[0]; ++x) reached[std::size_t(x) + size[0] * (std::size_t(y) + std::size_t(size[1]) * std::size_t(z))] = true;
         }
         return reached;
@@ -309,7 +311,7 @@ struct MapFillPlan {
     // The pieces that reach a block, in their own order.
     void Candidates(std::uint32_t at, std::vector<std::uint32_t> &to) const {
         std::int32_t p[3]; Place(at, p); const std::size_t bin = p[0] / Bin + bins[0] * (p[1] / Bin + std::size_t(bins[1]) * (p[2] / Bin)); const std::size_t from = to.size();
-        const auto take = [&](std::uint32_t i) { for (int a = 0; a < 3; ++a) if (highs[3u * i + a] < float(p[a]) || lows[3u * i + a] > float(p[a] + 1)) return; to.push_back(i); };
+        const auto take = [&](std::uint32_t i) { for (int a = 0; a < 3; ++a) if (mosts[3u * i + a] < float(p[a]) || leasts[3u * i + a] > float(p[a] + 1)) return; to.push_back(i); };
         for (std::uint32_t k = binFirst[bin]; k < binFirst[bin + 1u]; ++k) take(binned[k]);
         for (const std::uint32_t i : large) take(i);
         if (!large.empty()) std::sort(to.begin() + from, to.end());
