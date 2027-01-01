@@ -2,7 +2,7 @@
 // the judge on the graphics card reads it, bit for bit: in a custom target, in
 // a condition, and in the readings of a new best: against the values in the
 // processor's car after the same drive.
-// <replays folder> [cuda|hip ...] [part=1/13]
+// <replays folder> [cuda|hip ...] [part=1/17]
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -42,7 +42,7 @@ struct Case {
     std::uint32_t fromMs;
     std::uint32_t untilMs;
     bool stunts;
-    int share = 0;   // (0: all of it; 1 to 5: a part of it, where all of it takes a card a minute)
+    int share = 0;   // (0: all of it; 1 to 7: a part of it, where all of it takes a card a minute)
 };
 
 constexpr Case Cases[] = {
@@ -55,11 +55,15 @@ constexpr Case Cases[] = {
         {"upside down, 3", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 3},
         {"upside down, 4", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 4},
         {"upside down, 5", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 5},
+        {"upside down, 6", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 6},
+        {"upside down, 7", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 7},
         {"finish, 1", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 1},
         {"finish, 2", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 2},
         {"finish, 3", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 3},
         {"finish, 4", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 4},
         {"finish, 5", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 5},
+        {"finish, 6", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 6},
+        {"finish, 7", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 7},
 };
 
 struct Engine {
@@ -370,8 +374,9 @@ public:
                 OnOneTick(operations, id, together);
             }
         }
-        if (mine(3)) Rules(values);
-        if (mine(2)) Rules(operations);
+        if (mine(3)) Rules(values, 0u, 3u);
+        if (mine(6)) Rules(values, 3u, SIZE_MAX);
+        if (mine(7)) Rules(operations, 0u, SIZE_MAX);
         if (mine(4)) Readings(false);
         if (mine(5)) Readings(true);
         std::cout << (failed_ == 0u ? "ok     " : "FAILED ") << engine_.name << ", " << one_.name << ": "
@@ -477,13 +482,14 @@ private:
     }
 
     // As conditions that every tick with a value meets, sixteen windows to a
-    // search: a value read as something else ends the attempt.
-    void Rules(const std::vector<Line> &lines) {
+    // search: a value read as something else ends the attempt. Only the searches
+    // from one number up to another.
+    void Rules(const std::vector<Line> &lines, std::size_t from, std::size_t to) {
         std::vector<Line> usable;
         for (const Line &line : lines)
             if (line.program.front().opcode != Op::FirstTick && line.name != "entry time" && line.name != "entry speed" &&
                 line.name != "distance to a box") usable.push_back(line);
-        for (std::size_t first = 0u; first < usable.size(); first += 16u) {
+        for (std::size_t first = from * 16u; first < usable.size() && first / 16u < to; first += 16u) {
             PhysicsSandboxCudaConditionProgram condition;
             for (std::size_t i = first; i < std::min(first + 16u, usable.size()); ++i) {
                 Program program = usable[i].program;
