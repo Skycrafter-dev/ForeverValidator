@@ -54,6 +54,18 @@ int main() {
     }
     { CoreWay way; const Run run = Drive(way, {1000.0, 0.0}, 2000, 6, false, false); Expect(run.way == "lists" && run.byTable == 0.0, "no table to be had"); }
     { CoreWay way; const Run run = Drive(way, {1000.0, 2000.0}, 5000, 1); Expect(run.way == "lists", "batches of one launch say nothing"); }
+    {   // over crowded ground: by the table at once, and it is left all the same where it is slower
+        CoreWay way, slower, known;
+        Expect(way.IsNew() && !way.IsNew(), "the ground is looked at once");
+        way.Crowded();
+        const Run run = Drive(way, {100.0, 1000.0}, 20, 100);
+        Expect(run.way == "table" && run.byLists < 0.04 * run.milliseconds, "crowded ground is the table's from the first launch on");
+        slower.Crowded();
+        Expect(Drive(slower, {1000.0, 500.0}, 30, 100).way == "lists", "and not where that is slower");
+        Drive(known, {1000.0, 200.0}, 500, 9);
+        known.Crowded();
+        Expect(!known.WantsTable(), "nor where a trial has said so");
+    }
     {   // a table whose launches stand still
         CoreWay way(0.0);
         bool byTable = false;
