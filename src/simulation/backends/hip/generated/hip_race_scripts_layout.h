@@ -59,6 +59,7 @@ struct HipPackedRaceScripts {
     std::uint32_t changesBlocks = 0u;
     // RaceScriptPlan::looksClosely
     std::uint32_t looksClosely = 0u;
+    std::uint32_t frameReads = 0u;  // scripts::CarFrameReads
     scripts::ScriptFacts facts{};
 
     // Of ScriptImage.

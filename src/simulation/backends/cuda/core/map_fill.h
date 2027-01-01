@@ -8,8 +8,16 @@
 #define __device__
 #endif
 namespace nearlist {
-constexpr std::uint32_t MostCandidates = 4096u;   // pieces that reach a block; one with more goes by the lists everywhere
+constexpr std::uint32_t MostCandidates = 65536u;  // pieces that reach a block; one with more goes by the lists everywhere
+constexpr std::uint32_t FewCandidates = 1024u;    // one with more is a crowded block: MapFillPlan::Crowd
+constexpr std::uint32_t MostOfCell = 4096u;       // and for a coarse cell of such a block, of those that a wheel in it may reach
 constexpr std::uint32_t CoarseCells = BodyCells, FinePerCoarse = WheelCells / BodyCells;
+// A crowded block's cells with so many names or more go by how near their middle is to the nearest of those pieces, in parts of a wheel's reach. A wheel stands about 0.9 of it above its ground:
+// farther off than Aloft a cell is split. Most of such cells lie nearer, in the ground or a little above it, and no wheel's middle comes there: their lists would be nine tenths of all names. Nearer than Sunk
+// they have none (TooMany: a car that is there all the same asks the map's other lists).
+constexpr std::uint32_t SplitLeast = 13u;
+constexpr float Aloft = 0.5f, Sunk = 0.27f;
+constexpr std::uint32_t EightWords = 24u;         // of an eight as the host sends it: its names, its boxes
 struct alignas(16) FillPiece {
     float corner[2][3][3];   // of its triangles, as far out as the exact test may see them (TableMaker::Placed::reached), from the anchor block's corner
     std::int32_t anchor[3];  // in blocks, from the table's origin
@@ -18,7 +26,7 @@ struct alignas(16) FillPiece {
     std::uint32_t unused;
 };
 static_assert(sizeof(FillPiece) == 128u);
-struct FillWanted { std::uint32_t at, first, count, number; };   // a block: its place in the index, its candidates, its number among the blocks (one that no piece reaches is EmptyBlock)
+struct FillWanted { std::uint32_t at, first, count, number; };   // a block: its place in the index, its candidates (of a crowded one, what Crowd says), its number among the blocks (one that no piece reaches is EmptyBlock)
 constexpr std::uint32_t EmptyBlock = 2u, RimBlock = 3u, FirstBlock = 4u;   // (0, 1 and the rim, of whose places none is ever made: every cell says TooMany)
 struct FillReach { float wheel, body, aside, slack; };   // (aside: TableMaker::NearTo)
 
@@ -205,7 +213,7 @@ struct MapFillPlan {
         for (int a = 0; a < 3; ++a) bins[a] = (t.size[a] + Bin - 1u) / Bin;
         std::vector<TableMaker::Placed> kept; kept.reserve(maker.pieces.size()); pieces.reserve(maker.pieces.size()); lows.reserve(3u * maker.pieces.size()); highs.reserve(3u * maker.pieces.size());
         for (const TableMaker::Placed &p : maker.pieces) {
-            const double r = std::max(maker.bodyAll, maker.wheelReach) + p.box[1] + maker.slack + 0.01;
+            const double r = std::max(maker.bodyAll, maker.wheelReach) + std::max(p.box[0], p.box[1]) + maker.slack + 0.01;   // (a piece with no sure plane may ask for more room with a wheel)
             const double l[3] = {p.low.x - r, p.low.y - r, p.low.z - r}, h[3] = {p.high.x + r, p.high.y + r, p.high.z + r}; bool out = false; float lo[3], hi[3];
             for (int a = 0; a < 3; ++a) { lo[a] = float((l[a] - t.origin[a]) / BlockSize - 1.0e-3); hi[a] = float((h[a] - t.origin[a]) / BlockSize + 1.0e-3); out = out || hi[a] < 0.0f || lo[a] > float(t.size[a]); }
             if (out) continue;
@@ -277,6 +285,64 @@ struct MapFillPlan {
         for (const std::uint32_t i : large) take(i);
         if (!large.empty()) std::sort(to.begin() + from, to.end());
     }
+    // Of a crowded block (its: what Candidates says), to the end of 'to': where each of its coarse cells' names begin and where the last ones end, counted from here, and how many eights there are (CoarseCells + 2 words); those names, the pieces that a wheel whose center is in
+    // the cell may reach; then the eights of a tree of all pieces, the top one first.
+    // The tree is the body's: in such a block thousands of pieces are within its reach, and nearly all of them far from its box. An eight holds pieces or eights, and these are named by KidBit | their number.
+    void Crowd(std::uint32_t at, const std::vector<std::uint32_t> &its, std::vector<std::uint32_t> &to) const {
+        constexpr std::uint32_t Side = 1u << BodyBits;
+        std::int32_t p[3]; Place(at, p); const std::size_t from = to.size(); to.resize(from + CoarseCells + 2u, 0u);
+        const double most = std::max(maker.bodyAll, maker.wheelReach);
+        const float less = float((most - maker.wheelReach) / BlockSize) - 1.0e-3f;   // (lows, highs: with the body's reach)
+        const auto cells = [&](std::uint32_t i, const auto &each) {
+            std::int32_t a[3], b[3];
+            for (int k = 0; k < 3; ++k) { a[k] = std::max(0, std::int32_t(std::floor((lows[3u * i + k] + less - float(p[k])) * float(Side)))); b[k] = std::min(std::int32_t(Side) - 1, std::int32_t(std::floor((highs[3u * i + k] - less - float(p[k])) * float(Side)))); }
+            for (std::int32_t z = a[2]; z <= b[2]; ++z) for (std::int32_t y = a[1]; y <= b[1]; ++y) for (std::int32_t x = a[0]; x <= b[0]; ++x) each(std::size_t(x) + Side * (std::size_t(y) + Side * std::size_t(z)));
+        };
+        std::uint32_t count[CoarseCells] = {}, next[CoarseCells];
+        for (const std::uint32_t i : its) cells(i, [&](std::size_t c) { ++count[c]; });
+        std::uint32_t sum = CoarseCells + 2u; for (std::uint32_t c = 0u; c < CoarseCells; ++c) { to[from + c] = next[c] = sum; sum += count[c]; }
+        to[from + CoarseCells] = sum; to.resize(from + sum);
+        for (const std::uint32_t i : its) cells(i, [&](std::size_t c) { to[from + next[c]++] = i; });
+        // (a piece's box: no less than BoxOf has it)
+        struct Leaf { std::uint32_t piece; std::uint32_t low[3], high[3]; };
+        std::vector<Leaf> leaves; leaves.reserve(its.size());
+        for (const std::uint32_t i : its) {
+            Leaf l{i, {}, {}};
+            for (int k = 0; k < 3; ++k) {
+                const float low = (lows[3u * i + k] - float(p[k])) * BlockSize + float(most) + BoxAside, high = (highs[3u * i + k] - float(p[k])) * BlockSize - float(most) + BoxAside;
+                l.low[k] = std::uint32_t(FillClamp(std::floor(low * StepsAMeter) - 1.0f, 0.0f, 511.0f)); l.high[k] = std::uint32_t(FillClamp(std::ceil(high * StepsAMeter) + 1.0f, 0.0f, 511.0f));
+            }
+            leaves.push_back(l);
+        }
+        const std::size_t eights = to.size();
+        Eight(leaves, 0u, leaves.size(), to, eights);
+        to[from + CoarseCells + 1u] = static_cast<std::uint32_t>((to.size() - eights) / EightWords);
+    }
+private:
+    // An eight of these, and all that are below it.
+    template <class Leaf> static std::uint32_t Eight(std::vector<Leaf> &leaves, std::size_t from, std::size_t end, std::vector<std::uint32_t> &to, std::size_t eights) {
+        std::size_t each = 1u; while (each * 8u < end - from) each *= 8u;   // (full ones, but for the last)
+        std::pair<std::size_t, std::size_t> parts[8] = {{from, end}}; std::uint32_t count = 1u;
+        for (std::uint32_t k = 0u; k < count;) {
+            const auto [a, b] = parts[k]; if (b - a <= each) { ++k; continue; }
+            std::uint32_t low[3] = {~0u, ~0u, ~0u}, high[3] = {}; for (std::size_t i = a; i < b; ++i) for (int e = 0; e < 3; ++e) { const std::uint32_t twice = leaves[i].low[e] + leaves[i].high[e]; low[e] = std::min(low[e], twice); high[e] = std::max(high[e], twice); }
+            int axis = 0; for (int e = 1; e < 3; ++e) if (high[e] - low[e] > high[axis] - low[axis]) axis = e;
+            const std::size_t middle = a + ((b - a + each - 1u) / each + 1u) / 2u * each;   // (at least one of each, and the second has some left)
+            std::nth_element(leaves.begin() + a, leaves.begin() + middle, leaves.begin() + b, [axis](const Leaf &l, const Leaf &r) { const std::uint32_t m = l.low[axis] + l.high[axis], n = r.low[axis] + r.high[axis]; return m != n ? m < n : l.piece < r.piece; });
+            parts[k] = {a, middle}; parts[count++] = {middle, b};
+        }
+        const std::size_t at = to.size(); to.resize(at + EightWords);
+        for (std::uint32_t k = 0u; k < 8u; ++k) {
+            std::uint32_t name = NoPiece, low[3] = {511u, 511u, 511u}, high[3] = {};   // (no box meets that one)
+            if (k < count) {
+                for (std::size_t i = parts[k].first; i < parts[k].second; ++i) for (int e = 0; e < 3; ++e) { low[e] = std::min(low[e], leaves[i].low[e]); high[e] = std::max(high[e], leaves[i].high[e]); }
+                name = each == 1u ? leaves[parts[k].first].piece : KidBit | Eight(leaves, parts[k].first, parts[k].second, to, eights);
+            }
+            to[at + k] = name; to[at + 8u + 2u * k] = low[0] | low[1] << 10u | low[2] << 20u; to[at + 9u + 2u * k] = high[0] | high[1] << 10u | high[2] << 20u | BoxHigh;
+        }
+        return static_cast<std::uint32_t>((at - eights) / EightWords);
+    }
+public:
 };
 // (the test's way, on the host) The pieces of a cell's list.
 inline bool FillReaches(const FillLocal &t, const FillVec &low, const FillVec &high, float reach, float aside, int body) { for (int half = 0; half < ((t.kind & 1u) != 0u ? 2 : 1); ++half) if (FillNear(t, half, low, high, reach, aside, body)) return true; return false; }
@@ -287,6 +353,12 @@ inline void FillListOf(const MapFillPlan &plan, const std::vector<std::uint32_t>
         const FillLocal t = FillLocalOf(plan.pieces[i], block);
         if (body ? FillReaches(t, cl, ch, plan.reach.body, plan.reach.aside, 1) : FillReaches(t, cl, ch, plan.reach.wheel, 0.0f, 0) && FillReaches(t, l, h, plan.reach.wheel, 0.0f, 0)) list.push_back(i);
     }
+}
+// The square of how far a piece is from a point.
+__host__ __device__ inline float FillFar(const FillLocal &t, const FillVec &from) {
+    float far = 1.0e30f;
+    for (int half = 0; half < ((t.kind & 1u) != 0u ? 2 : 1); ++half) { const FillVec by = FillClosest(from, t.corner[half][0], t.corner[half][1], t.corner[half][2]) - from; far = FillLeast(far, FillDot(by, by)); }
+    return far;
 }
 // (the test's way, on the host) The planes of a cell of the body's, over its list.
 inline FillFloor FillFloorOf(const MapFillPlan &plan, const std::vector<std::uint32_t> &list, const std::int32_t (&block)[3], std::uint32_t cell) {

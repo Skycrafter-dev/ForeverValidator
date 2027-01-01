@@ -18,9 +18,11 @@
 namespace forevervalidator::simulation {
 
 hipError_t LaunchMapFill(const nearlist::FillArguments &a) {
-    const auto names = &nearlist::FillNamesOf<nearlist::FewCandidates, 1u>, crowded = &nearlist::FillNamesOf<nearlist::MostCandidates, nearlist::CrowdedParts>;
-    if (a.crowded < a.blocks) names<<<a.blocks, nearlist::FillThreads>>>(a);
-    if (a.crowded != 0u) crowded<<<a.blocks * nearlist::CrowdedParts, nearlist::FillThreads>>>(a);
+    if (a.crowded < a.blocks) nearlist::FillNames<<<a.blocks, nearlist::FillThreads>>>(a);
+    if (a.crowded != 0u) {
+        nearlist::FillCrowdedNames<<<a.blocks * nearlist::CoarseCells, nearlist::FillThreads>>>(a);
+        nearlist::FillTrees<<<a.blocks, nearlist::FillThreads>>>(a);
+    }
     nearlist::FillLists<<<(a.slotMask + 64u) / 64u, 64u>>>(a);
     nearlist::FillCells<<<a.blocks, nearlist::FillThreads>>>(a);
     return hipGetLastError();
@@ -38,9 +40,8 @@ bool CarOrderMayRun() {
 #undef K
 }
 bool MapFillMayRun() {
-    const auto names = &nearlist::FillNamesOf<nearlist::FewCandidates, 1u>, crowded = &nearlist::FillNamesOf<nearlist::MostCandidates, nearlist::CrowdedParts>;
 #define K(kernel) {"map table", reinterpret_cast<const void *>(kernel)}
-    return hip_scratch::Safe({K(names), K(crowded), K(&nearlist::FillLists), K(&nearlist::FillCells), K(&nearlist::FillForget)}, nullptr);
+    return hip_scratch::Safe({K(&nearlist::FillNames), K(&nearlist::FillCrowdedNames), K(&nearlist::FillTrees), K(&nearlist::FillLists), K(&nearlist::FillCells), K(&nearlist::FillForget)}, nullptr);
 #undef K
 }
 #else

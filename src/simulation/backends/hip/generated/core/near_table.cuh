@@ -159,6 +159,19 @@ struct TableSearch : Search {
             if (h < 4u) cells.wheel[h & 3u] = word; else cells.body = word;
             most = word > most ? word : most; missing |= (block[h] <= 1u ? 1u : 0u) << h;
         }
+        if (most >= Split << 24u) {   // (seldom: a cell of a crowded block that is split)
+            most = cells.body;
+            for (std::uint32_t h = 0u; h < 4u; ++h) {
+                std::uint32_t word = cells.wheel[h];
+                if (word >> 24u == Split) {
+                    const float cx = car.hot.x[h], cy = wheelY[h], cz = car.hot.z[h];
+                    const auto half = [&](float x, float y, float z, float at, float origin) { return static_cast<std::uint32_t>(fmaxf((fmaf(cz, z, fmaf(cy, y, fmaf(cx, x, at))) - origin) * (static_cast<float>(1u << WheelBits) / BlockSize), 0.0f) * 2.0f) & 1u; };
+                    word = m.lists[4u * (word & 0xffffffu) + (half(r.basisX.x, r.basisY.x, r.basisZ.x, t.x, m.origin[0]) | half(r.basisX.y, r.basisY.y, r.basisZ.y, t.y, m.origin[1]) << 1u | half(r.basisX.z, r.basisY.z, r.basisZ.z, t.z, m.origin[2]) << 2u)];
+                    cells.wheel[h] = word;
+                }
+                most = word > most ? word : most;
+            }
+        }
         cells.waits = turn && missing != 0u;
         if (cells.waits) for (std::uint32_t h = 0u; h < 5u; ++h) if ((missing >> h & 1u) != 0u) {   // (seldom)
             if (atomicCAS(m.bricks + place[h], 0u, 1u) == 0u) {
@@ -217,6 +230,7 @@ struct TableSearch : Search {
         };
         struct Eight { uint4 two[4], names[2]; };
         struct Plane { float4 plane, rest; };
+        std::uint32_t *const kidsAt = back->stack[0]; std::uint32_t kids = 0u;   // (eights that the tree of a crowded block has below those of the pool)
         std::uint32_t eight = 0u, allEights = 0u, piece = 0u, allPieces = 0u, sift = 0u, allSifted = 0u, tests = 0u, doneEights = 0u, donePieces = 0u, doneSifted = 0u;
         bool more4 = true;
         const std::uint32_t me = 1u << lane;
@@ -265,9 +279,16 @@ struct TableSearch : Search {
                     if (eight >= allEights) {
                         std::uint32_t slot;
                         eight = allEights = 0u;
+                        if (kids != 0u) {   // (the last ones first, and no more than what is below them has room for)
+                            const std::uint32_t left = (2u * StackItems - kids) / 8u, fits = left < MostEights ? left : MostEights;
+                            allEights = kids < fits ? kids : fits; kids -= allEights;
+                            for (std::uint32_t k = lane; k < allEights; k += 32u) eights[k] = kidsAt[kids + k];
+                            if (allEights == 0u) { room = false; kids = 0u; }
+                        } else {
                         const std::uint32_t mine = share(bodyLeft, allEights, MostEights, slot);
                         for (std::uint32_t k = 0u; k < mine; ++k) eights[slot + k] = body + k | lane << 27u;
                         body += mine; bodyLeft -= mine;
+                        }
                         SyncWarp();
                     }
                     // 1. The body: eight pieces of its cell's list, whichever car's: whose boxes meet the body's.
@@ -297,11 +318,16 @@ struct TableSearch : Search {
                     SyncWarp();
                 }
                 // 1b. Such a piece: which of the body's shapes reach its plane.
-                piece = Rounds(piece, allPieces, [&](std::uint32_t i) { return pieces[i]; }, [&](std::uint32_t it) { const float4 *const of = reinterpret_cast<const float4 *>(m.pieces + (it & 0xffffffu)); return Plane{of[0], of[1]}; },
+                piece = Rounds(piece, allPieces, [&](std::uint32_t i) { return pieces[i]; }, [&](std::uint32_t it) { const float4 *const of = reinterpret_cast<const float4 *>(m.pieces + ((it & KidBit) != 0u ? 0u : it & 0xffffffu)); return Plane{of[0], of[1]}; },
                     [&](std::uint32_t from, std::uint32_t it, const Plane &its) {
                         const float4 &p = its.plane;
                         std::uint32_t found = 0u;
-                        if (from + lane < allPieces && (donePieces & me) == 0u) {
+                        const bool mine = from + lane < allPieces && (donePieces & me) == 0u; const std::uint32_t deeper = HipCoreBallot(0xffffffffu, mine && (it & KidBit) != 0u);
+                        if (deeper != 0u) {   // (no piece: an eight)
+                            if ((deeper & me) != 0u) kidsAt[kids + __popc(deeper & before)] = it & ~KidBit;
+                            kids += __popc(deeper); donePieces |= deeper;
+                        }
+                        if (mine && (deeper & me) == 0u) {
                             const std::uint32_t whose = it >> 27u;
                             const float4 *const p4 = b.pose[whose];
                             const float4 r0 = p4[0], r1 = p4[1], r2 = p4[2]; const auto &t = b.place[whose];
@@ -321,7 +347,7 @@ struct TableSearch : Search {
                 }
                 SyncWarp();
             }
-            const bool last = !more4 && piece >= allPieces && eight >= allEights && !HipCoreAny(0xffffffffu, bodyLeft != 0u);
+            const bool last = !more4 && piece >= allPieces && eight >= allEights && kids == 0u && !HipCoreAny(0xffffffffu, bodyLeft != 0u);
             const std::uint32_t now = last ? allSifted : allSifted & ~31u;
             // 2. A shape and a piece. Where the ellipsoid cuts the piece's plane there is an ellipse, and what they touch in is in it: it is in a ball around the ellipse's middle, which has to reach the piece's box and one of its triangles.
             sift = Rounds(sift, now, [&](std::uint32_t i) { return asked[i]; }, [&](std::uint32_t it) { return cd::ReadScene(m.pieces + (it & 0xffffffu)); },
