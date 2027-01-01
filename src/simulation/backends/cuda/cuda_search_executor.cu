@@ -1276,6 +1276,7 @@ struct CudaSearchExecutor::Impl {
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: its stack (%s)\n", cudaGetErrorString(error));
         return LeaveCore();
     }
+#endif
     // The session goes on without the core. (False: the card has no memory for that.)
     bool LeaveCore() {
         usesCore = false;
@@ -1283,7 +1284,6 @@ struct CudaSearchExecutor::Impl {
         ShareScratchAlone();
         return ScratchLanes(configuration.maximumBatchSize) == scratchLanes || ResizeBatchCapacity(configuration.maximumBatchSize, nullptr, true);
     }
-#endif
     // The present kernel's part of the GPU while the core does nearly all: less where it would take more than an eighth of the memory
     // that may be taken (460 MB of a RTX 5060, as much as 100,000 attempts). With blocks that move whole batches may be its own (MoverWay):
     // all of the GPU, or as much as a third of the memory allows.
