@@ -539,6 +539,7 @@ struct CudaSearchExecutor::Impl {
         static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
         return measures;
     }
+    bool finishesApart = false;   // the core leaves the finishes' exact times to the refinement's kernel (its own kernel for them wants 2 KB more of stack)
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -640,8 +641,16 @@ struct CudaSearchExecutor::Impl {
         coreStack = coreKernelMetrics.localBytesPerThread;
         cardThreads = static_cast<std::uint64_t>(properties.multiProcessorCount) * properties.maxThreadsPerMultiProcessor;
         std::size_t unused = 0u, all = 0u;
-        if (cudaGetDevice(&coreDevice) == cudaSuccess && cudaMemGetInfo(&unused, &all) == cudaSuccess &&
-            !GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused)) return refuse("its stack leaves too little memory");
+        if (cudaGetDevice(&coreDevice) == cudaSuccess && cudaMemGetInfo(&unused, &all) == cudaSuccess) {
+            const auto leavesRoom = [&] { return GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused); };
+            finishesApart = coreFinishes && !leavesRoom();
+            if (finishesApart) {
+                coreFinishes = false;
+                if (!LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse("the kernel");
+                coreStack = coreKernelMetrics.localBytesPerThread;
+            }
+            if (!leavesRoom()) return refuse("its stack leaves too little memory");
+        }
 #endif
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes, and no surface turned by what is no rotation: the table's rooms know nothing of these.
@@ -2318,7 +2327,7 @@ struct CudaSearchExecutor::Impl {
         a.candidateBestSamples = candidateBestSamples.Get();
         a.finishCheckpointTicks = finishCheckpointTicks.Get();
         a.finishCheckpointStates = finishCheckpointStates.Get();
-        a.finishRefinements = MeasuresFinishes() ? finishRefinements.Get() : nullptr;
+        a.finishRefinements = MeasuresFinishes() && !finishesApart ? finishRefinements.Get() : nullptr;
         a.finishBests = finishBests.Get();
         a.baselineInputs = baselineInputs.Get();
         a.candidateEvents = candidateEvents.Get();
