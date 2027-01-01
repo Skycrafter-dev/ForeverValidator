@@ -12,6 +12,7 @@
 #include <forevervalidator/validation.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -397,6 +398,22 @@ void CheckGivingUp(PhysicsSandbox box, const Replay &replay,
     }
 }
 
+// Says how long each step of a search took, as soon as it is done.
+class Steps {
+  public:
+    void Done(const std::string &what) {
+        const auto now = std::chrono::steady_clock::now();
+        std::printf("  %s: %.1f s\n", what.c_str(),
+                    std::chrono::duration<double>(now - last).count());
+        std::fflush(stdout);
+        last = now;
+    }
+
+  private:
+    std::chrono::steady_clock::time_point last =
+            std::chrono::steady_clock::now();
+};
+
 // The number of bests compared; throws on the first that differs.
 std::uint32_t Check(const std::string &packs,
                     const std::string &bytes,
@@ -404,6 +421,7 @@ std::uint32_t Check(const std::string &packs,
                     const Engine &engine) {
     const Replay &replay = *piece.replay;
     std::uint32_t compared = 0u, mutations = 0u;
+    Steps steps;
     // (Side by side: a load drives the whole recording, some several times.)
     auto driven = std::async(std::launch::async, [&] {
         return RecordedInputs(packs, bytes, replay);
@@ -419,12 +437,14 @@ std::uint32_t Check(const std::string &packs,
                       replay, recorded);
         // (on one thread of a card the race alone takes over a minute)
     }
+    steps.Done("on the CPU");
     for (const auto &[startTicks, round] : piece.searches) {
         auto box = Load(packs, bytes, replay, engine.backend);
         static_cast<void>(Require(box.ReplaceInputs(recorded)));
         if (startTicks != 0u) {
             static_cast<void>(Require(box.AdvanceTicks(startTicks)));
         }
+        steps.Done("to tick " + std::to_string(startTicks));
         const std::int64_t fromMs =
                 static_cast<std::int64_t>(startTicks) * 10 + 10;
         auto search = Require(CreatePhysicsSandboxCudaSearchSession(
@@ -438,6 +458,8 @@ std::uint32_t Check(const std::string &packs,
                                 : search.RunBatch(
                                           1u + (batch - 1u) * BatchSize,
                                           BatchSize));
+            steps.Done(batch == 0u ? "baseline"
+                                   : "batch " + std::to_string(batch));
             if (!result.bestChanged) continue;
             auto state = Require(cpu.RestoreState(start));
             static_cast<void>(

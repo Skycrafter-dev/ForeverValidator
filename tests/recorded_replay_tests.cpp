@@ -10,9 +10,11 @@
 #include <forevervalidator/validation.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <cstring>
@@ -988,10 +990,10 @@ bool TellsFinishOnCard(const std::string &packs, const std::string &path,
 
 int main(int argc, char **argv) {
     // <replays folder> [maps, or cuda-finish|hip-finish, or
-    // reference|optimized-cpu|sandbox|cuda|hip, and
-    // -1 to -12: a twelfth of the replays, so that no test takes long; the
-    // sandbox in 24 parts, maps in 3]. cuda and hip only when named: they need a
-    // graphics card.
+    // reference|optimized-cpu|sandbox, and -1 to -12: a twelfth of the replays,
+    // so that no test takes long; the sandbox in 24 parts, maps in 3; or
+    // cuda-1/65 to cuda-65/65 and the same for hip: one replay on a graphics
+    // card, where one car alone takes most of a minute for some].
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -1076,6 +1078,22 @@ int main(int argc, char **argv) {
             passed = maps[index]() && passed;
         }
     }
+    // (cuda-3/65: the third; the second number says that all of them have a part.)
+    std::string card;
+    std::size_t cardReplay = 0u;
+    if ((only.rfind("cuda-", 0u) == 0u || only.rfind("hip-", 0u) == 0u) &&
+        only != "cuda-finish" && only != "hip-finish") {
+        const std::size_t dash = only.find('-');
+        std::size_t of = 0u;
+        if (std::sscanf(only.c_str() + dash, "-%zu/%zu", &cardReplay, &of) != 2 ||
+            of != std::size(Replays) || cardReplay == 0u || cardReplay > of) {
+            std::cerr << only << ": a card's parts go from 1/"
+                      << std::size(Replays) << " to " << std::size(Replays)
+                      << '/' << std::size(Replays) << '\n';
+            return 1;
+        }
+        card = only.substr(0u, dash);
+    }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
         const std::string share = "-" + std::to_string(next % 12u + 1u);
@@ -1102,10 +1120,19 @@ int main(int argc, char **argv) {
         for (const auto &[part, backend] :
              {std::pair{"cuda", SimulationBackend::Cuda},
               std::pair{"hip", SimulationBackend::Hip}}) {
-            if (only == part + share && !replay.slowOnCards) {
-                passed = Validates(packs, tracks, replay, bytes, backend) &&
-                         passed;
+            if (card != part || cardReplay != next) continue;
+            if (replay.slowOnCards) {
+                std::cout << "skipped: " << replay.file
+                          << " takes a card too long\n";
+                return passed ? 77 : 1;
             }
+            const auto start = std::chrono::steady_clock::now();
+            passed = Validates(packs, tracks, replay, bytes, backend) && passed;
+            std::cout << part << ' ' << replay.file << ": "
+                      << std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count()
+                      << " s" << std::endl;
         }
         if (only.empty() || only == "sandbox" + sandboxShare) {
             passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
