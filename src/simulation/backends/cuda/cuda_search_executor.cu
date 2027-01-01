@@ -548,7 +548,6 @@ struct CudaSearchExecutor::Impl {
             if (SimulatesStunts()) return refuse("scripts and stunts");
             if (packed.scripts.handlesContacts != 0u) return refuse("scripts that handle contacts");
             if (packed.scripts.changesBlocks != 0u) return refuse("scripts that change blocks");
-            if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
         const bool judged = SimulatesStunts() || ConditionLength() != 0u || programs.conditionWindowCount != 0u ||
@@ -660,13 +659,16 @@ struct CudaSearchExecutor::Impl {
             if (!there) { static_cast<void>(cudaGetLastError()); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); }
         }
         ShareCars();
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) || !coreMovers.Allocate(rows.boxes.size()) ||
+        // (scripts that change the car's size: one for each car that is driven at once, which the card makes: Lane::Size)
+        const bool sized = coreScripted && packed.scripts.shapeCount != 0u;
+        const std::size_t kindCount = sized ? static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep * CoreBlockSize : kinds.size();
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kindCount) || !coreMovers.Allocate(rows.boxes.size()) ||
             (!rows.boxes.empty() && cudaMemcpy(coreMovers.Get(), rows.boxes.data(), coreMovers.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
-            (!kinds.empty() && cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
+            (kindCount != 0u && (sized ? cudaMemset(coreKinds.Get(), 0, coreKinds.Bytes()) : cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice)) != cudaSuccess) ||
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
             coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();

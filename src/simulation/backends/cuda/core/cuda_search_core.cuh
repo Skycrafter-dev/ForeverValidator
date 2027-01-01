@@ -822,6 +822,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         , a.map
 #elif defined(FOREVERVALIDATOR_CORE_MOVES)
         , nearlist::Moved{a.movers, a.movedSurfaces, a.movedPlaces, a.moverCount, a.movedCount, a.moverFirstMs, a.moverStepMs, a.movedPlaces != nullptr ? a.moverRows : 0u, a.moverReach}
+#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        , static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration)->scripts.shapeCount != 0u
 #endif
     };
 
@@ -1349,6 +1351,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         cuda::race::AwaitEvent(state.race, AwaitedEvent(*a.evaluator, state.race.progress.requiredCheckpointCount));
                     }
                     car.Begin(configuration, tick);
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+                    car.Size(memory);
+#endif
 #if defined(FOREVERVALIDATOR_CORE_MOVES)
                     if (car.moves != 0u && a.movedTriggers) {   // (MeetMovingTriggers)
                         const GmVec3 &speed = state.body.current.linearSpeed;

@@ -55,6 +55,7 @@ struct ScriptsAtHand {
 __device__ __noinline__ void OpenScripts(ScriptsAtHand &hand, ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
     run = race_scripts::Open(state, static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), static_cast<const CudaPackedSceneHeader *>(scene), launch.places,
                              launch.words + static_cast<std::uint64_t>(slot) * launch.places.words);
+    run.sized = run.packed->shapeCount != 0u;
     if (launch.places.stackWords <= ScriptsAtHand::StackWords) run.stack = hand.stack;
     hand.there = nullptr;
     if (launch.places.memoryWords <= ScriptsAtHand::MemoryWords) {
@@ -80,9 +81,9 @@ __device__ __noinline__ void TakeBackScripts(ScriptsAtHand &hand, ScriptRun &run
 __device__ __noinline__ void SaveScripts(const ScriptsAtHand &hand) {
     if (hand.there != nullptr) ScriptsAtHand::Copy(hand.there, hand.words);
 }
-// The car's numbers for the physics: what many cars have in common, as long as no script has changed any.
+// The car's numbers for the physics: what many cars have in common, as long as no script has changed any. (Where scripts change its size, always its own: they do it within a tick, too.)
 __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Numbers(const ScriptRun &run) {
-    return run.written == 0u && !run.materialsWritten ? run.first + run.setup : run.car;
+    return run.written == 0u && !run.materialsWritten && !run.sized ? run.first + run.setup : run.car;
 }
 
 // All that a tick does before its physics.

@@ -69,6 +69,7 @@ struct RaceScriptRun {
     std::uint32_t setup = 0xffffffffu;  // that `car` is from
     std::uint32_t written = 0u;         // which numbers scripts wrote in it
     bool materialsWritten = false;
+    bool sized = false;  // (the search core) scripts change the car's size
     // A curve that has more keys than there is room for, or an event that takes
     // too long.
     bool unsupported = false;
