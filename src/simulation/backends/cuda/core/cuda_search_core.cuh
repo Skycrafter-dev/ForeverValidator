@@ -1157,7 +1157,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     bool finishesHere = false;   // ('until' is that tick)
     // (or the core measures that itself: where cars take 20 of its ticks, the refinement waits for a few cars that hardly any others are in step with)
     constexpr bool TimesFinishes = decltype(car)::TimesFinishes;
-    const bool measures = TimesFinishes && takesFinishes && !movers && a.finishRefinements != nullptr;
+    const bool measures = TimesFinishes && takesFinishes && a.finishRefinements != nullptr;
     const auto finishOf = [&]() {
         DeviceSample sample{};
         sample.score = sample.timeMs = static_cast<double>(a.baselineTicks[tickIndex].timeMs);
@@ -1478,11 +1478,13 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         if (a.movedTriggers && between && __any_sync(Everyone, asks)) {
             nearlist::Arrive(near, steps);
             if (car.InMovedTrigger(scene, Constants().car, memory, near, asks)) {
-                car.why = 0u;
-                pauses = 0u;
-                finishesHere = false;
-                leaves();
-                coldFor = 8u;
+                if (car.measures != 0u) takeFinish(); else {   // (that tick is the refinement's then)
+                    car.why = 0u;
+                    pauses = 0u;
+                    finishesHere = false;
+                    leaves();
+                    coldFor = 8u;
+                }
             }
         }
 #endif
@@ -1501,7 +1503,16 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         std::uint32_t leftThere = 0u;
         if constexpr (TimesFinishes) if (gone) { leftThere = car.why >> 8u; car.why &= 255u; }
         const bool measuring = TimesFinishes && car.measures != 0u && car.goes;
-        if (measuring && (gone ? car.why == cuda::core::EventHere : car.left == 0u)) {
+        bool tooFar = false;   // (among moving blocks: did it get farther than was thought?)
+        if constexpr (CoreRich && !CoreScripted) if (movers && car.moves == 0u && car.goes && (gone ? car.why == cuda::core::EventHere : car.left == 0u)) {
+            const GmVec3 &at = state.body.current.position;
+            const float x = at.x - previousPosition.x, y = at.y - previousPosition.y, z = at.z - previousPosition.z;
+            tooFar = !(sqrtf(x * x + y * y + z * z) <= FarthestInTick(previousVelocity, a.tickDurationMs));
+        }
+        if (tooFar) {
+            if (measuring) takeFinish(); else leavesMovers();
+            gone = !measuring;
+        } else if (measuring && (gone ? car.why == cuda::core::EventHere : car.left == 0u)) {
             const FinishTry next = MeasureFinish(passed, slot, 0u, 0u, 0.0f, 0.0f, true, gone);
             car.has = true;
             if (next.step > 0.0f) load(true); else if (next.goesOn) takeFinish(); else if (next.found) measured(); else ends(DeviceSample{});
@@ -1517,14 +1528,6 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 flags = (flags & (1u << CoreLeftAt) - 1u) | CoreComes | leftThere << CoreLeftAt;
                 a.finishRefinements[slot] = {};
                 a.finishRefinements[slot].estimate.estimatedNs = until;
-            }
-        }
-        if constexpr (CoreRich && !CoreScripted) if (movers && car.moves == 0u && car.goes && !gone && car.left == 0u) {   // (did it get farther than was thought?)
-            const GmVec3 &at = state.body.current.position;
-            const float x = at.x - previousPosition.x, y = at.y - previousPosition.y, z = at.z - previousPosition.z;
-            if (!(sqrtf(x * x + y * y + z * z) <= FarthestInTick(previousVelocity, a.tickDurationMs))) {
-                leavesMovers();
-                gone = true;
             }
         }
         // A car whose tick is over waits here for those that are within theirs still: judging a tick (a program's instructions, what it reads of the car)
