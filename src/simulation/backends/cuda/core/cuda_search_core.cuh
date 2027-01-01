@@ -25,6 +25,14 @@
 #define SimulateSearchCoreKernel SimulateSearchCoreScriptKernel
 #define CudaCoreSearchKernel CudaCoreScriptSearchKernel
 #define SetCudaCoreConstants SetCudaCoreScriptConstants
+#elif defined(FOREVERVALIDATOR_CORE_OTHERS) && defined(FOREVERVALIDATOR_CORE_JUDGED) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCoreJudgedCarsTableKernel
+#define CudaCoreSearchKernel CudaCoreJudgedCarsTableSearchKernel
+#define SetCudaCoreConstants SetCudaCoreJudgedCarsTableConstants
+#elif defined(FOREVERVALIDATOR_CORE_OTHERS) && defined(FOREVERVALIDATOR_CORE_JUDGED)
+#define SimulateSearchCoreKernel SimulateSearchCoreJudgedCarsKernel
+#define CudaCoreSearchKernel CudaCoreJudgedCarsSearchKernel
+#define SetCudaCoreConstants SetCudaCoreJudgedCarsConstants
 #elif defined(FOREVERVALIDATOR_CORE_CLIPS) && defined(FOREVERVALIDATOR_CORE_TABLE)
 #define SimulateSearchCoreKernel SimulateSearchCoreClipsTableKernel
 #define CudaCoreSearchKernel CudaCoreClipsTableSearchKernel
@@ -84,14 +92,14 @@ constexpr bool CoreRich = true;
 #else
 constexpr bool CoreRich = false;
 #endif
-// Conditions and programs: the wide core, and the plain one once more with nothing but them.
+// Conditions and programs: the wide core, and the plain one and that for other cars once more with nothing but them.
 #if defined(FOREVERVALIDATOR_CORE_JUDGED)
 constexpr bool CoreJudges = true;
 #else
 constexpr bool CoreJudges = CoreRich;
 #endif
 // Stunts, which are judged as well.
-constexpr bool CoreStunts = CoreRich || (CoreJudges && !CoreWide);
+constexpr bool CoreStunts = CoreJudges;
 // (... and once more without conditions, programs and stunts: race clips on a plain search)
 #if defined(FOREVERVALIDATOR_CORE_CLIPS)
 constexpr bool CoreClips = true;
@@ -1024,7 +1032,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     // A program that asks for the least distance to triggers and nothing else: of ticks that come nearer and nearer each is the best so far, and only the
     // last one of them counts. So it is remembered with what floats say of it, and measured when that no longer tells which tick is nearer.
-    const bool nearestLater = CoreJudges && !CoreWide && kind == CudaSearchEvaluatorKind::Scripted && a.evaluator->scriptedObjectiveCount == 1u && a.temporalWords == nullptr &&
+    const bool nearestLater = CoreJudges && !CoreRich && kind == CudaSearchEvaluatorKind::Scripted && a.evaluator->scriptedObjectiveCount == 1u && a.temporalWords == nullptr &&
             a.evaluator->scriptedObjectives[0].kind == 0u && a.evaluator->scriptedObjectives[0].instructionCount == 1u &&
             a.evaluator->scriptedInstructions[a.evaluator->scriptedObjectives[0].firstInstruction].opcode == CudaSearchConditionOpcode::CarTriggerDistance;
     // (a distance of 0, or the very number that is asked for: nothing is better)
@@ -1055,7 +1063,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
     };
     const auto settleNearest = [&]() {
-        if constexpr (CoreJudges && !CoreWide) {
+        if constexpr (CoreJudges && !CoreRich) {
             if (!nearest.there) return;
             nearest.there = false;
             judged.body.current.position = nearest.position;
@@ -1066,7 +1074,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
     };
     const auto looksNearest = [&](std::int64_t timeMs) {
-        if constexpr (CoreJudges && !CoreWide) {
+        if constexpr (CoreJudges && !CoreRich) {
             const double best = localBest.valid ? -localBest.objectiveScores[0] : DBL_MAX;
             const double matters = nearest.there && static_cast<double>(nearest.most) < best ? static_cast<double>(nearest.most) : best;
             TriggerBounds now;

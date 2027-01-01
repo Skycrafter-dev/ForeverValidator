@@ -533,8 +533,8 @@ struct CudaSearchExecutor::Impl {
     bool coreHasClips = false;
     bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, corePlainScripts = false, coreJudged = false, coreFinishes = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
     std::uint32_t coreReads = ReadsAll;
-    const void *CoreKernel() const { return corePlainScripts ? CudaCorePlainScriptSearchKernel() : coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : coreFinishes ? CudaCoreFinishSearchKernel() : CudaCoreSearchKernel(); }
-    const void *CoreTableKernel() const { return corePlainScripts ? CudaCorePlainScriptTableSearchKernel() : coreClips ? CudaCoreClipsTableSearchKernel() : coreRich ? CudaCoreWideTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : coreFinishes ? CudaCoreFinishTableSearchKernel() : coreJudged ? CudaCoreJudgedTableSearchKernel() : CudaCoreTableSearchKernel(); }
+    const void *CoreKernel() const { return corePlainScripts ? CudaCorePlainScriptSearchKernel() : coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? (coreWide ? CudaCoreJudgedCarsSearchKernel() : CudaCoreJudgedSearchKernel()) : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : coreFinishes ? CudaCoreFinishSearchKernel() : CudaCoreSearchKernel(); }
+    const void *CoreTableKernel() const { return corePlainScripts ? CudaCorePlainScriptTableSearchKernel() : coreClips ? CudaCoreClipsTableSearchKernel() : coreJudged ? (coreWide ? CudaCoreJudgedCarsTableSearchKernel() : CudaCoreJudgedTableSearchKernel()) : coreRich ? CudaCoreWideTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : coreFinishes ? CudaCoreFinishTableSearchKernel() : CudaCoreTableSearchKernel(); }
     static bool MeasuresFinishes() {
         static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
         return measures;
@@ -580,7 +580,10 @@ struct CudaSearchExecutor::Impl {
         // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read what it does not write back of the tick before.)
         coreJudged = coreRich && !coreScripted && !clips && !movers && packed.blockClock == CudaBlockClock::Still && eightOrderedEllipsoids && gearedDrive && !made->skewed && kept <= CoreConstants::Room &&
                 PreviousValuesStay(programs.previousValues, programs.previousValueCount) && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && CudaCoreJudgedSearchKernel() != nullptr;
+        // (and for any other car, which goes with whole records: there programs may read anything)
+        const bool others = !coreJudged && judged && !coreScripted && !clips && !movers && packed.blockClock == CudaBlockClock::Still && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && CudaCoreJudgedCarsSearchKernel() != nullptr;
         if (coreJudged) coreRich = coreWide = false;
+        if (others) { coreJudged = coreWide = true; coreRich = false; }
         // (the clips' end of a tick reads how the tick found the car)
         coreReads = coreScripted || !PreviousValuesStay(programs.previousValues, programs.previousValueCount) ? ReadsAll :
                 ReadsOfPrograms() | (clips || movers || packed.blockClock != CudaBlockClock::Still ? ReadsBefore : 0u);
@@ -649,7 +652,7 @@ struct CudaSearchExecutor::Impl {
         const bool tabled = properties.major >= 8 && (!coreScripted || (corePlainScripts && packed.scripts.shapeCount == 0u)) && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
-        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", corePlainScripts ? "plain scripts, " : "", coreWide ? "wide" : coreJudged ? "plain judged" : coreFinishes ? "plain finish" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, handling %u, %s forces, table %d\n", corePlainScripts ? "plain scripts, " : "", coreWide ? (coreJudged ? "wide judged" : "wide") : coreJudged ? "plain judged" : coreFinishes ? "plain finish" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), static_cast<unsigned>(packed.tuning.handlingModel), coreConstants->drive.covered != 0u ? "the core's own" : "the general way's", tabled ? 1 : 0);
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const nearlist::MoverRows rows = nearlist::RowsOfMovers(scene.data(), built, configuration.branchState.raceClips.blockClockMs, configuration.tickDurationMs, movers ? static_cast<std::uint32_t>(configuration.baselineTicks.size()) + 1u : 0u);
@@ -701,7 +704,7 @@ struct CudaSearchExecutor::Impl {
         coreMapSource.reset(new CoreMapSource{made, key});
         if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
         coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u) | (coreJudged ? 16u : 0u) | (coreScripted ? 32u : 0u), key.scene[0], key.scene[1], key.car,
-                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely || coreFinishes || coreJudged || (coreRich && coreConstants->car.plain >> 8u == 0u));   // (a RTX 5060 at a finish of Stadium: 1.54 by the table)
+                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely || coreFinishes || (coreJudged && !coreWide) || ((coreRich || coreJudged) && coreConstants->car.plain >> 8u == 0u));   // (a RTX 5060 at a finish of Stadium: 1.54 by the table)
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -2399,15 +2402,15 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (corePlainScripts ? 14 : coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : corePlainScripts ? 13 : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
+            const std::pair<int, int> here(device, byTable ? (corePlainScripts ? 14 : coreClips ? 7 : coreJudged ? (coreWide ? 15 : 11) : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : 5) : corePlainScripts ? 13 : coreScripted ? 2 : coreClips ? 4 : coreJudged ? (coreWide ? 16 : 8) : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = byTable ? (corePlainScripts ? SetCudaCorePlainScriptTableConstants : coreClips ? SetCudaCoreClipsTableConstants : coreRich ? SetCudaCoreWideTableConstants : coreWide ? SetCudaCoreCarsTableConstants : coreFinishes ? SetCudaCoreFinishTableConstants : coreJudged ? SetCudaCoreJudgedTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
+                error = byTable ? (corePlainScripts ? SetCudaCorePlainScriptTableConstants : coreClips ? SetCudaCoreClipsTableConstants : coreJudged ? (coreWide ? SetCudaCoreJudgedCarsTableConstants : SetCudaCoreJudgedTableConstants) : coreRich ? SetCudaCoreWideTableConstants : coreWide ? SetCudaCoreCarsTableConstants : coreFinishes ? SetCudaCoreFinishTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         corePlainScripts ? SetCudaCorePlainScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
-                        coreJudged ? SetCudaCoreJudgedConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreJudged ? (coreWide ? SetCudaCoreJudgedCarsConstants : SetCudaCoreJudgedConstants)(coreConstants.get(), sizeof(CoreConstants)) :
                         coreRich ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreWide ? SetCudaCoreCarsConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreFinishes ? SetCudaCoreFinishConstants(coreConstants.get(), sizeof(CoreConstants))
