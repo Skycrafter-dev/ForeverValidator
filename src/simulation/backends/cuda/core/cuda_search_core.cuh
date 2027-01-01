@@ -902,7 +902,15 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
-    const auto late = [&]() { return a.limits.time != 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time); };
+    // The time is up when another tick as long as the last one would end behind it: on a few maps a warp's tick takes some milliseconds.
+    std::uint32_t lookedAt = static_cast<std::uint32_t>(started), lastTook = 0u;
+    const auto late = [&](bool ticked) {
+        if (a.limits.time == 0u) return false;
+        const std::uint64_t now = SliceTimer();
+        if (ticked) lastTook = static_cast<std::uint32_t>(now) - lookedAt;
+        lookedAt = static_cast<std::uint32_t>(now);
+        return static_cast<bool>(__any_sync(Everyone, now - started + lastTook >= a.limits.time));
+    };
     std::uint32_t warp = warps, idle = 0u, again = 0u;   // again: the warp had a turn in this round already
     std::uint32_t barren = 0u;   // turns, one after the other, in which all cars waited for blocks
     for (;;) {
@@ -1375,7 +1383,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
         [[maybe_unused]] bool asks = false;   // (a tick begins near a trigger that moves)
         const bool between = !__any_sync(Everyone, car.has && car.left != 0u) || static_cast<std::uint32_t>(__popc(__ballot_sync(Everyone, car.has && car.left == 0u))) >= a.beginsAt;
-        if (between && ticks != 0u) car.stops = car.stops || late();   // (a turn makes one tick at the least: a launch whose time is up before the first one would be repeated for ever)
+        if (between && ticks != 0u) car.stops = late(true) || car.stops;   // (a turn makes one tick at the least: a launch whose time is up before the first one would be repeated for ever)
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
@@ -1766,7 +1774,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     }
     if constexpr (CoreByTable) barren = __any_sync(Everyone, drove != 0u) ? 0u : barren + 1u;
     if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
-    over = a.limits.ticks != 0u && late();
+    over = a.limits.ticks != 0u && late(false);
     }
     // (what the launches before this one left to do in the same round of turns counts too)
     if (nearlist::WarpLane() == 0u && (*reinterpret_cast<volatile std::uint32_t *>(a.goesOn) != 0u || *reinterpret_cast<volatile std::uint32_t *>(a.cold) != 0u ||
