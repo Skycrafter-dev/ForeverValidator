@@ -1061,6 +1061,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool nearestLater = CoreJudges && !CoreRich && kind == CudaSearchEvaluatorKind::Scripted && a.evaluator->scriptedObjectiveCount == 1u && a.temporalWords == nullptr &&
             a.evaluator->scriptedObjectives[0].kind == 0u && a.evaluator->scriptedObjectives[0].instructionCount == 1u &&
             a.evaluator->scriptedInstructions[a.evaluator->scriptedObjectives[0].firstInstruction].opcode == CudaSearchConditionOpcode::CarTriggerDistance;
+    // (An attempt that comes no nearer than the best one before this batch does not count: most ticks are farther away than that, and the first look says so.)
+    const double nearEnough = nearestLater && a.betterOnly && incumbent.valid ? -incumbent.objectiveScores[0] * 1.000001 + 1.0e-6 : DBL_MAX;
     // (a distance of 0, or the very number that is asked for: nothing is better)
     const bool bounded = CoreJudges && kind == CudaSearchEvaluatorKind::Scripted && windowCount == 0u && a.evaluator->scriptedObjectiveCount == 1u &&
             (nearestLater || a.evaluator->scriptedObjectives[0].kind == 2u);
@@ -1073,6 +1075,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         std::int64_t timeMs;
     } nearest;
     nearest.there = false;
+    // The square of how far the nearest box was from the car's place at the last look that found the whole car far away from it, and that place: until the car has come
+    // so much nearer nobody looks again. (0: not known)
+    float away = 0.0f;
+    GmVec3 awayFrom{};
     // The program's lines for one tick of the car as 'judged' has it.
     const auto scores = [&](std::int64_t timeMs, std::uint32_t evaluationTick, std::int64_t stuntPoints, const experimental::TemporalHistory *history) {
         const bool hadWinner = localBest.valid;
@@ -1101,10 +1107,17 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     const auto looksNearest = [&](std::int64_t timeMs) {
         if constexpr (CoreJudges && !CoreRich) {
-            const double best = localBest.valid ? -localBest.objectiveScores[0] : DBL_MAX;
+            const double best = localBest.valid ? fmin(-localBest.objectiveScores[0], nearEnough) : nearEnough;
             const double matters = nearest.there && static_cast<double>(nearest.most) < best ? static_cast<double>(nearest.most) : best;
+            const GmVec3 &at = judged.body.current.position;
+            if (away > 0.0f) {
+                const float x = at.x - awayFrom.x, y = at.y - awayFrom.y, z = at.z - awayFrom.z, reach = ReachWithWheels(*a.evaluator, judged);
+                if (reach >= 0.0f && IsFarFromCar(away, reach + sqrtf(x * x + y * y + z * z) * 1.00001f, RoughlyAtMost(matters))) return;
+            }
             TriggerBounds now;
             CarTriggerDistanceAtState(*a.evaluator, judged, a.evaluator->scriptedInstructions[a.evaluator->scriptedObjectives[0].firstInstruction].x, matters, false, &now);
+            away = now.square;
+            awayFrom = at;
             if (now.known && static_cast<double>(now.least) >= matters) return;   // (no nearer, for sure)
             if (nearest.there && !(now.known && now.most < nearest.least)) settleNearest();
             if (!now.known || !(now.most < FLT_MAX)) { nearest.there = false; scores(timeMs, evaluationIndex, -1, nullptr); return; }
@@ -1273,6 +1286,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #endif
         later.kept.there = later.here.there = false;
         nearest.there = false;
+        away = 0.0f;
         {
             CudaSearchInputEvent event{}; std::uint32_t index = 0u, bits = 0u;
             MoveCoreRest<false>(its, lines, inputCursor, event, controlState, localBest, velocityHold, index, bits);
