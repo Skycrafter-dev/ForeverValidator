@@ -118,12 +118,13 @@ __host__ __device__ __forceinline__ bool PreviousValuesStay(const CudaSearchCond
     return true;
 }
 
-// What the programs of a search read of the car after a tick, besides its place, its speed, its turn as a quaternion and its race: CopyJudged copies that alone.
+// What the programs of a search read of the car after a tick, besides its race: CopyJudged copies that alone.
 enum CoreReads : std::uint32_t {
     ReadsTurned = 1u,   // its turn as a matrix, and how fast it turns
     ReadsVehicle = 2u,  // the vehicle's parts
     ReadsBefore = 4u,   // how it was before the tick
-    ReadsAll = 7u
+    ReadsPlace = 8u,    // its place, its speed and its turn as a quaternion (any program may; only stunt points do without)
+    ReadsAll = 15u
 };
 inline std::uint32_t ReadsOf(const CudaSearchConditionInstruction &instruction) {
     using Op = CudaSearchConditionOpcode;

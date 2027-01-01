@@ -1091,6 +1091,7 @@ struct CudaSearchExecutor::Impl {
         const auto kind = evaluator.kind;
         if ((kind != CudaSearchEvaluatorKind::Scripted && kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point && kind != CudaSearchEvaluatorKind::Pose)) return ReadsAll;
         std::uint32_t reads = SimulatesStunts() ? static_cast<std::uint32_t>(ReadsBefore) : 0u;   // (EndTickWithStunts)
+        if (kind != CudaSearchEvaluatorKind::StuntPoints || ConditionLength() != 0u || evaluator.conditionWindowCount != 0u || TemporalWords() != 0u) reads |= ReadsPlace;
         for (const auto &instruction : evaluator.scriptedInstructions) reads |= ReadsOf(instruction);
         if (configuration.condition) for (const auto &instruction : configuration.condition->instructions) reads |= ReadsOf(instruction);
         return reads;
