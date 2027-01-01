@@ -733,6 +733,20 @@ endif()
 if(FOREVERVALIDATOR_BUILD_TESTS)
     enable_testing()
 
+    if(FOREVERVALIDATOR_ENABLE_HIP)
+        # Several tests read headers from inside the library that hold HIP's
+        # own types.
+        target_include_directories(forevervalidator_core INTERFACE
+            "$<BUILD_INTERFACE:${FOREVERVALIDATOR_HIP_INCLUDE_DIR}>")
+        if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
+            target_compile_definitions(forevervalidator_core INTERFACE
+                "$<BUILD_INTERFACE:$<$<COMPILE_LANGUAGE:CXX>:__HIP_PLATFORM_NVIDIA__=1>>")
+        else()
+            target_compile_definitions(forevervalidator_core INTERFACE
+                "$<BUILD_INTERFACE:$<$<COMPILE_LANGUAGE:CXX>:__HIP_PLATFORM_AMD__=1>>")
+        endif()
+    endif()
+
     add_executable(forevervalidator-custom-volume-tests tests/cuda_custom_volume_tests.cpp)
     target_include_directories(forevervalidator-custom-volume-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
