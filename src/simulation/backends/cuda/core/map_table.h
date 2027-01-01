@@ -69,8 +69,9 @@ struct TableMaker {
         t.boxLow = {low[0], low[1], low[2]}; t.boxHigh = {high[0], high[1], high[2]};
         if (!turned || !(low[0] <= high[0] && low[1] <= high[1] && low[2] <= high[2])) { t.boxLow = {-1e30, -1e30, -1e30}; t.boxHigh = {1e30, 1e30, 1e30}; }
     }
-    // How far from a cell's point a shape's box goes, along any mesh's axes: its center's way from there and the diagonal of a box as wide as the shape is at its widest.
-    double BoxReach() const { return bodyAside + 1.7331 * std::fmax(wheelReach, std::fmax(wide[0], wide[1])) + slack + 0.01; }
+    // How far from a cell's point the box of a shape goes, in any direction: its center's way from there, and the diagonal of its box along the mesh's axes. That one is made of the radii turned into them, each side no
+    // longer than the radii's own diagonal, 1.7321 times the widest: so at most 3 times that from its middle to a corner.
+    double BoxReach() const { return bodyAside + 3.001 * std::fmax(wheelReach, std::fmax(wide[0], wide[1])) + slack + 0.01; }
     void Prepare(const void *packed, const Built &near, const Car &car, const double *region = nullptr) {
         const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(static_cast<const char *>(packed) + h.surfacePlaces.offset);
         const auto *all = reinterpret_cast<const Piece *>(near.nodes.data());
