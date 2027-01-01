@@ -1,4 +1,4 @@
-// The plain core once more, with conditions and programs as the target (cuda_search_core.cuh: CoreJudges): Stadium's car on a map without race clips, stunts
+// The plain core once more, with conditions and programs as the target (cuda_search_core.cuh: CoreJudges): Stadium's car on a map without race clips
 // and scripts. The wide core does the same for all others, but carries what they need through every tick.
 #define FOREVERVALIDATOR_CORE_JUDGED 1
 #define nearlist nearlist_judged   // (names of its own: what is inline here is not what it is in the other files)
