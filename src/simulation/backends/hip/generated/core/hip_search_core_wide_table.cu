@@ -3,5 +3,6 @@
 #define FOREVERVALIDATOR_CORE_WIDE 1
 #define FOREVERVALIDATOR_CORE_TABLE 1
 #define FOREVERVALIDATOR_CORE_STEP 1
+#define FOREVERVALIDATOR_CORE_MOVES 1   // (it knows blocks that move: they are in no table)
 #define nearlist nearlist_wide_table   // (names of its own: what is inline here is not what it is in the other files)
 #include "simulation/backends/hip/generated/core/hip_search_core.cu"
