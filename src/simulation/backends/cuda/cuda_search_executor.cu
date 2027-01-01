@@ -530,6 +530,16 @@ struct CudaSearchExecutor::Impl {
                 coreKernelMetrics.activeBlocksPerMultiprocessor * multiprocessorCount));
     }
     std::uint32_t CoreTableBlocks(std::uint32_t blocks) const { return std::min(blocks, std::max(1u, coreTableMetrics.activeBlocksPerMultiprocessor * multiprocessorCount)); }
+    // How many of the warps that the card has room for a launch takes, in hundredths. With stunts a car touches so much more memory in a tick
+    // that all of them wait for it: on a RTX 5060 stunt points are fastest with five eighths (+27 %, +15 % and +2 % on three maps).
+    std::uint32_t CoreWarpShare() const {
+        static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_WARPS");   // (to measure)
+        if (said != nullptr) return std::min(100u, std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10))));
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (SimulatesStunts()) return 63u;
+#endif
+        return 100u;
+    }
     // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of (ShareCars).
     std::uint32_t coreCars = FOREVERVALIDATOR_CORE_CARS;
     std::uint32_t CoreLanes(std::size_t candidates) const {
@@ -2426,7 +2436,8 @@ struct CudaSearchExecutor::Impl {
         const bool byTable = false;
 #endif
         const std::uint32_t blockWarps = byTable ? 1u : coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
-        const std::uint32_t blocks = byTable ? CoreTableBlocks(a.lanes / CoreBlockSize) : blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
+        const std::uint32_t fit = byTable ? CoreTableBlocks(UINT32_MAX) : blockWarps == coreStep ? CoreBlocks(UINT32_MAX) : CoreBlocks(UINT32_MAX) * coreStep;
+        const std::uint32_t blocks = std::min(std::max(1u, fit * CoreWarpShare() / 100u), a.lanes / CoreBlockSize);
         a.resumeWords = coreRecords.Get();
         a.recordWords = static_cast<std::uint32_t>(CoreRecordWords());
         a.who = coreRecords.Get() + a.lanes * (CoreRecordWords() + 1u);
