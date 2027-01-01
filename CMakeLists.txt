@@ -902,12 +902,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     if(FOREVERVALIDATOR_ENABLE_HIP)
         list(APPEND recorded_gpu_parts hip-finish)
     endif()
-    foreach(share RANGE 1 12)
+    # (one replay each, as many as the test has: another number is an error)
+    foreach(replay RANGE 1 65)
         if(FOREVERVALIDATOR_ENABLE_CUDA)
-            list(APPEND recorded_gpu_parts cuda-${share})
+            list(APPEND recorded_gpu_parts cuda-${replay}/65)
         endif()
         if(FOREVERVALIDATOR_ENABLE_HIP)
-            list(APPEND recorded_gpu_parts hip-${share})
+            list(APPEND recorded_gpu_parts hip-${replay}/65)
         endif()
     endforeach()
     foreach(part reference-1 reference-2 reference-3 reference-4
@@ -924,10 +925,11 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                  sandbox-21 sandbox-22 sandbox-23 sandbox-24
                  maps-1 maps-2 maps-3 invalid
                  ${recorded_gpu_parts})
-        add_test(NAME forevervalidator-recorded-replay-${part}
+        string(REGEX REPLACE "/.*" "" name ${part})
+        add_test(NAME forevervalidator-recorded-replay-${name}
                  COMMAND forevervalidator-recorded-replay-tests
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${part})
-        set_tests_properties(forevervalidator-recorded-replay-${part} PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(forevervalidator-recorded-replay-${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
     add_executable(forevervalidator-script-digest-tests
