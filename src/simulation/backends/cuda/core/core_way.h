@@ -33,6 +33,7 @@ public:
     static constexpr double Patience = 60.0;
 
     // A launch by the table that takes so long (its cars waited for a table that is made anew) ends the trial, or the table's time: the screen would stand still.
+    // Five times that on crowded ground: its blocks are made before a launch by up to four others of some 25 ms each, which count with it, and the lists are slower still.
     static constexpr double TooLong = 100.0;
 
     // Where the table is expected to win: milliseconds of launches before it is made; launches by the table while its blocks are being made, which say
@@ -98,7 +99,7 @@ public:
             trial_ += milliseconds; trialTicks_ += ticks;
             if (!byTable) { listed_ += milliseconds; listedTicks_ += ticks; }
         }
-        if (byTable && milliseconds > TooLong) { gain_ = 0.0; ToLists(); return; }
+        if (byTable && milliseconds > (crowded_ ? 5.0 : 1.0) * TooLong) { gain_ = 0.0; ToLists(); return; }
         if (phase_ == Phase::Trying && likely_ && warm_ < Warm) { warm_ += byTable ? 1u : 0u; return; }
         const std::uint32_t way = byTable ? 1u : 0u;
         ticks_[way] += ticks; milliseconds_[way] += milliseconds; ++launches_[way];

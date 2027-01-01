@@ -73,6 +73,12 @@ int main() {
         for (int i = 0; i < 9 && !byTable; ++i) { way.Begin(); byTable = way.Next(); }
         way.Over(byTable, true, 1000000.0, 446.0);
         Expect(byTable && std::string(way.Name()) == "lists", "a launch that takes too long ends the trial");
+        CoreWay crowded;
+        crowded.Crowded();
+        crowded.Over(true, true, 1000000.0, 130.0);
+        Expect(crowded.WantsTable(), "but not where the blocks are crowded, and take so long to make");
+        crowded.Over(true, true, 1000000.0, 646.0);
+        Expect(!crowded.WantsTable(), "nor for ever there");
     }
     // What the choice costs against the better one of the two fixed ones, in searches of two minutes: batches of 0.4 s and of 10 s, with a table that is
     // cold at first (its first 12 launches are half as fast) and takes a quarter of a second to make.

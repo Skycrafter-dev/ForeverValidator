@@ -202,7 +202,7 @@ private:
     DeviceAllocation<std::uint64_t> others;
     DeviceAllocation<nearlist::FillWanted> wantedNow;
     std::array<Poll, Polls> polls;
-    std::uint32_t nextPoll = 0u, made = nearlist::FirstBlock, empty = 0u, nobody = 0u, usedNow[2] = {};
+    std::uint32_t nextPoll = 0u, made = nearlist::FirstBlock, empty = 0u, crowds = 0u, nobody = 0u, usedNow[2] = {};
     std::vector<bool> there, reached;
     std::vector<GmVec3> run;   // the baseline's places, close to each other
     std::vector<std::uint32_t> rest; std::size_t restAt = 0u;   // blocks round the run that a table made anew in a batch does not have yet (Refill)
@@ -223,7 +223,7 @@ private:
     void Do(cudaError_t now) { if (error == cudaSuccess) error = now; }
 
     void Clear() {
-        made = madeKnown = nearlist::FirstBlock; needed.clear(); empty = 0u; full = again = false; usedNow[0] = 4u; usedNow[1] = 0u; ++cleared; there.assign(Places(), false);
+        made = madeKnown = nearlist::FirstBlock; needed.clear(); empty = crowds = 0u; full = again = false; usedNow[0] = 4u; usedNow[1] = 0u; ++cleared; there.assign(Places(), false);
         std::vector<std::uint32_t> none(Places(), 0u);
         for (std::size_t at = 0u; at < none.size(); ++at) if (reached[at]) { if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock; } else { none[at] = nearlist::EmptyBlock; there[at] = true; ++empty; }   // (no car is to wait for these)
         Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemcpy(used.Get(), usedNow, sizeof usedNow, cudaMemcpyHostToDevice));
@@ -263,9 +263,10 @@ private:
     // The table anew, between two launches of a batch: what the cars at hand asked for first, and of the run's own blocks a part before every
     // launch ('Refill'), because all of them would hold the card for up to 0.3 s. Who comes to one that is not there yet asks for it.
     void Renew(const std::vector<std::uint32_t> &now) {
+        const bool crowded = Crowded();
         Clear();
         pending = now; pendingAt = 0u;
-        rest = RunPlaces(0.0f, 3.0f); restAt = 0u;
+        rest = RunPlaces(0.0f, crowded ? 0.0f : 3.0f); restAt = 0u;
         Answer();
     }
     // What cars asked for: four fillings before a launch, some 28 ms of the card, and the rest before the next ones (thousands of cars that
@@ -280,10 +281,14 @@ private:
         restAt += Fill(rest.data() + restAt, static_cast<std::uint32_t>(rest.size() - restAt), 2u * atOnce);
         if (restAt == rest.size()) { rest.clear(); restAt = 0u; }
     }
+    // Most of the blocks are crowded: one takes the card some 10 ms, and the hundreds beside the run that hardly a car comes to would take it longer than the search takes. Those are made that cars ask for.
+    bool Crowded() const { return 2u * crowds > made - nearlist::FirstBlock; }
     void FillRun() {
+        rest.clear();
         const std::vector<std::uint32_t> places = RunPlaces(0.0f, 0.0f);
         if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
-        rest = RunPlaces(1.0f, 3.0f); restAt = 0u;   // (a part before every launch: the first batch need not wait for them)
+        if (!Crowded()) rest = RunPlaces(1.0f, 3.0f);   // (a part before every launch: the first batch need not wait for them)
+        restAt = 0u;
     }
     std::vector<std::uint32_t> RunPlaces(float from, float to) const {
         std::vector<std::uint32_t> places;
@@ -343,7 +348,7 @@ private:
             } else ++empty;
             there[at] = true;
             now.push_back({at, static_cast<std::uint32_t>(candidates.size()), its, number}); candidates.insert(candidates.end(), own.begin(), own.end());
-            load += crowded ? 8u : 1u; all += crowded ? 8u : 1u;
+            load += crowded ? 8u : 1u; all += crowded ? 8u : 1u; crowds += crowded ? 1u : 0u;
             if (load >= atOnce) launch();
         }
         launch();
@@ -420,7 +425,7 @@ private:
     std::vector<std::array<std::size_t, 2>> needed;
     static constexpr std::size_t MostEntries = std::size_t{1} << 24, MostNames = std::size_t{1} << 26;   // (of the body's lists; of the wheels': a cell's word counts them in fours)
     static constexpr std::size_t Guess[2] = {1024u, 384u};   // entries of the wheels' lists and eights of the body's for a block: four times what they are on the average where they are many
-    static constexpr std::size_t NamesMore = 5u;   // (of a crowded one, and a cell's four: a piece that is given to a coarse cell is in so many lists of its cells and their halves that are written, or fewer)
+    static constexpr std::size_t NamesMore = 8u;   // (of a crowded one, and a cell's four: a piece that is given to a coarse cell is in so many lists of its cells and their halves that are written, or fewer)
     std::array<Upload, 8> uploads;
     std::uint32_t nextUpload = 0u, madeKnown = nearlist::FirstBlock, waits = 0u;   // madeKnown: usedNow is of so many blocks; waits: how many fillings waited for the card
     bool again = false;   // lists had no room: all anew
