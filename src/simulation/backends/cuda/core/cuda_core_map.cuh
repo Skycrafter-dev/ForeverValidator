@@ -119,6 +119,8 @@ public:
     static std::uint32_t Behind() { static const std::uint32_t blocks = static_cast<std::uint32_t>(Said("FOREVERVALIDATOR_CORE_MAP_BEHIND", 1.0e9)); return blocks; }
     // So few attempts left: the lists. The last ones are those that have gone far off, where every few metres a block is missing, and nothing else goes on while they wait.
     static std::uint32_t Least() { static const std::uint32_t attempts = static_cast<std::uint32_t>(Said("FOREVERVALIDATOR_CORE_MAP_LEAST", 2048.0)); return attempts; }
+    // Whether blocks that cars asked for were being made before this launch, or still are.
+    bool Making() const { return answered || !pending.empty(); }
     bool ByLists() { return std::exchange(behind, false); }
     std::uint32_t Waits() const { return waits; }
     static double Rings() { static const double rings = Said("FOREVERVALIDATOR_CORE_MAP_RINGS", 1.0); return rings; }

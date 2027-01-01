@@ -395,7 +395,7 @@ struct CudaSearchExecutor::Impl {
     // Lists or table, by what the launches have driven in their time (core/core_way.h): a slot of each slice, and what the batch had driven when the last one was over.
     std::shared_ptr<cuda::CoreWay> coreWay;
     PinnedWords coreDriven;
-    struct CoreSlice { bool byTable = false, first = false; };
+    struct CoreSlice { bool byTable = false, first = false, making = false; };
     std::array<CoreSlice, SlicedLaunch::kSlots> coreSlices{};
     std::uint32_t coreDrivenBefore = 0u;
     // Which way is expected to win (RX 9070 XT: the table 1.17 times the lists on a plain Stadium map, 1.55 at its finish, 1.13 for a distance; 0.52 on a very large map).
@@ -414,7 +414,7 @@ struct CudaSearchExecutor::Impl {
         if (coreWay == nullptr) return;
         const std::uint32_t before = coreSlices[slot].first ? 0u : coreDrivenBefore, now = coreDriven.Get()[slot];
         coreDrivenBefore = now;
-        coreWay->Over(coreSlices[slot].byTable, whole, now > before ? now - before : 0u, milliseconds);
+        coreWay->Over(coreSlices[slot].byTable, whole, now > before ? now - before : 0u, milliseconds, coreSlices[slot].making);
     }
 #endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
@@ -2470,7 +2470,7 @@ struct CudaSearchExecutor::Impl {
         if (byTable) coreMap.Get()->Ask();
         if (coreWay != nullptr) {
             const std::uint32_t slot = static_cast<std::uint32_t>(running - sliceRunning.Get());
-            coreSlices[slot] = {byTable, !resumed};
+            coreSlices[slot] = {byTable, !resumed, byTable && coreMap.Get()->Making()};
             error = cudaMemcpyAsync(coreDriven.Get() + slot, a.whys + CoreDrove, sizeof(std::uint32_t), cudaMemcpyDeviceToHost);
             if (error != cudaSuccess) return error;
         }

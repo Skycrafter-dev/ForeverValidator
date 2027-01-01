@@ -241,7 +241,8 @@ struct MapFillPlan {
         std::vector<TableMaker::Placed> kept; kept.reserve(maker.pieces.size()); pieces.reserve(maker.pieces.size()); lows.reserve(3u * maker.pieces.size()); highs.reserve(3u * maker.pieces.size());
         for (const TableMaker::Placed &p : maker.pieces) {
             const double r = std::max(maker.bodyAll, maker.wheelReach) + std::max(p.box[0], p.box[1]) + maker.slack + 0.01;   // (a piece with no sure plane may ask for more room with a wheel)
-            const double l[3] = {p.low.x - r, p.low.y - r, p.low.z - r}, h[3] = {p.high.x + r, p.high.y + r, p.high.z + r}; bool out = false; float lo[3], hi[3];
+            const double far = maker.BoxReach(), l[3] = {std::max(p.low.x - r, p.boxLow.x - far), std::max(p.low.y - r, p.boxLow.y - far), std::max(p.low.z - r, p.boxLow.z - far)},
+                         h[3] = {std::min(p.high.x + r, p.boxHigh.x + far), std::min(p.high.y + r, p.boxHigh.y + far), std::min(p.high.z + r, p.boxHigh.z + far)}; bool out = false; float lo[3], hi[3];
             for (int a = 0; a < 3; ++a) { lo[a] = float((l[a] - t.origin[a]) / BlockSize - 1.0e-3); hi[a] = float((h[a] - t.origin[a]) / BlockSize + 1.0e-3); out = out || hi[a] < 0.0f || lo[a] > float(t.size[a]); }
             if (out) continue;
             FillPiece f{}; const double c0[3] = {p.corner[0].x, p.corner[0].y, p.corner[0].z};

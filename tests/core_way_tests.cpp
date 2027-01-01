@@ -66,6 +66,29 @@ int main() {
         known.Crowded();
         Expect(!known.WantsTable(), "nor where a trial has said so");
     }
+    {   // ground so crowded that the table refuses it: only the lists' launches move the cars
+        CoreWay way;
+        way.Crowded();
+        const Run run = Drive(way, {1000.0, 0.0}, 10, 100);
+        Expect(run.way == "lists" && run.byTable < 1400.0 && way.Gain() > 0.0, "a table by which no car gets on is left soon");
+        CoreWay patient;
+        patient.Crowded();
+        for (int i = 0; i < 200; ++i) { const bool byTable = patient.Next(); patient.Over(byTable, !byTable, byTable ? 0.0 : 20000.0, byTable ? 2.0 : 20.0, byTable); }
+        Expect(patient.WantsTable(), "but not while the blocks are made that they wait for");
+        CoreWay slow;
+        slow.Crowded();
+        const double rates[] = {100.0, 400.0, 800.0, 1600.0, 3000.0};   // (each of a round, more or less)
+        for (const double rate : rates) Drive(slow, {1000.0, rate}, 1, 33);
+        Expect(slow.WantsTable(), "nor while it gets faster from round to round");
+    }
+    {   // the same search with another number of cars knows it
+        const CoreWay::Key small{{1u, 2u, 3u, 4u, 5u, 1024u}}, large{{1u, 2u, 3u, 4u, 5u, 2048u}}, other{{1u, 2u, 3u, 4u, 6u, 1024u}};
+        const std::shared_ptr<CoreWay> way = CoreWay::Of(small);
+        Expect(way->IsNew(), "nobody has looked yet");
+        way->Crowded();
+        Drive(*way, {1000.0, 0.0}, 10, 100);
+        Expect(!CoreWay::Of(large)->IsNew() && CoreWay::Of(other)->IsNew(), "where the table was no better its ground is not looked at again");
+    }
     {   // a table whose launches stand still
         CoreWay way(0.0);
         bool byTable = false;
