@@ -309,13 +309,13 @@ struct Lane {
     float split = 0.0f, remaining = 0.0f;
 
     // A car's tick begins: the car alone.
-    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick) {
+    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick, [[maybe_unused]] bool prepared = false) {   // (prepared: RespawnAtBegin has done it)
         auto &body = state.body;
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
         triggers.BeginTick();
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        if (!state.firstStep) transition::PrepareStep(state, tick, Own(configuration), kept.bodyConstants);
+        if (!prepared && !state.firstStep) transition::PrepareStep(state, tick, Own(configuration), kept.bodyConstants);
 #endif
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
