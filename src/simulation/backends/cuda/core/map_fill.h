@@ -195,14 +195,14 @@ struct MapAround {
     }
 };
 
-// How much of a run goes over crowded ground: where more than so many triangles have a box that comes within 'round' metres of the car's place. (A few ms: every place goes down the trees, and no farther than that many.)
+// How much of a run goes over crowded ground: where more than so many triangles have a box that comes within 'round' metres of the car's place. (A few ms: no more than 4,096 places go down the trees, and no farther than that many.)
 inline double CrowdedShare(const void *packed, const Built &near, const std::vector<GmVec3> &path, std::uint32_t many, float round) {
     if (!near.good || near.root == NoNode || path.empty()) return 0.0;
     const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(static_cast<const char *>(packed) + h.surfacePlaces.offset);
     struct There { std::uint32_t node; bool world; GmVec3 at; };   // (under a surface: in its own axes)
-    std::size_t crowded = 0u; std::vector<There> todo;
-    for (const GmVec3 &place : path) {
-        std::uint32_t count = 0u; todo.assign(1u, There{near.root, true, place});
+    const std::size_t step = (path.size() - 1u) / 4096u + 1u; std::size_t crowded = 0u, seen = 0u; std::vector<There> todo;
+    for (std::size_t p = 0u; p < path.size(); p += step, ++seen) {
+        std::uint32_t count = 0u; todo.assign(1u, There{near.root, true, path[p]});
         while (!todo.empty() && count <= many) {
             const There its = todo.back(); todo.pop_back(); const Node &node = near.nodes[its.node]; const GmVec3 &at = its.at;
             for (int k = 0; k < 8; ++k) {
@@ -219,7 +219,7 @@ inline double CrowdedShare(const void *packed, const Built &near, const std::vec
         }
         crowded += count > many ? 1u : 0u;
     }
-    return static_cast<double>(crowded) / static_cast<double>(path.size());
+    return static_cast<double>(crowded) / static_cast<double>(seen);
 }
 
 // The host's part: the pieces round the run, and which of them reach a block.

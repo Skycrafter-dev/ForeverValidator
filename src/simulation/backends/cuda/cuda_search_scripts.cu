@@ -8,17 +8,7 @@ namespace forevervalidator::simulation {
 
 const void *CudaScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
     constexpr auto Handling = CudaHandlingSpecialization::Generic;
-    if (stunts) {
-        return eightOrderedEllipsoids
-                ? reinterpret_cast<const void *>(
-                          SimulateSearchCandidatesKernel<
-                                  CudaSearchStuntState, true, Handling, true,
-                                  true>)
-                : reinterpret_cast<const void *>(
-                          SimulateSearchCandidatesKernel<
-                                  CudaSearchStuntState, true, Handling, false,
-                                  true>);
-    }
+    if (stunts) return reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<CudaSearchStuntState, true, Handling, false, true>);
     return eightOrderedEllipsoids
             ? reinterpret_cast<const void *>(
                       SimulateSearchCandidatesKernel<

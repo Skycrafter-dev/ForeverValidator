@@ -845,7 +845,13 @@ static __device__ FOREVERVALIDATOR_CORE_ENTRY_CALLS void SearchCore(const CoreAr
 #if FOREVERVALIDATOR_CORE_STEP != 1 && !defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
 extern __shared__ __align__(16) unsigned char coreNears[];   // a nearlist::Block for each warp (given at the launch: a kernel's own may take 48 KB)
 #endif
+#if defined(FOREVERVALIDATOR_CORE_TABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+// (Cards before the RTX 30 never go by the table: the executor's PrepareCore. So there is nothing to compile for them.)
+__global__ void SimulateSearchCoreKernel(const CoreArguments) {}
+template <typename> __device__ void NoSearchCore(const CoreArguments a) {
+#else
 __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
+#endif
 #endif
     constexpr std::uint32_t Everyone = 0xffffffffu;
     constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>();
