@@ -238,6 +238,7 @@ struct HipSearchExecutor::Impl {
     std::uint32_t eraseCapacity = 0u;
     std::size_t editStorageBytes = 0u;
     std::uint32_t multiprocessorCount = 0u;
+    std::int32_t memoryBusWidth = 0;   // bits; 0: the driver does not say
     HipHandlingSpecialization handlingSpecialization =
             HipHandlingSpecialization::Generic;
     // Eight traversal-ordered ellipsoids (the StadiumCar) take the
@@ -533,12 +534,13 @@ struct HipSearchExecutor::Impl {
     }
     std::uint32_t CoreTableBlocks(std::uint32_t blocks) const { return std::min(blocks, std::max(1u, coreTableMetrics.activeBlocksPerMultiprocessor * multiprocessorCount)); }
     // How many of the warps that the card has room for a launch takes, in hundredths. With stunts a car touches so much more memory in a tick
-    // that all of them wait for it: on a RTX 5060 stunt points are fastest with five eighths (+27 %, +15 % and +2 % on three maps).
+    // that all of them wait for it: on a RTX 5060 stunt points are fastest with five eighths (+28 %, +12 % and +1 % on three maps). Not on cards with HBM memory
+    // (1,024 bits and more, H100, B200): they have two to four times as much of it for each core, and nobody has measured them.
     std::uint32_t CoreWarpShare() const {
         static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_WARPS");   // (to measure)
         if (said != nullptr) return std::min(100u, std::max(1u, static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10))));
 #if !defined(__HIP_PLATFORM_AMD__)
-        if (SimulatesStunts()) return 63u;
+        if (SimulatesStunts() && memoryBusWidth < 1024) return 63u;
 #endif
         return 100u;
     }
@@ -1509,6 +1511,7 @@ struct HipSearchExecutor::Impl {
             }
             return false;
         }
+        memoryBusWidth = properties.memoryBusWidth;
         multiprocessorCount =
                 static_cast<std::uint32_t>(
                         properties.multiProcessorCount);
