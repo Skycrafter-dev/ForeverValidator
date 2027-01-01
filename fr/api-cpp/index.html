@@ -139,7 +139,7 @@ int main() {
       <tr><td><code>ReadScene</code></td><td>les triangles de collision de la map et les formes de collision de la voiture</td></tr>
       <tr><td><code>ReadRenderScene</code></td><td>les maillages et matériaux de la map</td></tr>
       <tr><td><code>ClonePhysicsSandbox</code>, <code>AdvancePhysicsSandboxes</code></td><td>font tourner plusieurs simulations côte à côte</td></tr>
-      <tr><td><code>CreatePhysicsSandboxCudaSearchSession</code></td><td>essaie des lots entiers de variations d'inputs sur un GPU NVIDIA (Stadium) et renvoie la meilleure</td></tr>
+      <tr><td><code>CreatePhysicsSandboxCudaSearchSession</code></td><td>essaie des lots entiers de variations d'inputs sur un GPU NVIDIA (tous les environnements) et renvoie la meilleure</td></tr>
     </tbody>
   </table></div>
   <p>L'en-tête est <code>&lt;forevervalidator/experimental/physics_sandbox.h&gt;</code> ; cette API peut encore changer.</p>
@@ -175,8 +175,8 @@ void validateOneReplay() {
     <tbody>
       <tr><td><code>reference</code></td><td>CPU</td><td>tout</td></tr>
       <tr><td><code>optimized-cpu</code>, <code>speculative-ticking</code>, <code>batched</code></td><td>CPU</td><td>tout</td></tr>
-      <tr><td>CUDA</td><td>NVIDIA, compute capability 5.0 ou plus (7.5 pour le noyau de recherche rapide)</td><td>Stadium, StadiumCar, les quatre modes</td></tr>
-      <tr><td>HIP</td><td>AMD (ROCm/HIP)</td><td>Stadium, StadiumCar, les quatre modes</td></tr>
+      <tr><td>CUDA</td><td>NVIDIA, compute capability 5.0 ou plus (7.5 pour le noyau de recherche rapide)</td><td>tous les environnements et voitures, les quatre modes</td></tr>
+      <tr><td>HIP</td><td>AMD (ROCm/HIP)</td><td>tous les environnements et voitures, les quatre modes</td></tr>
       <tr><td>Vulkan</td><td>tout GPU Vulkan</td><td>Stadium, StadiumCar, les quatre modes</td></tr>
     </tbody>
   </table></div>

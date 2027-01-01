@@ -162,7 +162,7 @@ int main() {
       <tr><td><code>ReadScene</code></td><td>the map's collision triangles and the car's collision shapes</td></tr>
       <tr><td><code>ReadRenderScene</code></td><td>the map's meshes and materials</td></tr>
       <tr><td><code>ClonePhysicsSandbox</code>, <code>AdvancePhysicsSandboxes</code></td><td>run many simulations side by side</td></tr>
-      <tr><td><code>CreatePhysicsSandboxCudaSearchSession</code></td><td>runs whole batches of input variations on an NVIDIA GPU (Stadium) and returns the best</td></tr>
+      <tr><td><code>CreatePhysicsSandboxCudaSearchSession</code></td><td>runs whole batches of input variations on an NVIDIA GPU (any environment) and returns the best</td></tr>
     </tbody>
   </table></div>
   <p>The header is <code>&lt;forevervalidator/experimental/physics_sandbox.h&gt;</code>; this API can still change.</p>
@@ -198,8 +198,8 @@ void validateOneReplay() {
     <tbody>
       <tr><td><code>reference</code></td><td>CPU</td><td>everything</td></tr>
       <tr><td><code>optimized-cpu</code>, <code>speculative-ticking</code>, <code>batched</code></td><td>CPU</td><td>everything</td></tr>
-      <tr><td>CUDA</td><td>NVIDIA, compute capability 5.0+ (7.5 for the fast search kernel)</td><td>Stadium, StadiumCar, all four modes</td></tr>
-      <tr><td>HIP</td><td>AMD (ROCm/HIP)</td><td>Stadium, StadiumCar, all four modes</td></tr>
+      <tr><td>CUDA</td><td>NVIDIA, compute capability 5.0+ (7.5 for the fast search kernel)</td><td>every environment and car, all four modes</td></tr>
+      <tr><td>HIP</td><td>AMD (ROCm/HIP)</td><td>every environment and car, all four modes</td></tr>
       <tr><td>Vulkan</td><td>any Vulkan GPU</td><td>Stadium, StadiumCar, all four modes</td></tr>
     </tbody>
   </table></div>

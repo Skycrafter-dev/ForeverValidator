@@ -161,18 +161,19 @@ int main() {
   <figure>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="../speed-dark.svg">
-      <img src="../speed-light.svg" width="1280" height="500" loading="lazy" alt="Ticks simulés par seconde : reference 26k et CPU optimisé 98k sur un cœur, 848k sur 6 cœurs, aperçu du moteur jumeau 32M à 251M sur une RTX 5060">
+      <img src="../speed-light.svg" width="1280" height="622" loading="lazy" alt="Ticks simulés par seconde : reference 34k et CPU optimisé 864k sur un cœur, 4,9M sur 6 cœurs et 6,1M avec 12 threads ; recherches GPU 88M à 217M sur une RTX 5060, 93M à 211M sur une RX 9070 XT">
     </picture>
   </figure>
-  <p>Tous les backends exacts donnent des résultats identiques. Les chiffres CPU sont la médiane sur 10 replays de la campagne Stadium, sur un Ryzen 5 9600X. La recherche <code>cuda</code> essaie jusqu'à 173k runs candidats par seconde sur une RTX 5060. Le moteur jumeau est une deuxième implémentation de la même physique, écrite pour la vitesse de recherche ; il n'est pas encore sorti, et chaque nouveau meilleur run qu'il trouve est revérifié par le moteur exact.</p>
+  <p>Tous les backends donnent des résultats identiques. Les chiffres CPU sont la médiane sur 10 replays de la campagne Stadium, sur un Ryzen 5 9600X. Sur une map Stadium normale, une recherche essaie 467k runs candidats par seconde sur une RTX 5060 (<code>cuda</code>) et 484k sur une RX 9070 XT (<code>hip</code>). Sur une map de stunts légère, les deux dépassent 1,1 million. Chaque candidat couvre 3 secondes d'un run, 131 072 sont essayés à la fois, et les chiffres sont des médianes après la mise en route.</p>
 
   <h2 id="support">Environnements, voitures et modes</h2>
   <div class="wrap"><table>
     <thead><tr><th>Environnement</th><th>Snow</th><th>Desert</th><th>Rally</th><th>Island</th><th>Coast</th><th>Bay</th><th>Stadium</th></tr></thead>
     <tbody><tr><th>Voiture</th><td>SnowCar</td><td>DesertCar</td><td>RallyCar</td><td>IslandCar</td><td>CoastCar</td><td>BayCar</td><td>StadiumCar</td></tr></tbody>
   </table></div>
-  <p>N'importe quelle voiture sur n'importe quel environnement (les 49 combinaisons), lue dans le replay. Modes Race, Platform, Puzzle et Stunts, y compris les maps à raccourcis et à plusieurs tours. Les scores de Stunts sont simulés, pas recopiés du replay. TMUnlimiter, les voitures et les physiques personnalisées ne sont pas pris en charge.</p>
-  <p>Les backends GPU (CUDA, HIP pour AMD, Vulkan) couvrent Stadium avec la StadiumCar dans les quatre modes ; tout le reste tourne sur les backends CPU.</p>
+  <p>N'importe quelle voiture sur n'importe quel environnement (les 49 combinaisons), lue dans le replay. Modes Race, Platform, Puzzle et Stunts, y compris les maps à raccourcis et à plusieurs tours. Les scores de Stunts sont simulés, pas recopiés du replay. Les voitures et les physiques personnalisées ne sont pas prises en charge.</p>
+  <p>Les replays joués avec le mod TMUnlimiter et les maps faites avec lui fonctionnent aussi ; le rapport nomme ce qui, dans une map, n'est pas simulé.</p>
+  <p>Les backends CUDA et HIP (AMD) font tourner tous les environnements et toutes les voitures dans les quatre modes, comme les backends CPU. Vulkan couvre Stadium avec la StadiumCar.</p>
 
   <h2 id="build">Compiler depuis les sources</h2>
   <p>Sous Linux, il faut GNU Make, un compilateur C++17 et les fichiers de développement de zlib et d'OpenSSL libcrypto :</p>

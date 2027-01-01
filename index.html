@@ -178,18 +178,19 @@ int main() {
   <figure>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="speed-dark.svg">
-      <img src="speed-light.svg" width="1280" height="500" loading="lazy" alt="Ticks simulated per second: reference 26k and optimized CPU 98k on one core, 848k on 6 cores, twin engine preview 32M to 251M on an RTX 5060">
+      <img src="speed-light.svg" width="1280" height="622" loading="lazy" alt="Ticks simulated per second: reference 34k and optimized CPU 864k on one core, 4.9M on 6 cores and 6.1M with 12 threads; GPU searches 88M to 217M on an RTX 5060, 93M to 211M on an RX 9070 XT">
     </picture>
   </figure>
-  <p>All exact backends give identical results. CPU numbers are the median over 10 Stadium campaign replays on a Ryzen 5 9600X. The <code>cuda</code> search runs up to 173k candidate runs per second on an RTX 5060. The twin engine is a second implementation of the same physics written for search speed; it isn't released yet, and every new best run it finds is re-checked by the exact engine.</p>
+  <p>All backends give identical results. CPU numbers are the median over 10 Stadium campaign replays on a Ryzen 5 9600X. On a normal Stadium map, a search tries 467k candidate runs per second on an RTX 5060 (<code>cuda</code>) and 484k on an RX 9070 XT (<code>hip</code>). On a light stunt map both pass 1.1 million. Each candidate covers 3 seconds of a run, 131,072 are tried at once, and the numbers are medians once the search has warmed up.</p>
 
   <h2 id="support">Supported environments, cars and modes</h2>
   <div class="wrap"><table>
     <thead><tr><th>Environment</th><th>Snow</th><th>Desert</th><th>Rally</th><th>Island</th><th>Coast</th><th>Bay</th><th>Stadium</th></tr></thead>
     <tbody><tr><th>Car</th><td>SnowCar</td><td>DesertCar</td><td>RallyCar</td><td>IslandCar</td><td>CoastCar</td><td>BayCar</td><td>StadiumCar</td></tr></tbody>
   </table></div>
-  <p>Any car on any environment (all 49 combinations), picked from the replay itself. Race, Platform, Puzzle and Stunts modes, including shortcut and multilap maps. Stunt scores are simulated, not copied from the replay. TMUnlimiter, custom cars and custom physics are not supported.</p>
-  <p>The GPU backends (CUDA, HIP for AMD, Vulkan) cover Stadium with the StadiumCar in all four modes; everything else runs on the CPU backends.</p>
+  <p>Any car on any environment (all 49 combinations), picked from the replay itself. Race, Platform, Puzzle and Stunts modes, including shortcut and multilap maps. Stunt scores are simulated, not copied from the replay. Custom cars and custom physics are not supported.</p>
+  <p>Replays driven with the mod TMUnlimiter and maps made with it work too; the report names anything in a map that isn't simulated.</p>
+  <p>The CUDA and HIP (AMD) backends run every environment and car in all four modes, like the CPU backends. Vulkan covers Stadium with the StadiumCar.</p>
 
   <h2 id="build">Build from source</h2>
   <p>Linux needs GNU Make, a C++17 compiler, and the zlib and OpenSSL libcrypto development files:</p>
