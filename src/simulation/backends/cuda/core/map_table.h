@@ -16,7 +16,7 @@ struct TableMaker {
     static double Dot(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
     static V Cross(V a, V b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
     static double Length(V a) { return std::sqrt(Dot(a, a)); }
-    struct Placed { V corner[4], reached[2][3]; V low, high, normal; double offset, room[2], box[2], turn, edge; std::uint32_t surface, cell[2]; bool two, known; };   // (a piece in the world; turn: the angle between its plane and the one that the exact test sees, in the space where a shape is a ball; edge: how far beside itself it can be seen, but for that angle; reached: its triangles with their tips as far out as the exact test can see them; room, box: how far off a contact can be from its plane and from itself, for a wheel and for the body; known: its plane)
+    struct Placed { V corner[4], reached[2][3]; V low, high, normal; double offset, room[2], box[2], turn, edge; std::uint32_t surface, cell[2]; bool two, known; V boxLow, boxHigh; };   // (boxLow, boxHigh: the mesh's own boxes of its triangles, in the world; a piece in the world; turn: the angle between its plane and the one that the exact test sees, in the space where a shape is a ball; edge: how far beside itself it can be seen, but for that angle; reached: its triangles with their tips as far out as the exact test can see them; room, box: how far off a contact can be from its plane and from itself, for a wheel and for the body; known: its plane)
     std::vector<Placed> pieces;
     MapTable table{};
     std::vector<std::uint32_t> bricks, wanted, wheelCells, lists, bodyLists; std::vector<BodyCell> bodyCells; std::vector<PieceBox> boxes; std::vector<Named> named; std::vector<MapFace> faces; std::vector<FlatPiece> flat;
@@ -50,6 +50,28 @@ struct TableMaker {
         return false;
     }
     // region: low x y z, high x y z of the part of the world that the table is for, whole blocks, or null for all of it. A surface whose box is farther than a car reaches is left out: the exact path asks for the boxes, too.
+    // The exact test asks first whether the shape's box, along the mesh's axes, meets the triangle's own one: what lies farther from that than a shape's box goes is no contact, whatever rounding does to the triangle.
+    // (That matters for thin triangles, of whose 'box' nothing is known: 1,000,000 m. A map had hundreds of them, in every block's lists.) With a surface that is not only turned nothing is said.
+    static void Boxes(const CudaPackedSceneHeader &h, const void *packed, const GmIso4 &w, Placed &t) {
+        const auto *leaves = reinterpret_cast<const CudaSceneMeshLeaf *>(static_cast<const char *>(packed) + h.meshLeaves.offset); const auto &r = w.rotation;
+        const double axes[3][3] = {{r.basisX.x, r.basisX.y, r.basisX.z}, {r.basisY.x, r.basisY.y, r.basisY.z}, {r.basisZ.x, r.basisZ.y, r.basisZ.z}}, at[3] = {w.translation.x, w.translation.y, w.translation.z};
+        bool turned = true;
+        for (int a = 0; a < 3; ++a) for (int b = a; b < 3; ++b) { double dot = 0.0; for (int k = 0; k < 3; ++k) dot += axes[a][k] * axes[b][k]; turned = turned && std::fabs(dot - (a == b ? 1.0 : 0.0)) < 1.0e-3; }
+        double low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
+        for (int half = 0; half < (t.two ? 2 : 1); ++half) {
+            const GmBoxAligned &box = leaves[t.cell[half]].bounds; const double center[3] = {box.center.x, box.center.y, box.center.z}, wide[3] = {box.halfExtents.x, box.halfExtents.y, box.halfExtents.z};
+            for (int k = 0; k < 3; ++k) {
+                double middle = at[k], out = 0.0, sizes = std::fabs(at[k]); for (int a = 0; a < 3; ++a) { middle += axes[a][k] * center[a]; out += std::fabs(axes[a][k] * wide[a]); sizes += std::fabs(at[a]) + std::fabs(center[a]) + std::fabs(wide[a]); }
+                out += 1.0e-5 + 4.0e-6 * sizes;   // (floats: a place there and back and the box's own ends, some ten roundings of 6e-8 of what goes in)
+                low[k] = std::fmin(low[k], middle - out); high[k] = std::fmax(high[k], middle + out);
+            }
+        }
+        t.boxLow = {low[0], low[1], low[2]}; t.boxHigh = {high[0], high[1], high[2]};
+        if (!turned || !(low[0] <= high[0] && low[1] <= high[1] && low[2] <= high[2])) { t.boxLow = {-1e30, -1e30, -1e30}; t.boxHigh = {1e30, 1e30, 1e30}; }
+    }
+    // How far from a cell's point the box of a shape goes, in any direction: its center's way from there, and the diagonal of its box along the mesh's axes. That one is made of the radii turned into them, each side no
+    // longer than the radii's own diagonal, 1.7321 times the widest: so at most 3 times that from its middle to a corner.
+    double BoxReach() const { return bodyAside + 3.001 * std::fmax(wheelReach, std::fmax(wide[0], wide[1])) + slack + 0.01; }
     void Prepare(const void *packed, const Built &near, const Car &car, const double *region = nullptr) {
         const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(static_cast<const char *>(packed) + h.surfacePlaces.offset);
         const auto *all = reinterpret_cast<const Piece *>(near.nodes.data());
@@ -77,6 +99,7 @@ struct TableMaker {
                 if ((child & LeafBit) == 0u) { todo.push_back({child, surface}); continue; }
                 const Piece &p = all[child & ~LeafBit]; const GmIso4 &w = places[surface].localToWorld; const auto &r = w.rotation; Placed t; t.surface = surface; t.cell[0] = p.cell; t.cell[1] = p.second; t.two = p.second != NoNode;
                 double corners = 0.0;
+                Boxes(h, packed, w, t);
                 for (int i = 0; i < 4; ++i) { const GmVec3 &v = p.corners[i]; t.corner[i] = {double(r.basisX.x) * v.x + double(r.basisY.x) * v.y + double(r.basisZ.x) * v.z + w.translation.x, double(r.basisX.y) * v.x + double(r.basisY.y) * v.y + double(r.basisZ.y) * v.z + w.translation.y, double(r.basisX.z) * v.x + double(r.basisY.z) * v.y + double(r.basisZ.z) * v.z + w.translation.z}; corners = std::fmax(corners, std::fabs(v.x) + std::fabs(v.y) + std::fabs(v.z)); }
                 t.low = t.high = t.corner[0];
                 for (int i = 1; i < 4; ++i) { const V &v = t.corner[i]; t.low = {std::fmin(t.low.x, v.x), std::fmin(t.low.y, v.y), std::fmin(t.low.z, v.z)}; t.high = {std::fmax(t.high.x, v.x), std::fmax(t.high.y, v.y), std::fmax(t.high.z, v.z)}; }

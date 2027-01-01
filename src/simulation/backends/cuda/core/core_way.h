@@ -27,12 +27,13 @@ public:
     // the same places (or of a part of one batch, if it has more than LongBatch launches: neighbours are alike there). The table is slow at first, while its blocks
     // are still being made: a round in which it gained more than Rises on the best before it says nothing yet. From Rounds on the mean of the last two
     // decides, or where that is as near as Near to what decides, the last four of CloseRounds, and at MostRounds in any case; and a table with less than Hopeless of the lists' speed that hardly gains any more is given up in the second.
-    static constexpr std::uint32_t Samples = 8u, Rounds = 4u, CloseRounds = 8u, MostRounds = 12u, MostBatches = 200u, CheckEvery = 16u, CrowdedCheck = 32u, LongBatch = 40u;
+    static constexpr std::uint32_t Samples = 8u, Rounds = 4u, CloseRounds = 8u, MostRounds = 12u, MostBatches = 200u, CheckEvery = 16u, CrowdedFirst = 8u, CrowdedCheck = 32u, LongBatch = 40u;
     static constexpr double Rises = 1.04, Hopeless = 0.6, Near = 0.04;
     // The next trial comes no sooner than so many times what this one lost against the lists.
     static constexpr double Patience = 60.0;
 
     // A launch by the table that takes so long (its cars waited for a table that is made anew) ends the trial, or the table's time: the screen would stand still.
+    // Five times that on crowded ground: its blocks are made before a launch by up to four others of some 25 ms each, which count with it, and the lists are slower still.
     static constexpr double TooLong = 100.0;
 
     // Where the table is expected to win: milliseconds of launches before it is made; launches by the table while its blocks are being made, which say
@@ -57,12 +58,13 @@ public:
     }
     // Whether nobody has looked yet at the ground that the search goes over (Crowded); asked once.
     bool IsNew() { const std::lock_guard<std::mutex> lock(mutex_); return !std::exchange(looked_, true); }
-    // The run goes over ground of so many small triangles that the lists are many times slower: by the table at once, and only one launch in CrowdedCheck by the lists. (RTX 5060, a map with up to 14,000
+    // The run goes over ground of so many small triangles that the lists are many times slower: by the table at once, and only one launch in CrowdedFirst by the lists until a round has shown that the
+    // table is faster, in CrowdedCheck from then on: there is ground so crowded that the table refuses it, and every car waits for the lists. (RTX 5060, a map with up to 14,000
     // triangles within reach: a plain search had gone 4 s by the lists before the table was made, and then every other launch for the trial.)
     void Crowded() {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (phase_ != Phase::Lists || gain_ != 0.0) return;
-        phase_ = Phase::Table; crowded_ = true; low_ = 0u; Forget();
+        phase_ = Phase::Table; crowded_ = true; proven_ = stood_ = false; before_ = 0.0; low_ = 0u; Forget();
     }
     // (the last attempts of a batch, which go by the lists elsewhere, then go by the table too; one launch in four is for those that wait for the lists)
     bool LastByTable() { const std::lock_guard<std::mutex> lock(mutex_); return crowded_ && phase_ == Phase::Table && ++last_ % 4u != 0u; }
@@ -77,15 +79,16 @@ public:
             return ((index_++ + 1u + 2u * (batch_ & 1u)) & 2u) != 0u;
         }
         if (phase_ == Phase::Trying) return ((index_++ + batch_) & 1u) != 0u;
-        return ++checked_ % (crowded_ ? CrowdedCheck : CheckEvery) != 0u;   // (cars may wait for the lists' way, too, where the table has nothing and never will)
+        if (std::exchange(stood_, false)) return false;   // (they all wait for the lists)
+        return ++checked_ % (!crowded_ ? CheckEvery : proven_ ? CrowdedCheck : CrowdedFirst) != 0u;   // (cars may wait for the lists' way, too, where the table has nothing and never will)
     }
     // There is none to be had.
     void Without() {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (phase_ != Phase::Lists) { gain_ = 0.0; ToLists(); }
     }
-    // A launch is over. whole: it ran to its time limit, so that all of the card was busy.
-    void Over(bool byTable, bool whole, double ticks, double milliseconds) {
+    // A launch is over. whole: it ran to its time limit, so that all of the card was busy. making: blocks that cars had asked for were being made, and the cars waited for these.
+    void Over(bool byTable, bool whole, double ticks, double milliseconds, bool making = false) {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (!(milliseconds > 0.0)) return;
         spent_ += milliseconds;
@@ -93,12 +96,14 @@ public:
             if (spent_ >= next_) { phase_ = Phase::Trying; trialBatches_ = warm_ = 0u; rounds_.clear(); trial_ = trialTicks_ = listed_ = listedTicks_ = 0.0; Forget(); }
             return;
         }
-        if (!whole || !(ticks > 0.0)) return;
+        const bool stood = crowded_ && byTable && !making && !(ticks > 0.0);   // (no car got on)
+        if (!stood && (!whole || !(ticks > 0.0))) return;
+        stood_ = stood;
         if (phase_ == Phase::Trying) {
             trial_ += milliseconds; trialTicks_ += ticks;
             if (!byTable) { listed_ += milliseconds; listedTicks_ += ticks; }
         }
-        if (byTable && milliseconds > TooLong) { gain_ = 0.0; ToLists(); return; }
+        if (byTable && milliseconds > (crowded_ ? 5.0 : 1.0) * TooLong) { gain_ = 0.0; ToLists(); return; }
         if (phase_ == Phase::Trying && likely_ && warm_ < Warm) { warm_ += byTable ? 1u : 0u; return; }
         const std::uint32_t way = byTable ? 1u : 0u;
         ticks_[way] += ticks; milliseconds_[way] += milliseconds; ++launches_[way];
@@ -121,12 +126,14 @@ public:
         static std::vector<std::pair<Key, std::shared_ptr<CoreWay>>> all;
         const std::lock_guard<std::mutex> lock(mutex);
         const auto found = std::find_if(all.begin(), all.end(), [&](const auto &one) { return one.first == key; });
+        bool slower = false;
         for (const auto &one : all) {
             if (!std::equal(key.its.begin(), key.its.end() - 1, one.first.its.begin())) continue;
             const double gain = one.second->Gain();
-            if (gain > 0.0) likely = gain >= Worth;
+            if (gain > 0.0) { likely = gain >= Worth; slower = gain < Worth; }
         }
         std::pair<Key, std::shared_ptr<CoreWay>> its = found != all.end() ? *found : std::make_pair(key, std::make_shared<CoreWay>(Said(), likely && std::getenv("FOREVERVALIDATOR_CORE_MAP_AFTER") == nullptr));
+        if (found == all.end()) its.second->looked_ = slower;   // (its ground may be crowded: the table is no better for that)
         if (found != all.end()) all.erase(found);
         else if (all.size() >= 16u) all.erase(all.begin());   // (the one that was asked for the longest ago)
         all.push_back(its);
@@ -139,13 +146,15 @@ private:
     static double Said() { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_MAP_AFTER"); return said != nullptr ? std::atof(said) : First; }
     double Rate(std::uint32_t way) const { return milliseconds_[way] > 0.0 ? ticks_[way] / milliseconds_[way] : 0.0; }
     void Forget() { for (std::uint32_t way = 0u; way < 2u; ++way) { ticks_[way] = milliseconds_[way] = 0.0; launches_[way] = 0u; } roundBatches_ = 0u; }
-    bool Enough() const { const std::uint32_t least = likely_ && phase_ == Phase::Trying ? FewSamples : Samples; return launches_[0] >= least && launches_[1] >= least; }
+    bool Enough() const { const std::uint32_t least = (likely_ && phase_ == Phase::Trying) || (crowded_ && !proven_) ? FewSamples : Samples; return launches_[0] >= least && launches_[1] >= least; }
     void RoundOver() {
         const double ratio = Rate(1u) / Rate(0u);
         Forget();   // (what was long ago says little of now)
         if (phase_ == Phase::Table) {
-            low_ = ratio < Keeps ? low_ + 1u : 0u;
-            if (low_ >= 2u) { gain_ = ratio; ToLists(); }
+            const bool comes = crowded_ && !proven_ && ratio > Rises * before_;   // (its blocks are still being made)
+            before_ = ratio; proven_ = proven_ || ratio >= Keeps;
+            low_ = ratio < Keeps && !comes ? low_ + 1u : 0u;
+            if (low_ >= 2u) { gain_ = std::max(ratio, 0.01); ToLists(); }
             return;
         }
         double best = 0.0;
@@ -175,7 +184,7 @@ private:
         phase_ = Phase::Lists;
         next_ = spent_ + std::max(wait_, Patience * lost);
         wait_ = std::min(2.0 * wait_, Longest);
-        likely_ = crowded_ = false;   // (the next trial is a long one)
+        likely_ = crowded_ = stood_ = false;   // (the next trial is a long one)
         Forget();
     }
 
@@ -185,7 +194,8 @@ private:
     double ticks_[2] = {}, milliseconds_[2] = {};
     double trial_ = 0.0, trialTicks_ = 0.0, listed_ = 0.0, listedTicks_ = 0.0;   // (milliseconds and ticks of the trial at hand: all, and by the lists)
     std::vector<double> rounds_;
-    bool looked_ = false, crowded_ = false;   // (Crowded)
+    bool looked_ = false, crowded_ = false, proven_ = false, stood_ = false;   // (Crowded; a round has shown the table to be faster there; no car got on in the last launch)
+    double before_ = 0.0;                                      // (the round before)
     std::uint32_t last_ = 0u;                 // (LastByTable)
     bool likely_ = false;      // the short trial
     std::uint32_t warm_ = 0u;  // its first launches by the table that are over
