@@ -734,6 +734,29 @@ __device__ inline ShapesOfCar CarShapes(
 #else
 #define FOREVERVALIDATOR_TRIGGERS_ON_A_CARD 0
 #endif
+// How far the car's shapes reach from its place, as far as its wheels are now (less than 0: it lacks one). Only for the race's own car in its own size.
+__device__ __forceinline__ float ReachWithWheels(const CudaSearchEvaluatorConfiguration &evaluator, const CudaCandidatePhysicsState &state) {
+    float reach = evaluator.distanceBodyReach;
+    for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
+        const std::int32_t wheel = evaluator.distanceShapeWheels[s];
+        if (wheel < 0) continue;
+        if (static_cast<std::uint32_t>(wheel) >= cuda::facts::WheelCount(state.vehicle)) return -1.0f;
+        const auto &at = state.vehicle.wheels.values[wheel].currentPose.translation;
+        reach = fmaxf(reach, sqrtf(at.x * at.x + at.y * at.y + at.z * at.z) + evaluator.distanceRoughShapes[s].longest);
+    }
+    return reach;
+}
+// As a float that is no less.
+__device__ __forceinline__ float RoughlyAtMost(double matters) {
+    const float least = static_cast<float>(matters);
+    return least + fabsf(least) * 1.2e-7f + 1.0e-30f;
+}
+// Whether what is so far away from the car's place is farther from all of the car than `most`.
+__device__ __forceinline__ bool IsFarFromCar(float square, float reach, float most) {
+    namespace metric = ::forevervalidator::experimental::car_trigger_distance;
+    const float within = (most + reach) * metric::kRoughShare + metric::kRoughMetres;
+    return within > 0.0f && square > within * within;
+}
 // Matches the CPU ConditionProgram's current-state collision distance.
 // Unlike the ordinary Distance target, this uses neither a coarse far-field
 // value nor a route proxy. Moving wheels are the native judge's current poses.
@@ -744,6 +767,7 @@ __device__ inline ShapesOfCar CarShapes(
 struct TriggerBounds {
     float least = 0.0f, most = 0.0f;   // it is from least to most (less than 0: 0), or no less than least, which is as large as what matters
     bool known = false;                // (false: nothing is said)
+    float square = 0.0f;               // (from the car's place to the nearest box, squared, where the whole car is farther away than what matters)
 };
 __device__ __noinline__ double CarTriggerDistanceAtState(
         const CudaSearchEvaluatorConfiguration &evaluator,
@@ -780,37 +804,23 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         return metric::RoughBoxSquare({rough.lower[0], rough.lower[1], rough.lower[2]},
                                       {rough.upper[0], rough.upper[1], rough.upper[2]}, wayFrom(rough));
     };
-    // What matters as a float that is no less.
-    const auto mattersAtMost = [&] {
-        const float least = static_cast<float>(matters);
-        return least + fabsf(least) * 1.2e-7f + 1.0e-30f;
-    };
-    const auto isFarFrom = [](float square, float reach, float most) {
-        const float within = (most + reach) * metric::kRoughShare + metric::kRoughMetres;
-        return within > 0.0f && square > within * within;
-    };
     const bool ownShapes = state.raceClips.car == 0u && carScale.x == 1.0f && carScale.y == 1.0f && carScale.z == 1.0f;
 #if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
     // On most ticks the whole car is farther from the triggers' boxes than what matters, and nothing else is asked.
     if (ownShapes && matters >= 0.0 && matters < static_cast<double>(FLT_MAX)) {
-        float reach = evaluator.distanceBodyReach;
-        bool far = true, any = false;
-        for (std::uint32_t s = 0u; s < car.count && far; ++s) {
-            const std::int32_t wheel = car.wheels[s];
-            if (wheel < 0) continue;
-            if (static_cast<std::uint32_t>(wheel) >= cuda::facts::WheelCount(state.vehicle)) { far = false; break; }
-            const metric::RoughVec at = asRough(state.vehicle.wheels.values[wheel].currentPose.translation);
-            reach = fmaxf(reach, sqrtf(metric::Dot(at, at)) + evaluator.distanceRoughShapes[s].longest);
-        }
-        const float beyond = mattersAtMost();
+        const float reach = ReachWithWheels(evaluator, state), beyond = RoughlyAtMost(matters);
+        float nearestBox = FLT_MAX;
+        bool far = reach >= 0.0f, any = false;
         for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount && far; ++i) {
             const CudaSearchRoughTrigger &trigger = evaluator.distanceRoughTriggers[i];
             if (!selects(trigger)) continue;
             any = true;
-            far = trigger.isRough == CudaSearchRoughTrigger::RoughAndClosed && isFarFrom(roughSquare(trigger), reach, beyond);
+            const float square = trigger.isRough == CudaSearchRoughTrigger::RoughAndClosed ? roughSquare(trigger) : 0.0f;
+            far = IsFarFromCar(square, reach, beyond);
+            nearestBox = fminf(nearestBox, square);
         }
         if (far && any) {
-            if (bounds != nullptr) { *bounds = {beyond, FLT_MAX, true}; return 0.0; }
+            if (bounds != nullptr) { *bounds = {beyond, FLT_MAX, true, nearestBox}; return 0.0; }
             return matters + 1.0;
         }
     }
@@ -878,7 +888,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     const auto limit = [&] {
         measurable = true;
         if (lacksWheel || !(matters < static_cast<double>(FLT_MAX))) return;
-        most = fminf(most, mattersAtMost());
+        most = fminf(most, RoughlyAtMost(matters));
     };
     const auto keepNearPairs = [&] {
         std::uint32_t kept = 0u;
@@ -960,7 +970,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         const float reach = sqrtf(metric::Dot(rough[s].center, rough[s].center)) + rough[s].longest;
         if (reach > carReach) carReach = reach;
     }
-    const auto isFar = [&](float square, float reach) { return isFarFrom(square, reach, most); };
+    const auto isFar = [&](float square, float reach) { return IsFarFromCar(square, reach, most); };
     const auto triggerSquare = [&](std::uint32_t i) {
         const CudaSearchRoughTrigger &rough = evaluator.distanceRoughTriggers[i];
         if (rough.isRough != 0u) return roughSquare(rough);

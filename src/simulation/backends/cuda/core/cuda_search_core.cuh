@@ -1007,9 +1007,28 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool rulesLast = CoreJudges && a.conditionInstructionCount != 0u && !holdVelocity &&
             (kind == CudaSearchEvaluatorKind::Velocity || kind == CudaSearchEvaluatorKind::Point || kind == CudaSearchEvaluatorKind::Pose ||
              kind == CudaSearchEvaluatorKind::StuntPoints || kind == CudaSearchEvaluatorKind::VolumeEntry || kind == CudaSearchEvaluatorKind::CustomVolumeEntry);
+    // The car's speed is all that is asked for, and the fastest counts: on most ticks floats say that it is slower than the best one before this batch, or than
+    // it was itself, and then nothing of the tick is judged. (A card does doubles at a 64th of their rate.) fastest: the square that it has to come up to.
+    const CudaSearchConditionInstruction *const program = CoreJudges && kind == CudaSearchEvaluatorKind::Scripted && a.evaluator->scriptedObjectiveCount == 1u && a.evaluator->scriptedObjectives[0].kind == 1u
+            ? &a.evaluator->scriptedInstructions[a.evaluator->scriptedObjectives[0].firstInstruction] : nullptr;
+    const std::uint32_t programLength = program != nullptr ? a.evaluator->scriptedObjectives[0].instructionCount : 0u;
+    const bool inKilometersPerHour = programLength == 2u && program[1].opcode == CudaSearchConditionOpcode::KilometersPerHour;
+    const bool speedAlone = program != nullptr ? (programLength == 1u || inKilometersPerHour) && program[0].opcode == CudaSearchConditionOpcode::Scalar && program[0].value == CudaSearchConditionValue::Speed
+                                               : kind == CudaSearchEvaluatorKind::Velocity && (a.evaluator->optionFlags & 3u) == 0u && !holdVelocity;
+    const auto squareOf = [&](const DeviceSample &best) {
+        const double speed = (program != nullptr ? best.objectiveScores[0] : best.score) * (inKilometersPerHour ? 1.0 / 3.6 : 1.0);
+        return best.valid && speed > 0.0 ? static_cast<float>(speed * speed) * (1.0f - 2.0e-6f) : -1.0f;
+    };
+    const float fastestBefore = speedAlone && a.betterOnly ? squareOf(incumbent) : -1.0f;
+    float fastest = fastestBefore;
+    const auto isSlower = [&]() {
+        const GmVec3 &speed = state.body.current.linearSpeed;
+        return speedAlone && (speed.x * speed.x + speed.y * speed.y + speed.z * speed.z) * (1.0f + 2.0e-6f) < fastest;
+    };
     // (and what only they read of the car as well)
     const bool previousStay = !CoreScripted && PreviousValuesStay(a.evaluator->previousValues, a.evaluator->previousValueCount);
     const bool copiesLast = rulesLast && !CoreScripted && windowCount == 0u && previousStay && a.temporalWords == nullptr && !a.stunts;
+    const bool speedFirst = program != nullptr && speedAlone && !CoreScripted && windowCount == 0u && previousStay && a.temporalWords == nullptr && !a.stunts;
     const std::uint32_t lines = LinesInBest(a);
     const std::uint32_t reads = CoreJudges ? a.reads : static_cast<std::uint32_t>(ReadsAll);
     [[maybe_unused]] cuda::stunts::StuntsAtHand stunts;
@@ -1061,6 +1080,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool nearestLater = CoreJudges && !CoreRich && kind == CudaSearchEvaluatorKind::Scripted && a.evaluator->scriptedObjectiveCount == 1u && a.temporalWords == nullptr &&
             a.evaluator->scriptedObjectives[0].kind == 0u && a.evaluator->scriptedObjectives[0].instructionCount == 1u &&
             a.evaluator->scriptedInstructions[a.evaluator->scriptedObjectives[0].firstInstruction].opcode == CudaSearchConditionOpcode::CarTriggerDistance;
+    // (An attempt that comes no nearer than the best one before this batch does not count: most ticks are farther away than that, and the first look says so.)
+    const double nearEnough = nearestLater && a.betterOnly && incumbent.valid ? -incumbent.objectiveScores[0] * 1.000001 + 1.0e-6 : DBL_MAX;
     // (a distance of 0, or the very number that is asked for: nothing is better)
     const bool bounded = CoreJudges && kind == CudaSearchEvaluatorKind::Scripted && windowCount == 0u && a.evaluator->scriptedObjectiveCount == 1u &&
             (nearestLater || a.evaluator->scriptedObjectives[0].kind == 2u);
@@ -1073,6 +1094,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         std::int64_t timeMs;
     } nearest;
     nearest.there = false;
+    // The square of how far the nearest box was from the car's place at the last look that found the whole car far away from it, and that place: until the car has come
+    // so much nearer nobody looks again. (0: not known)
+    float away = 0.0f;
+    GmVec3 awayFrom{};
     // The program's lines for one tick of the car as 'judged' has it.
     const auto scores = [&](std::int64_t timeMs, std::uint32_t evaluationTick, std::int64_t stuntPoints, const experimental::TemporalHistory *history) {
         const bool hadWinner = localBest.valid;
@@ -1101,10 +1126,17 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     const auto looksNearest = [&](std::int64_t timeMs) {
         if constexpr (CoreJudges && !CoreRich) {
-            const double best = localBest.valid ? -localBest.objectiveScores[0] : DBL_MAX;
+            const double best = localBest.valid ? fmin(-localBest.objectiveScores[0], nearEnough) : nearEnough;
             const double matters = nearest.there && static_cast<double>(nearest.most) < best ? static_cast<double>(nearest.most) : best;
+            const GmVec3 &at = judged.body.current.position;
+            if (away > 0.0f) {
+                const float x = at.x - awayFrom.x, y = at.y - awayFrom.y, z = at.z - awayFrom.z, reach = ReachWithWheels(*a.evaluator, judged);
+                if (reach >= 0.0f && IsFarFromCar(away, reach + sqrtf(x * x + y * y + z * z) * 1.00001f, RoughlyAtMost(matters))) return;
+            }
             TriggerBounds now;
             CarTriggerDistanceAtState(*a.evaluator, judged, a.evaluator->scriptedInstructions[a.evaluator->scriptedObjectives[0].firstInstruction].x, matters, false, &now);
+            away = now.square;
+            awayFrom = at;
             if (now.known && static_cast<double>(now.least) >= matters) return;   // (no nearer, for sure)
             if (nearest.there && !(now.known && now.most < nearest.least)) settleNearest();
             if (!now.known || !(now.most < FLT_MAX)) { nearest.there = false; scores(timeMs, evaluationIndex, -1, nullptr); return; }
@@ -1273,11 +1305,13 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #endif
         later.kept.there = later.here.there = false;
         nearest.there = false;
+        away = 0.0f;
         {
             CudaSearchInputEvent event{}; std::uint32_t index = 0u, bits = 0u;
             MoveCoreRest<false>(its, lines, inputCursor, event, controlState, localBest, velocityHold, index, bits);
             nextEvent = event; evaluationIndex = index; flags = bits;
         }
+        if (speedAlone) fastest = fmaxf(fastestBefore, squareOf(localBest));
         // (the quads that are not the car's own, and its race)
         const bool partial = !CoreWide && (flags & CorePartial) != 0u;
         const std::uint32_t *const rest = partial ? a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords : its;
@@ -1691,7 +1725,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     EndTickWithClips(whole, state, judged.body.temporary.rotation, car.raceCompleted);
                     judged.raceClips = state.raceClips;
                 }
-                if (!CoreScripted && !copiesLast && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) CopyJudged(state, judged, reads);
+                const bool slower = program != nullptr && isSlower();   // (then a program that is asked for nothing else, and the conditions with it, need not be read)
+                if (!CoreScripted && !copiesLast && !(slower && speedFirst) && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) CopyJudged(state, judged, reads);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 experimental::TemporalHistory *const history = a.temporalWords != nullptr ? pastOf(slot) : nullptr;
                 if (shortPast) {
@@ -1717,13 +1752,16 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     }
                 }
                 if (!goesOn && publicTime >= a.evaluationStartTimeMs) {
-                    if (a.conditionInstructionCount != 0u && !rulesLast &&
+                    if (slower) {
+                        goesOn = true;
+                    } else if (a.conditionInstructionCount != 0u && !rulesLast &&
                         !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, iteration, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
                                            static_cast<double>(publicTime), previousValues, a.evaluator, stuntPoints, history)) {
                         goesOn = true;
                     } else if (kind == CudaSearchEvaluatorKind::Scripted) {
                         goesOn = true;
                         if (nearestLater) looksNearest(publicTime); else scores(publicTime, evaluationIndex, stuntPoints, history);
+                        if (speedAlone) fastest = fmaxf(fastest, squareOf(localBest));
                         reachesAll = bounded && localBest.valid && localBest.objectiveScores[0] >= 0.0;
                     }
                     if (goesOn) {
@@ -1755,7 +1793,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 } else if (looksLater && car.judging && checks != 0u && !(checkDistance < 1e300)) {   // (no better)
                 } else if (CoreStunts && kind == CudaSearchEvaluatorKind::StuntPoints && localBest.valid && static_cast<double>(stuntPoints < 0 ? 0 : stuntPoints) <= localBest.score) {
                     // (no more points than an earlier tick had, as in all ticks but those of a landing)
-                } else if (car.judging) {
+                } else if (car.judging && !isSlower()) {
                     if (looksLater) { if (later.kept.known || checks == 0u) settle(); else later.kept.there = false; }
                     if (!CoreJudges || kind != CudaSearchEvaluatorKind::StuntPoints) look.Place(state);
                     bool reported = car.evaluatorReported != 0u;
@@ -1789,7 +1827,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                             if (broken) sample.valid = false; else car.evaluatorReported = reported;
                         } else sample.valid = false;
                     }
-                    if (StrictlyBetter(sample, localBest, maximize)) localBest = sample;
+                    if (StrictlyBetter(sample, localBest, maximize)) { localBest = sample; if (speedAlone) fastest = fmaxf(fastest, squareOf(localBest)); }
                 }
                 ++evaluationIndex;
                 if (car.raceCompleted) finishes();   // (its finish ends an attempt for every target)
