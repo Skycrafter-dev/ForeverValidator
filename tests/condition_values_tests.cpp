@@ -2,7 +2,7 @@
 // the judge on the graphics card reads it, bit for bit: in a custom target, in
 // a condition, and in the readings of a new best: against the values in the
 // processor's car after the same drive.
-// <replays folder> [cuda|hip ...] [part=1/8]
+// <replays folder> [cuda|hip ...] [part=1/13]
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -42,7 +42,7 @@ struct Case {
     std::uint32_t fromMs;
     std::uint32_t untilMs;
     bool stunts;
-    int share = 0;   // (0: all of it; 1 to 4: a quarter, where all of it takes minutes)
+    int share = 0;   // (0: all of it; 1 to 5: a part of it, where all of it takes a card a minute)
 };
 
 constexpr Case Cases[] = {
@@ -50,11 +50,16 @@ constexpr Case Cases[] = {
         {"other car", "tmunlimiter-20-other-car.Replay.Gbx", 0u, 4000u, false},
         {"stunts", "stunts-late-finish.Replay.Gbx", 0u, 6000u, true},
         // (pitch past vertical, a checkpoint behind it; then the finish as well)
-        {"upside down", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false},
+        {"upside down, 1", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 1},
+        {"upside down, 2", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 2},
+        {"upside down, 3", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 3},
+        {"upside down, 4", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 4},
+        {"upside down, 5", "tmunlimiter-07-inverted.Replay.Gbx", 0u, 11000u, false, 5},
         {"finish, 1", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 1},
         {"finish, 2", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 2},
         {"finish, 3", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 3},
         {"finish, 4", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 4},
+        {"finish, 5", "tmunlimiter-11-inverted-checkpoint.Replay.Gbx", 0u, 10740u, false, 5},
 };
 
 struct Engine {
@@ -367,7 +372,8 @@ public:
         }
         if (mine(3)) Rules(values);
         if (mine(2)) Rules(operations);
-        if (mine(4)) Readings();
+        if (mine(4)) Readings(false);
+        if (mine(5)) Readings(true);
         std::cout << (failed_ == 0u ? "ok     " : "FAILED ") << engine_.name << ", " << one_.name << ": "
                   << values.size() << " values and " << operations.size() << " operations, " << compared_
                   << " results compared, " << failed_ << " differ" << std::endl;
@@ -503,8 +509,8 @@ private:
     }
 
     // What a new best's readings say, against a target of the same values
-    // judged on that one tick.
-    void Readings() {
+    // judged on that one tick. (The later half of them, or the one before.)
+    void Readings(bool later) {
         auto card = Plain(), single = Plain();
         card.evaluationStartTimeMs = card.evaluationEndTimeMs = one_.untilMs - 100;
         single.evaluationStartTimeMs = single.evaluationEndTimeMs = card.evaluationStartTimeMs;
@@ -514,7 +520,8 @@ private:
         const Batch got = Attempt(card, 1u);
         if (!got.bestValid || got.bestScoringReadings.size() != std::size(Fields)) return Bad("no readings of the new best");
         std::vector<Line> lines;
-        for (std::size_t i = 0u; i < std::size(Fields); ++i) {
+        const std::size_t half = std::size(Fields) / 2u;
+        for (std::size_t i = later ? half : 0u; i < (later ? std::size(Fields) : half); ++i) {
             const bool vector = i < 5u;
             const auto &reading = got.bestScoringReadings[i];
             ++compared_;
