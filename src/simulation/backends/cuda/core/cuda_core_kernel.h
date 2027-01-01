@@ -13,6 +13,7 @@ const void *CudaCoreSearchKernel();
 const void *CudaCoreTableSearchKernel();   // for a launch with a map table (near_table.cuh)
 const void *CudaCoreCarsTableSearchKernel();   // the same for other cars
 const void *CudaCoreClipsTableSearchKernel();   // and with race clips
+const void *CudaCoreWideTableSearchKernel();   // and with conditions and programs
 const void *CudaCoreWideSearchKernel();   // with conditions and programs, any car
 const void *CudaCoreJudgedSearchKernel();   // with conditions and programs, for what the plain one drives
 const void *CudaCoreJudgedTableSearchKernel();   // the same with a map table
@@ -26,6 +27,7 @@ cudaError_t SetCudaCoreConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreCarsTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreClipsTableConstants(const void *constants, std::size_t bytes);
+cudaError_t SetCudaCoreWideTableConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreWideConstants(const void *constants, std::size_t bytes);
 // With blocks that move: where each of so many surfaces (nearlist::MovedSurface) is at each clock (CudaSceneSurfacePlace, a row of surfaces after the
 // other), by the operations of the present kernel.

@@ -3,11 +3,13 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
 
 #include "simulation/backends/cuda/cuda_exact_math.cuh"
+#include "simulation/backends/cuda/cuda_race.cuh"
 #include "simulation/backends/cuda/cuda_state_layout.h"
 #include "simulation/backends/cuda/cuda_timeline_executor.h"
 
@@ -16,6 +18,74 @@ namespace forevervalidator::simulation::cuda::stunts {
 enum class Status : std::uint32_t {
     Success = 0u,
     EventCapacityExceeded = 1u,
+};
+
+// The same as CudaStuntState for a car that drives in the search core, without
+// its histories: those are in the car's record as they were when it was
+// written, and what the ticks since then pushed is at the same places of
+// another one.
+struct alignas(16) StuntsAtHand {
+    bool replayStuntsEnabled, replayStuntStateAvailable;
+    std::uint32_t replayStuntsTimeLimitMs;
+    std::uint32_t replayStuntsRaceStartTimeMs;
+    ReplayStuntSimulationState replayStuntState;
+    std::uint32_t stuntInputHistorySize;
+    std::uint32_t stuntLocationHistorySize;
+    GmIso4 stuntPreviousLocation;   // (as in CudaStuntState from here on)
+    GmIso4 stuntTakeoffLocation;
+    GmVec3 stuntRotation;
+    float stuntLandingDirection;
+    std::uint32_t stuntTakeoffTick;
+    std::uint32_t stuntLandingTick;
+    std::uint32_t stuntPreviousLandingTick;
+    std::uint32_t stuntChain;
+    std::uint32_t stuntComboWindowMs;
+    bool stuntInProgress;
+    bool stuntMasterJump;
+    bool stuntBadLanding;
+    CudaOptional<std::uint32_t> stuntScoreAtTimeLimit;
+    std::uint32_t stuntFigureScores[39];
+    std::uint32_t stuntsScore;
+    struct { std::uint32_t count; } events;   // (behind CudaStuntState in a record)
+    std::uint32_t pushed;   // how many ticks since the record was written
+    CudaStuntState *record;
+    CudaStuntState *latest;
+
+    static constexpr std::uint32_t Head = offsetof(CudaStuntState, stuntInputHistory) / 4u,
+            Tail = offsetof(CudaStuntState, stuntPreviousLocation) / 4u, Words = sizeof(CudaStuntState) / 4u + 1u;
+    __device__ __forceinline__ void Load(CudaStuntState *from, CudaStuntState *now) {
+        static_assert(Head + 2u == offsetof(StuntsAtHand, stuntPreviousLocation) / 4u &&
+                      offsetof(StuntsAtHand, events) / 4u == Head + 2u + Words - 1u - Tail && offsetof(StuntsAtHand, stuntInputHistorySize) / 4u == Head);
+        const auto *const words = reinterpret_cast<const std::uint32_t *>(from);
+        auto *const here = reinterpret_cast<std::uint32_t *>(this);
+        race::LoadWords(words, here, Head);
+        race::LoadWords(words + Tail, here + Head + 2u, Words - Tail);
+        stuntInputHistorySize = from->stuntInputHistorySize;
+        stuntLocationHistorySize = from->stuntLocationHistorySize;
+        pushed = 0u;
+        record = from;
+        latest = now;
+    }
+    // To where it was loaded from. ('this' stays as it is: what was pushed is in both then.)
+    __device__ __forceinline__ void Save() {
+        auto *const words = reinterpret_cast<std::uint32_t *>(record);
+        const auto *const here = reinterpret_cast<const std::uint32_t *>(this);
+#pragma unroll 1
+        for (std::uint32_t w = 0u; w < Head; ++w) words[w] = here[w];
+#pragma unroll 1
+        for (std::uint32_t w = Tail; w < Words; ++w) words[w] = here[w - Tail + Head + 2u];
+        record->stuntInputHistorySize = stuntInputHistorySize;
+        record->stuntLocationHistorySize = stuntLocationHistorySize;
+#pragma unroll 1
+        for (std::uint32_t k = 1u; k <= pushed && k <= 32u; ++k) {
+            const std::uint32_t input = (stuntInputHistorySize + 32u - k) % 32u, location = (stuntLocationHistorySize + 40u - k) % 20u;
+            const CTrackManiaRace::ReplayStuntInputSnapshot snapshot = latest->stuntInputHistory[input];
+            record->stuntInputHistory[input] = snapshot;
+            if (k > 20u) continue;
+            const GmIso4 there = latest->stuntLocationHistory[location];
+            record->stuntLocationHistory[location] = there;
+        }
+    }
 };
 
 namespace detail {
@@ -232,7 +302,36 @@ __device__ inline void Push(
     size = oldest + 1u == Capacity ? Capacity : size + 1u;
 }
 
-__device__ inline void Reset(CudaStuntState &race) {
+// An entry of a race's histories by its place.
+__device__ inline CTrackManiaRace::ReplayStuntInputSnapshot InputAt(
+        const CudaStuntState &race, std::uint32_t place) {
+    return race.stuntInputHistory[place];
+}
+__device__ inline GmIso4 LocationAt(
+        const CudaStuntState &race, std::uint32_t place) {
+    return race.stuntLocationHistory[place];
+}
+// Whether the entry there is one of the last so many.
+template <std::uint32_t Capacity>
+__device__ inline bool IsLatest(
+        std::uint32_t size, std::uint32_t place, std::uint32_t pushed) {
+    const std::uint32_t newest =
+            size < Capacity ? size - 1u : (size - 1u) % Capacity;
+    return (newest + Capacity - place) % Capacity < pushed;
+}
+__device__ inline CTrackManiaRace::ReplayStuntInputSnapshot InputAt(
+        const StuntsAtHand &race, std::uint32_t place) {
+    return (IsLatest<32u>(race.stuntInputHistorySize, place, race.pushed)
+                    ? race.latest : race.record)->stuntInputHistory[place];
+}
+__device__ inline GmIso4 LocationAt(
+        const StuntsAtHand &race, std::uint32_t place) {
+    return (IsLatest<20u>(race.stuntLocationHistorySize, place, race.pushed)
+                    ? race.latest : race.record)->stuntLocationHistory[place];
+}
+
+template <typename Race>
+__device__ inline void Reset(Race &race) {
     race.stuntRotation = {};
     race.stuntTakeoffTick = UINT32_MAX;
     race.stuntLandingTick = UINT32_MAX;
@@ -241,8 +340,8 @@ __device__ inline void Reset(CudaStuntState &race) {
     race.stuntBadLanding = false;
     race.stuntLandingDirection = 0.0f;
     if (race.stuntLocationHistorySize != 0u) {
-        race.stuntPreviousLocation = race.stuntLocationHistory[
-                Oldest<20u>(race.stuntLocationHistorySize)];
+        race.stuntPreviousLocation = LocationAt(
+                race, Oldest<20u>(race.stuntLocationHistorySize));
     } else if (race.replayStuntStateAvailable) {
         race.stuntPreviousLocation =
                 race.replayStuntState.vehicleLocation;
@@ -251,21 +350,31 @@ __device__ inline void Reset(CudaStuntState &race) {
     }
 }
 
-__device__ inline void PushInput(CudaStuntState &race) {
+template <typename Race>
+__device__ inline CTrackManiaRace::ReplayStuntInputSnapshot InputNow(
+        const Race &race) {
     CTrackManiaRace::ReplayStuntInputSnapshot snapshot;
     snapshot.tickTimeMs = race.replayStuntState.tickTimeMs;
     snapshot.lastChangeTimeMs =
             race.replayStuntState.inputLastChangeTimeMs;
-    Push(race.stuntInputHistory, race.stuntInputHistorySize, snapshot);
+    return snapshot;
 }
-
-__device__ inline void PushLocation(CudaStuntState &race) {
+__device__ inline void PushTick(CudaStuntState &race) {
+    Push(race.stuntInputHistory, race.stuntInputHistorySize, InputNow(race));
     Push(race.stuntLocationHistory, race.stuntLocationHistorySize,
          race.replayStuntState.vehicleLocation);
 }
+__device__ inline void PushTick(StuntsAtHand &race) {
+    Push(race.latest->stuntInputHistory, race.stuntInputHistorySize,
+         InputNow(race));
+    Push(race.latest->stuntLocationHistory, race.stuntLocationHistorySize,
+         race.replayStuntState.vehicleLocation);
+    ++race.pushed;
+}
 
+template <typename Race>
 __device__ inline bool IsStuntTimeOver(
-        const CudaStuntState &race,
+        const Race &race,
         std::uint32_t tick) {
     if (race.replayStuntsRaceStartTimeMs == UINT32_MAX ||
         race.replayStuntsRaceStartTimeMs >= tick) {
@@ -275,8 +384,9 @@ __device__ inline bool IsStuntTimeOver(
            tick - race.replayStuntsRaceStartTimeMs;
 }
 
+template <typename Race>
 __device__ inline bool IsMasterJump(
-        const CudaStuntState &race,
+        const Race &race,
         std::uint32_t startTimeMs,
         std::uint32_t endTimeMs) {
     const std::uint32_t queryStart =
@@ -289,10 +399,22 @@ __device__ inline bool IsMasterJump(
     bool found = false;
     constexpr std::uint32_t Capacity = 32u;
     const std::uint32_t oldest = Oldest<Capacity>(race.stuntInputHistorySize);
-    for (std::uint32_t index = race.stuntInputHistorySize - oldest;
-         index != 0u; --index) {
+    std::uint32_t last = race.stuntInputHistorySize - oldest;
+    if constexpr (std::is_same_v<Race, StuntsAtHand>) {
+        // (One entry a tick, so its place is known but for ticks without one:
+        // each read is a wait for the card's memory.)
+        const std::uint32_t now = race.replayStuntState.tickTimeMs,
+                            period = race.replayStuntState.inputQueryTimeOffsetMs;
+        const std::uint32_t back = now > queryEnd && period != 0u
+                ? (now - queryEnd + period - 1u) / period : 0u;
+        if (back != 0u && back < last &&
+            InputAt(race, (oldest + last - back) % Capacity).tickTimeMs > queryEnd) {
+            last -= back;
+        }
+    }
+    for (std::uint32_t index = last; index != 0u; --index) {
         const auto candidate =
-                race.stuntInputHistory[(oldest + index - 1u) % Capacity];
+                InputAt(race, (oldest + index - 1u) % Capacity);
         if (candidate.tickTimeMs <= queryEnd) {
             selected = candidate;
             found = true;
@@ -345,7 +467,8 @@ __device__ inline Status AppendEvent(
     return Status::Success;
 }
 
-__device__ inline void UpdateRotation(CudaStuntState &race) {
+template <typename Race>
+__device__ inline void UpdateRotation(Race &race) {
     const GmMat3 relative = MultiplyByTranspose(
             race.replayStuntState.vehicleLocation.rotation,
             race.stuntPreviousLocation.rotation);
@@ -360,9 +483,9 @@ __device__ inline void UpdateRotation(CudaStuntState &race) {
             race.replayStuntState.vehicleLocation;
 }
 
-template <typename Events>
+template <typename Race, typename Events>
 __device__ inline Status Compute(
-        CudaStuntState &race,
+        Race &race,
         Events &stuntEvents) {
     if (!race.replayStuntsEnabled ||
         race.stuntLandingTick == UINT32_MAX) {
@@ -582,7 +705,8 @@ __device__ inline void Configure(
     detail::Reset(stunts);
 }
 
-__device__ inline void ApplyRespawnPenalty(CudaStuntState &race) {
+template <typename Race>
+__device__ inline void ApplyRespawnPenalty(Race &race) {
     if (!race.replayStuntsEnabled) return;
     const std::uint32_t penalty =
             race.stuntsScore < detail::RespawnPenalty
@@ -613,9 +737,9 @@ __device__ inline Status ApplyTimePenalty(
             false, false, false, 0u);
 }
 
-template <typename Events>
+template <typename Race, typename Events>
 __device__ inline Status UpdateState(
-        CudaStuntState &race,
+        Race &race,
         Events &stuntEvents,
         const ReplayStuntSimulationState &state) {
     race.replayStuntState = state;
@@ -639,8 +763,7 @@ __device__ inline Status UpdateState(
         }
         return Status::Success;
     }
-    detail::PushInput(race);
-    detail::PushLocation(race);
+    detail::PushTick(race);
 
     const bool hasGroundContact =
             race.replayStuntState.hasWheelContact ||

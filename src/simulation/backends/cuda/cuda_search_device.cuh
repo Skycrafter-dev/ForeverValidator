@@ -1379,6 +1379,29 @@ __device__ __noinline__ void AdvanceTemporalHistory(
                           stuntPoints, history);
 }
 
+// The car's speed against a number, which most conditions are, where floats can
+// tell: a card does doubles at a 64th of their rate. False: they cannot, or it
+// is something else. (The square in floats is off by less than 2e-7 of it, as
+// that of the number is.)
+__device__ __forceinline__ bool SpeedComparison(
+        const CudaSearchConditionInstruction *instructions, std::uint32_t count,
+        const CudaCandidatePhysicsState &state, bool *holds) {
+    if (count != 3u) return false;
+    const auto value = instructions[0].opcode, number = instructions[1].opcode, comparison = instructions[2].opcode;
+    const auto source = instructions[0].value;
+    const float than = static_cast<float>(instructions[1].x);
+    const bool greater = comparison == CudaSearchConditionOpcode::Greater || comparison == CudaSearchConditionOpcode::GreaterOrEqual;
+    if (value != CudaSearchConditionOpcode::Scalar || number != CudaSearchConditionOpcode::Constant ||
+        (!greater && comparison != CudaSearchConditionOpcode::Less && comparison != CudaSearchConditionOpcode::LessOrEqual) ||
+        (source != CudaSearchConditionValue::Speed && source != CudaSearchConditionValue::LocalSpeed)) return false;
+    const GmVec3 speed = source == CudaSearchConditionValue::Speed ? state.body.current.linearSpeed : ConditionLocalSpeed(state.body.current);
+    const float square = speed.x * speed.x + speed.y * speed.y + speed.z * speed.z, limit = than * than;
+    if (!(than >= 0.0f && square > 1.0e-30f && square < 1.0e30f && limit < 1.0e30f)) return false;
+    const bool more = square * (1.0f - 1.0e-6f) > limit * (1.0f + 1.0e-6f), less = square * (1.0f + 1.0e-6f) < limit * (1.0f - 1.0e-6f);
+    *holds = greater ? more : less;
+    return more || less;
+}
+
 __device__ bool EvaluateCondition(
         const CudaSearchConditionInstruction *instructions,
         std::uint32_t instructionCount,
@@ -1392,6 +1415,10 @@ __device__ bool EvaluateCondition(
         const CudaSearchEvaluatorConfiguration *geometry,
         std::int64_t stuntPoints = -1,
         const experimental::TemporalHistory *history = nullptr) {
+#if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
+    bool holds = false;
+    if (SpeedComparison(instructions, instructionCount, state, &holds)) return holds;
+#endif
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,
             lastImprovementTimeSeconds, lastRestartTimeSeconds,
