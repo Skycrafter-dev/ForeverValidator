@@ -97,9 +97,10 @@ constexpr Replay Replays[] = {
         // Scripts with classes, a script that writes curves, and one that puts
         // the start elsewhere. (The first and last do so much in each frame
         // that a thread of a card runs some 25 ticks a second in the exact
-        // engine.)
+        // engine; the first's searches 3 or 4: 20 s for 70 ticks, so they have
+        // 56.)
         {"tmunlimiter-20-script-first-format.Replay.Gbx", 0u, 0u, 2500u,
-         0u, 0u, 1200u},
+         0u, 0u, 1060u},
         {"tmunlimiter-20-script-curve.Replay.Gbx"},
         {"tmunlimiter-20-script-start.Replay.Gbx", 0u, 0u, 2500u,
          0u, 0u, 1200u},
@@ -115,6 +116,13 @@ constexpr Replay Replays[] = {
         {"stunts-late-finish.Replay.Gbx", 65700u},
 };
 
+std::uint32_t LongestMs(const Replay &replay) {
+    return replay.finishesBeforeMs != 0u ? replay.finishesBeforeMs
+           : replay.nearFinishAtMs != 0u ? replay.nearFinishAtMs
+           : replay.untilMs != 0u ? replay.untilMs
+                                         : RaceMs;
+}
+
 // The searches of one test: a replay's, or, where these would take a graphics
 // card most of a minute, one of them or one batch of one.
 enum class Cut { None, Searches, Batches };
@@ -122,6 +130,10 @@ enum class Cut { None, Searches, Batches };
 Cut CutOf(const Replay &replay) {
     if (std::strstr(replay.name, "20-script-first-format") != nullptr) {
         return Cut::Batches;
+    }
+    if (std::strstr(replay.name, "20-moving-finish") != nullptr ||
+        std::strstr(replay.name, "20-trigger-curve") != nullptr) {
+        return LongestMs(replay) == RaceMs ? Cut::Searches : Cut::None;
     }
     return std::strstr(replay.name, "11-clip-frames") != nullptr ||
                    std::strstr(replay.name, "20-early-other-car") != nullptr ||
@@ -150,13 +162,6 @@ std::string ReadFile(const std::string &path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file),
             std::istreambuf_iterator<char>()};
-}
-
-std::uint32_t LongestMs(const Replay &replay) {
-    return replay.finishesBeforeMs != 0u ? replay.finishesBeforeMs
-           : replay.nearFinishAtMs != 0u ? replay.nearFinishAtMs
-           : replay.untilMs != 0u ? replay.untilMs
-                                         : RaceMs;
 }
 
 struct Search {
