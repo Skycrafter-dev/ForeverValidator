@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <string_view>
 
 #include "engine/scripts/script_memory.h"
 #include "engine/scripts/script_tuning.h"
@@ -456,6 +457,42 @@ bool RaceScriptsChangeBlock(const RaceScriptPlan &plan,
     return plan.image.constants[state] != 0u;
 }
 
+namespace {
+
+// Whether scripts use a property of the car other than these. The search keeps
+// these as they are; of the rest it works out what it needs itself.
+bool LooksClosely(const TMUnlimiterMapScripts &scripts) {
+    static constexpr std::string_view Kept[] = {
+            "HmsDyna.currentState",
+            "HmsStateDyna.rotation", "HmsStateDyna.location",
+            "HmsStateDyna.linearSpeed", "HmsStateDyna.addLinearSpeed",
+            "HmsStateDyna.angularSpeed",
+            "SimulationWheel.realTimeState",
+            "RealTimeState.damperAbsorbVal", "RealTimeState.hasGroundContact",
+            "RealTimeState.contactMaterialId", "RealTimeState.isSliding",
+            "VehicleCar.maxLinearSpeed", "VehicleCar.isFreeWheeling",
+            "VehicleCar.syncVehicleState", "VehicleCar.prevSyncVehicleState",
+            "VehicleCar.hasAnyContact", "VehicleCar.hasAnyBodyContact",
+            "VehicleCar.hasAnyLateralContact"};
+    // (VehicleCarState is as the last frame had it, whoever drives.)
+    static constexpr std::string_view Car[] = {
+            "HmsDyna.", "HmsStateDyna.", "SimulationWheel.", "RealTimeState.",
+            "State.", "VehicleCar.", "Engine."};
+    for (const std::string &property : scripts.properties) {
+        const bool ofCar = std::any_of(
+                std::begin(Car), std::end(Car), [&](std::string_view type) {
+                    return property.compare(0u, type.size(), type) == 0;
+                });
+        if (ofCar && std::find(std::begin(Kept), std::end(Kept), property) ==
+                             std::end(Kept)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
         const std::vector<std::string> &carNames,
@@ -469,6 +506,7 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     const TMUnlimiterMapScripts &scripts =
             clips.scripts != nullptr ? *clips.scripts : none;
     plan.image = scripts.image;
+    plan.looksClosely = LooksClosely(scripts);
     FactWriter out(plan.image);
     ScriptFacts &facts = plan.facts;
 

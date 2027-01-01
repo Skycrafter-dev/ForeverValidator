@@ -529,9 +529,9 @@ struct CudaSearchExecutor::Impl {
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
     bool coreHasClips = false;
-    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, coreJudged = false, coreFinishes = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, corePlainScripts = false, coreJudged = false, coreFinishes = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
     std::uint32_t coreReads = ReadsAll;
-    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : coreFinishes ? CudaCoreFinishSearchKernel() : CudaCoreSearchKernel(); }
+    const void *CoreKernel() const { return corePlainScripts ? CudaCorePlainScriptSearchKernel() : coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : coreFinishes ? CudaCoreFinishSearchKernel() : CudaCoreSearchKernel(); }
     const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreRich ? CudaCoreWideTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : coreFinishes ? CudaCoreFinishTableSearchKernel() : coreJudged ? CudaCoreJudgedTableSearchKernel() : CudaCoreTableSearchKernel(); }
     static bool MeasuresFinishes() {
         static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
@@ -616,10 +616,16 @@ struct CudaSearchExecutor::Impl {
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
         std::vector<nearlist::Drive> drives;
-        if (clips) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any, coreBodies);
-        if (clips && !coreScripted) FillClipCars(*coreConstants, car.data(), drives, coreBodies);
-        if (coreConstants->clipCars.table != 0u) drives.clear();
-        coreClips = coreConstants->clipCars.table != 0u && !judged && !movers;
+        // (Scripts that look at what the core leaves behind get the present kernel's forces; so does, for a tick, a car of which scripts have changed a number.)
+        const bool sets = coreScripted ? packed.scripts.looksClosely == 0u && std::getenv("FOREVERVALIDATOR_NO_SCRIPT_DRIVES") == nullptr : clips;
+        corePlainScripts = coreScripted && !judged && packed.scripts.looksClosely == 0u && CudaCorePlainScriptSearchKernel() != nullptr && std::getenv("FOREVERVALIDATOR_NO_PLAIN_SCRIPT_CORE") == nullptr;
+        if (sets) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any, coreBodies);
+        if (sets) FillClipCars(*coreConstants, car.data(), drives, coreBodies);
+        if (coreScripted && coreConstants->clipCars.table == 0u) { coreConstants->drive.covered = 0u; coreConstants->drive.waterNear = -INFINITY; }
+        if (coreScripted && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: scripts that look %s, %zu sets of numbers (%zu driven by the core's forces), %s\n", sets ? "at nothing special" : "closely", drives.size(),
+                static_cast<std::size_t>(std::count_if(drives.begin(), drives.end(), [](const nearlist::Drive &one) { return one.covered != 0u; })), coreConstants->clipCars.table != 0u ? "in the constant memory" : "no room for them");
+        if (coreConstants->clipCars.table != 0u || coreScripted) drives.clear();
+        coreClips = coreConstants->clipCars.table != 0u && !judged && !movers && !coreScripted;
         coreConstants->any.configuration = configuration.deviceStaticConfiguration;
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
@@ -640,7 +646,7 @@ struct CudaSearchExecutor::Impl {
         const bool tabled = properties.major >= 8 && !coreScripted && !movers && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
-        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : coreJudged ? "plain judged" : coreFinishes ? "plain finish" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", corePlainScripts ? "plain scripts, " : "", coreWide ? "wide" : coreJudged ? "plain judged" : coreFinishes ? "plain finish" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const nearlist::MoverRows rows = nearlist::RowsOfMovers(scene.data(), built, configuration.branchState.raceClips.blockClockMs, configuration.tickDurationMs, movers ? static_cast<std::uint32_t>(configuration.baselineTicks.size()) + 1u : 0u);
@@ -2385,11 +2391,12 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
+            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : corePlainScripts ? 13 : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
                 error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreRich ? SetCudaCoreWideTableConstants : coreWide ? SetCudaCoreCarsTableConstants : coreFinishes ? SetCudaCoreFinishTableConstants : coreJudged ? SetCudaCoreJudgedTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
+                        corePlainScripts ? SetCudaCorePlainScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreJudged ? SetCudaCoreJudgedConstants(coreConstants.get(), sizeof(CoreConstants)) :

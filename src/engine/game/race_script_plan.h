@@ -29,6 +29,8 @@ struct RaceScriptPlan {
     std::vector<std::uint32_t> placementOfNumber;
     // Blocks that stay in place can lose their collision.
     bool switchesStaticBlocks = false;
+    // Scripts may look at something of the car that a search need not keep.
+    bool looksClosely = false;
 
     bool Handles(forevervalidator::scripts::ScriptEvent event) const;
 };

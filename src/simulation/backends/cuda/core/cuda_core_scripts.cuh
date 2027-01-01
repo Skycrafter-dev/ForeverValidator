@@ -16,7 +16,7 @@ struct AsksScripts {
 };
 
 // The words that a candidate's scripts begin with (race_scripts::OpenLaunch). start: at the branch, or where it begins.
-__device__ __noinline__ void StartScripts(const CudaRaceScriptLaunch &launch, const std::uint32_t *start, std::uint32_t slot) {
+__device__ __noinline__ static void StartScripts(const CudaRaceScriptLaunch &launch, const std::uint32_t *start, std::uint32_t slot) {
     std::uint32_t *const words = launch.words + static_cast<std::uint64_t>(slot) * launch.places.words;
     words[launch.places.installed] = 0u;
     if (start == nullptr) return;
@@ -52,7 +52,7 @@ struct ScriptsAtHand {
 
 // A car's scripts for its turn, from the words as the car's record goes with them; and as they were then, if the turn's ticks do
 // not count after all.
-__device__ __noinline__ void OpenScripts(ScriptsAtHand &hand, ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
+__device__ __noinline__ static void OpenScripts(ScriptsAtHand &hand, ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
     run = race_scripts::Open(state, static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), static_cast<const CudaPackedSceneHeader *>(scene), launch.places,
                              launch.words + static_cast<std::uint64_t>(slot) * launch.places.words);
     run.sized = run.packed->shapeCount != 0u;
@@ -73,12 +73,12 @@ __device__ __noinline__ void OpenScripts(ScriptsAtHand &hand, ScriptRun &run, Cu
     }
     if (hand.there == nullptr) run.Keep();
 }
-__device__ __noinline__ void TakeBackScripts(ScriptsAtHand &hand, ScriptRun &run) {
+__device__ __noinline__ static void TakeBackScripts(ScriptsAtHand &hand, ScriptRun &run) {
     if (hand.there == nullptr) ScriptsAtHand::Copy(reinterpret_cast<std::uint32_t *>(run.state), run.kept);
     run.installed[0] = 0u;
 }
 // The end of a turn.
-__device__ __noinline__ void SaveScripts(const ScriptsAtHand &hand) {
+__device__ __noinline__ static void SaveScripts(const ScriptsAtHand &hand) {
     if (hand.there != nullptr) ScriptsAtHand::Copy(hand.there, hand.words);
 }
 // The car's numbers for the physics: what many cars have in common, as long as no script has changed any. (Where scripts change its size, always its own: they do it within a tick, too.)
@@ -87,14 +87,14 @@ __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Numbers(co
 }
 
 // All that a tick does before its physics.
-__device__ __noinline__ void BeginTickWithScripts(ScriptRun &run, CudaCandidatePhysicsState &state, const CudaControlTick &tick, const ReplayScriptInputs &inputs) {
+__device__ __noinline__ static void BeginTickWithScripts(ScriptRun &run, CudaCandidatePhysicsState &state, const CudaControlTick &tick, const ReplayScriptInputs &inputs, bool closely) {
     state.incrementalRespawnCount += race_scripts::BeforePhysics(run, tick, inputs);
-    state.body.temporary = state.body.current;
+    if (closely) state.body.temporary = state.body.current; else CopyMotion(state.body.current, state.body.temporary);
 }
 
 // ... and after it. previousPosition, previousVelocity: before the tick's scripts.
-__device__ __noinline__ void EndTickWithScripts(ScriptRun &run, CudaCandidatePhysicsState &state, const GmVec3 &previousPosition, const GmVec3 &previousVelocity) {
-    if (state.body.dynamicActive) state.body.write = state.body.temporary;
+__device__ __noinline__ static void EndTickWithScripts(ScriptRun &run, CudaCandidatePhysicsState &state, const GmVec3 &previousPosition, const GmVec3 &previousVelocity, bool closely) {
+    if (state.body.dynamicActive) { if (closely) state.body.write = state.body.temporary; else CopyPlace(state.body.temporary, state.body.write); }
     state.body.temporary.position = previousPosition;
     state.body.temporary.linearSpeed = previousVelocity;
     state.incrementalRespawnCount += race_scripts::Stepped(run);

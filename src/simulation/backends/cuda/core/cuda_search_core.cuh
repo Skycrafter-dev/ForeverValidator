@@ -13,7 +13,11 @@
 #endif
 
 // The wide core: conditions, programs as the target, cars of any kind.
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS)
+#define SimulateSearchCoreKernel SimulateSearchCorePlainScriptKernel
+#define CudaCoreSearchKernel CudaCorePlainScriptSearchKernel
+#define SetCudaCoreConstants SetCudaCorePlainScriptConstants
+#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
 #define SimulateSearchCoreKernel SimulateSearchCoreScriptKernel
 #define CudaCoreSearchKernel CudaCoreScriptSearchKernel
 #define SetCudaCoreConstants SetCudaCoreScriptConstants
@@ -817,13 +821,16 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const std::int64_t evaluationEndTimeMs = a.evaluationStartTimeMs + static_cast<std::int64_t>(a.evaluationTickCount - 1u) * a.tickDurationMs;
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
-    const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips ? a.kinds : nullptr, (CoreRich && !CoreScripted) || CoreClips ? Constants().clipCars : nearlist::ClipCars{}
+    const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips || CoreScripted ? a.kinds : nullptr, CoreRich || CoreClips || CoreScripted ? Constants().clipCars : nearlist::ClipCars{}
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
         , a.map
 #elif defined(FOREVERVALIDATOR_CORE_MOVES)
         , nearlist::Moved{a.movers, a.movedSurfaces, a.movedPlaces, a.moverCount, a.movedCount, a.moverFirstMs, a.moverStepMs, a.movedPlaces != nullptr ? a.moverRows : 0u, a.moverReach}
 #elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        , static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration)->scripts.shapeCount != 0u
+        , whole->scripts.shapeCount != 0u
+#if !defined(FOREVERVALIDATOR_CORE_OTHERS)
+        , whole->scripts.looksClosely != 0u
+#endif
 #endif
     };
 
@@ -890,7 +897,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
 #endif
     car.Empty();
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
     car.clipBodies = a.clipBodies;
@@ -1350,7 +1357,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         progressBefore = ProgressOf(state);
                         cuda::race::AwaitEvent(state.race, AwaitedEvent(*a.evaluator, state.race.progress.requiredCheckpointCount));
                     }
-                    car.Begin(configuration, tick);
+                    car.Begin(configuration, tick, memory.closely);
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
                     car.Size(memory);
 #endif
@@ -1479,7 +1486,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             bool goesOn = false;   // nothing of this tick is judged any more
             [[maybe_unused]] bool reachesAll = false;   // (no later tick can be better)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            cuda::core::EndTickWithScripts(car.scripts, state, previousPosition, previousVelocity);
+            cuda::core::EndTickWithScripts(car.scripts, state, previousPosition, previousVelocity, memory.closely);
             if (car.scripts.Failed()) {
                 a.statuses[slot] = car.scripts.unsupported ? DeviceCandidateStatus::CapacityExceeded : DeviceCandidateStatus::ScriptMemoryExceeded;
                 ends(localBest);

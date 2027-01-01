@@ -45,6 +45,13 @@ struct NearMemory {
 #endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     bool sized = false;                // scripts change the car's size: 'kinds' has one for each car that is driven at once, 32 for a warp, which the card makes (Lane::Size)
+#if defined(FOREVERVALIDATOR_CORE_OTHERS)
+    static constexpr bool closely = false;   // (those that do have the other kernel)
+#else
+    bool closely = true;               // scripts look at more of the car than the core keeps (RaceScriptPlan::looksClosely)
+#endif
+#else
+    static constexpr bool closely = false;
 #endif
 };
 
@@ -53,12 +60,12 @@ struct NoLook {
     __device__ __forceinline__ void operator()(const CudaCandidatePhysicsState &) const {}
 };
 
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
 // A car whose numbers are worked out from what it has now.
 template <typename State>
-__device__ __noinline__ bool RespondAnyhow(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader &numbers, State &state, nl::Touches &touches, CudaCarKept &kept) {
+__device__ __noinline__ bool RespondAnyhow(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader &numbers, State &state, nl::Touches &touches, CudaCarKept &kept, bool closely = true) {
     const nl::Answer its = nl::AnswerOf(numbers, state.body.parameters, exact::Divide(1.0f, state.body.parameters.mass));
-    return nl::RespondTogether(scene, its, state, touches, kept);
+    return nl::RespondTogether(scene, its, state, touches, kept, true, closely);
 }
 #endif
 
@@ -82,7 +89,7 @@ __device__ __forceinline__ bool PassesWaypoint(const CudaPackedSceneHeader *scen
 }
 
 // The shapes of the car as a script has scaled them. False: not a car for the core.
-__device__ __noinline__ bool MakeKind(nl::Kind &own, const CudaPackedStaticConfigurationHeader *numbers) { return nl::MakeCar(numbers, own.car, &own.any); }
+__device__ __noinline__ static bool MakeKind(nl::Kind &own, const CudaPackedStaticConfigurationHeader *numbers) { return nl::MakeCar(numbers, own.car, &own.any); }
 
 // The answer in such a substep: the present kernel's own, for the script looks at all of the car in the middle of it, and may change it.
 template <typename State>
@@ -116,7 +123,7 @@ struct Lane {
     bool sizeKnown = true;
 #endif
     nl::Mine mine;
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
     // The configuration outside of the constant memory, with race clips the first of the car's sets of numbers; and what the forces
     // need of each (null: there is one set, and it is in the constant memory).
     const CudaPackedStaticConfigurationHeader *firstConfiguration = nullptr;
@@ -165,7 +172,7 @@ struct Lane {
     static constexpr bool Seen = false;
 #endif
     // (whether race clips may give the car other shapes)
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
     static constexpr bool Kinds = true;
 #else
     static constexpr bool Kinds = false;
@@ -345,7 +352,7 @@ struct Lane {
     float split = 0.0f, remaining = 0.0f;
 
     // A car's tick begins: the car alone.
-    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick) {
+    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick, [[maybe_unused]] bool closely) {
         auto &body = state.body;
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
@@ -356,7 +363,8 @@ struct Lane {
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        BeginTickWithScripts(scripts, state, tick, scriptInputs);
+        BeginTickWithScripts(scripts, state, tick, scriptInputs, closely);
+        kept.bodyConstants = false;   // (they may have changed the body)
 #endif
         const float dt = __int2float_rn(static_cast<std::int32_t>(state.world.schemePeriodMs)) * 0.001f;
         const GmVec3 &linear = body.current.linearSpeed, &angular = body.current.angularSpeed;
@@ -384,7 +392,20 @@ struct Lane {
         {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = !goes || (sizeKnown && nl::MoveAnyhow(state, Numbers(scripts), kept, step, first != 0u));
+            // (by the numbers in the constant memory while they are the car's: no script has written any, and the forces would leave the body as it is)
+            const nl::ClipCars &clips = memory.clips;
+            const char *const base = reinterpret_cast<const char *>(&drive);
+            if (goes && first != 0u) {
+                const bool plain = clips.table != 0u && scripts.written == 0u && !scripts.materialsWritten && scripts.setup == state.raceClips.setup && (sizeX | sizeY | sizeZ) == 0u && body.dynamicActive &&
+                                   body.parameters.maxStepDistance == body.physicalParameters.physicalResponseCoefB;
+                itsClips = plain ? nl::FindClipCar(base, clips, state) : nl::ClipCar{clips.headers, 0u, 0u};
+                if (itsClips.answer == 0u) itsClips = nl::ClipCar{clips.headers, 0u, 0u};
+            }
+            const nl::Drive &its = *reinterpret_cast<const nl::Drive *>(base + itsClips.drive);
+            const auto *const numbers = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(base + itsClips.header);
+            GmVec3 gravity = its.gravity;
+            if (itsClips.drive != 0u && numbers->raceClips.gravityVaries != 0u) gravity = state.raceClips.gravity;
+            const bool moved = nl::MoveCar(its, gravity, numbers, state, kept, step, first != 0u, memory.any, Numbers(scripts), goes && sizeKnown, memory.closely) && (sizeKnown || !goes);
 #elif defined(FOREVERVALIDATOR_CORE_OTHERS)
             const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole, goes);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
@@ -468,10 +489,19 @@ struct Lane {
                 const bool answered = RespondWithScripts(scene, scripts, state, touches, itsKept);
                 kept = itsKept;
                 Size(memory);
+                first = 1u;   // (the script may have changed anything: what goes by what the car was is made anew)
+                kept.bodyConstants = false;
                 if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
                 else if (finishes != 0u && state.race.progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
             } else {
-            const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
+            const nl::Answer &its = *reinterpret_cast<const nl::Answer *>(reinterpret_cast<const char *>(&drive) + itsClips.answer);
+            if (itsClips.answer == 0u) {
+                nl::Touches itsTouches = touches; CudaCarKept itsKept = kept;
+                const bool answered = RespondAnyhow(scene, *Numbers(scripts), state, itsTouches, itsKept, memory.closely);
+                kept = itsKept;
+                if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
+                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere; left = 0u; has = 0u; }
+            } else
 #else   // (race clips change the car's numbers: from the car as it is, unless what is at hand is surely that)
             const char *const base = reinterpret_cast<const char *>(&drive);
             const bool clips = clipDrives != nullptr || memory.clips.table != 0u, known = !clips || (memory.clips.table != 0u && itsClips.answer != 0u);
@@ -484,7 +514,7 @@ struct Lane {
                 else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | (TimesFinishes ? left << 8u : 0u); left = 0u; has = 0u; }
             } else
 #endif
-            if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
+            if (!nl::RespondTogether(scene, its, state, touches, kept, true, memory.closely)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
             else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | (TimesFinishes ? left << 8u : 0u); left = 0u; has = 0u; }
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
