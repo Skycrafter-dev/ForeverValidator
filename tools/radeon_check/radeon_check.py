@@ -95,7 +95,7 @@ KINDS = (("SearchCoreScriptKernel", "new, maps with scripts"), ("SearchCorePlain
          ("SearchCoreWideKernel", "new, clips and other cars with conditions, programs or stunts"), ("SearchCoreJudgedKernel", "new, Stadium with conditions, programs or stunts"),
          ("SearchCoreFinishKernel", "new, Stadium at a finish"), ("SearchCoreKernel", "new, Stadium"),
          ("SearchCoreTableKernel", TABLE), ("SearchCoreClipsTableKernel", TABLE), ("SearchCorePlainScriptTableKernel", TABLE), ("SearchCoreCarsTableKernel", TABLE),
-         ("SearchCoreWideTableKernel", TABLE), ("SearchCoreJudgedTableKernel", TABLE), ("SearchCoreFinishTableKernel", TABLE),
+         ("SearchCoreWideTableKernel", TABLE), ("SearchCoreJudgedTableKernel", TABLE), ("SearchCoreJudgedCarsTableKernel", TABLE), ("SearchCoreFinishTableKernel", TABLE),
          ("GenerateSearchCandidatesKernel", "making attempts"), ("SimulateSearchCandidatesKernel", "old"),
          ("RefineSearchFinishTimesKernel", "exact finish time"))
 UNUSED = "exact finish time, maps with scripts (none of the nine searches uses it)"
