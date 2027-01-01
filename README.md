@@ -63,7 +63,7 @@ What else a `PhysicsSandbox` does:
   shapes; `ReadRenderScene` its meshes and materials.
 - `ClonePhysicsSandbox` and `AdvancePhysicsSandboxes` run many simulations side
   by side; `CreatePhysicsSandboxCudaSearchSession` runs whole batches of input
-  variations on an NVIDIA GPU (Stadium) and returns the best.
+  variations on an NVIDIA GPU (any environment) and returns the best.
 
 The header is `<forevervalidator/experimental/physics_sandbox.h>`; the API can
 still change. Snapshots don't copy the map's static collision data, so saving
@@ -73,15 +73,16 @@ and restoring is cheap.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/speed-dark.svg">
-  <img src=".github/readme/speed-light.svg" alt="Ticks simulated per second: reference 26k and optimized CPU 98k on one core, 848k on 6 cores" width="100%">
+  <img src=".github/readme/speed-light.svg" alt="Ticks simulated per second: reference 34k and optimized CPU 864k on one core, 4.9M on 6 cores and 6.1M with 12 threads; GPU searches 88M to 217M on an RTX 5060, 93M to 211M on an RX 9070 XT" width="100%">
 </picture>
 
-All exact backends give identical results; CPU numbers are the median over 10
-Stadium campaign replays. The `cuda` search runs up to 173k candidate runs per
-second on an RTX 5060.
+All backends give identical results. CPU numbers are the median over 10
+Stadium campaign replays on a Ryzen 5 9600X.
 
-Twin, a second engine that was approximate, was removed in 0.5.2. Its last
-version is on the branch and tag `twin-final`.
+On a normal Stadium map, a search tries 467k candidate runs per second on an
+RTX 5060 (`cuda`) and 484k on an RX 9070 XT (`hip`). On a light stunt map both
+pass 1.1 million. Each candidate covers 3 seconds of a run, 131,072 are tried
+at once, and the numbers are medians once the search has warmed up.
 
 ## Validate a replay
 
@@ -140,8 +141,8 @@ Replays made with scripted inputs (TAS) are detected from their input clock.
 They are still checked against their ghost, but reported as
 `scripted_replay` and never as valid for competition.
 
-GPU backends cover Stadium/StadiumCar in all four modes; everything else runs
-on the CPU backends.
+The CUDA and HIP backends run every environment and car in all four modes, like
+the CPU backends. Vulkan covers Stadium/StadiumCar.
 
 ## Command line
 
@@ -285,7 +286,7 @@ was made from: train again when one of them changes. Clang and clang-cl need the
 
 ### GPU backends
 
-The GPU backends build with CMake and run Stadium/StadiumCar:
+The GPU backends build with CMake:
 
 ```sh
 cmake -S . -B build/gpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
