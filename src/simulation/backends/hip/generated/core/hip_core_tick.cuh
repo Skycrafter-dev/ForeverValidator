@@ -558,7 +558,11 @@ struct Lane {
         if (answers && left != 0u) {
             --left;
             if (left == 0u) {   // the tick ends
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsForScripts<Seen>(state, Own(configuration), scripts.packed->frameReads);
+#else
                 if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<Seen>(state, Own(configuration));
+#endif
                 state.firstStep = false;
             }
         }
