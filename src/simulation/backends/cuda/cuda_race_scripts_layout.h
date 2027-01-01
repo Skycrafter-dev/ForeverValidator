@@ -75,6 +75,8 @@ struct CudaPackedRaceScripts {
     CudaStaticConfigurationSection modules{};
     CudaStaticConfigurationSection initialisers{};
     CudaStaticConfigurationSection constants{};
+    CudaStaticConfigurationSection digest{};
+    CudaStaticConfigurationSection digestStarts{};
     // Of RaceScriptPlan and RaceClipPlan.
     CudaStaticConfigurationSection groups{};
     CudaStaticConfigurationSection numberOfPlacement{};

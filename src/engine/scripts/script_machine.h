@@ -3,6 +3,7 @@
 
 #include <cstdint>
 
+#include "engine/scripts/script_digest.h"
 #include "engine/scripts/script_interface.h"
 #include "engine/scripts/script_math.h"
 #include "engine/scripts/script_memory.h"
@@ -73,6 +74,12 @@ public:
             program_.functions[function].argumentWords != count ||
             count >= sp_) {
             return ScriptResult::NotSimulated;
+        }
+        if (program_.digestStarts != nullptr && dropped_ == 0u &&
+            program_.digestStarts[function] != 0u &&
+            Digest(program_.digestStarts[function], arguments)) {
+            state_ = ScriptResult::Finished;
+            return state_;
         }
         sp_ -= count;
         for (std::uint32_t index = 0u; index < count; ++index) {
@@ -881,6 +888,9 @@ private:
         FreeDropped();
     }
 
+    // An event by its digest. False: it is the machine's, and nothing of it is
+    // done yet.
+    FV_SCRIPT_CALL bool Digest(std::uint32_t at, const std::uint32_t *given);
     FV_SCRIPT_CALL void Execute();
     // Of ExecuteCommon on a graphics card, for one event.
     static constexpr std::uint32_t MostRounds = 262144u;
