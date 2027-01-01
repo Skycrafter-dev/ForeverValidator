@@ -1336,7 +1336,6 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         if (next.step > 0.0f) { car.left = whole + 1u; car.remaining = next.step; } else if (next.goesOn) takeFinish(); else if (next.found) measured(); else ends(DeviceSample{});
                     }
                     if constexpr (CoreJudges && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
-                    if constexpr (CoreJudges && !CoreScripted) if (respawns) { judged.body.temporary.position = previousPosition; judged.body.temporary.linearSpeed = previousVelocity; }   // (the programs read where the tick began)
                     if constexpr (CoreClips) begunRotation = state.body.current.rotation;
                 }
             }
@@ -1414,6 +1413,10 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 state.vehicle.contacts.bodyContactNormalSum = {};
             }
         }
+#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        // (the programs read where the tick began, before a respawn in it; the stunts above, as in the present kernel, where the respawn has put the car. In the ticks after that one until the next save both are the same place)
+        if constexpr (CoreJudges && !CoreClips) if (judge && respawned) { judged.body.temporary.position = previousPosition; judged.body.temporary.linearSpeed = previousVelocity; }
+#endif
         if (judge && car.has) {   // its tick is over
             ++drove;
 #if defined(CORE_SAYS_SAMPLES)
