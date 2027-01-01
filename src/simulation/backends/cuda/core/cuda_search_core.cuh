@@ -999,6 +999,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const std::uint32_t lines = LinesInBest(a);
     const std::uint32_t reads = CoreJudges ? a.reads : static_cast<std::uint32_t>(ReadsAll);
     [[maybe_unused]] cuda::stunts::StuntsAtHand stunts;
+    [[maybe_unused]] std::uint32_t stuntKeys[6], stuntFlags = 0u;   // (the six keys' last changes as the stunts have them, the actions of the tick at hand)
+    const auto keysChanged = [&]() {
+        const ReplayStuntInputState keys = StuntsFromState(controlState, a.prestartDurationMs);
+        static_assert(sizeof keys.lastChangeTimeMs == sizeof stuntKeys);
+        __builtin_memcpy(stuntKeys, &keys.lastChangeTimeMs, sizeof stuntKeys);
+    };
+    // (the points are all that is asked for)
+    [[maybe_unused]] const bool pointsAlone = CoreStunts && kind == CudaSearchEvaluatorKind::StuntPoints && windowCount == 0u && a.conditionInstructionCount == 0u;
     [[maybe_unused]] ShortHistory pastHere;
     const bool shortPast = CoreJudges && a.temporalWords != nullptr && a.temporalStride <= 2u * ShortHistoryWords && scripted_lines::More(a.evaluator->scriptedObjectiveCount) == 0u;
     const std::uint32_t pastValues = shortPast ? a.evaluator->temporalScalarCount : 0u;
@@ -1251,6 +1259,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const std::uint32_t *const rest = partial ? a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords : its;
         const std::uint32_t *const race = (flags & CoreOwnRace) != 0u ? its : rest;
         MoveCoreState<false>(its, state, rest);
+        if constexpr (CoreStunts) if (a.stunts) keysChanged();
         if constexpr (CoreStunts) if (a.stunts) stunts.Load(reinterpret_cast<CudaStuntState *>(its + CoreStuntsAt), reinterpret_cast<cuda::stunts::StuntsPushed *>(its + CoreStuntsNow));
         if constexpr (CoreStunts && !CoreRich) {   // (of the tick at hand alone, and only stunts ask: the plain core's cars do not have them)
             state.vehicle.contacts.bodyContactCount = state.vehicle.contacts.wheelContactCount = 0u;
@@ -1408,6 +1417,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
                 car.scriptInputs = ReplayScriptInputs{};
 #endif
+                [[maybe_unused]] const bool keys = CoreStunts && car.hasNextEvent && nextEventTimeMs <= suffixTime;
                 while (car.hasNextEvent && nextEventTimeMs <= suffixTime) {
                     ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
@@ -1416,7 +1426,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     car.hasNextEvent = inputCursor.Next(&nextEvent);
                     nextEventTimeMs = nextEvent.timeMs;
                 }
+                if constexpr (CoreStunts) if (keys && a.stunts) keysChanged();
                 CudaControlTick tick = a.baselineTicks[tickIndex];
+                if constexpr (CoreStunts) stuntFlags = tick.actionFlags;
                 tick.controls = ControlsFromState(controlState);
                 if ((!CoreScripted && ((tick.respawnAtCheckpointCount != 0u && !respawns) || (tick.actionFlags & (CudaControlActionResetAtRaceStart | CudaControlActionEstablishRaceSpawn)) != 0u))
                     || (CoreStunts && a.stunts && (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) != 0u)
@@ -1551,24 +1563,21 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         if constexpr (CoreStunts) {
             if (judge) {
                 if (a.stunts) {
-                    const CudaControlTick &tick = a.baselineTicks[tickIndex];
-                    const std::uint32_t flags = tick.actionFlags, timeMs = tick.timeMs, wheels = state.vehicle.contacts.wheelContactCount, bodies = state.vehicle.contacts.bodyContactCount;
+                    const std::uint32_t flags = stuntFlags, timeMs = state.world.tickTimeMs, wheels = state.vehicle.contacts.wheelContactCount, bodies = state.vehicle.contacts.bodyContactCount;
                     const bool guarded = state.vehicle.controls.noGroundFrictionGuard;
-                    const ReplayStuntInputState keys = StuntsFromState(controlState, a.prestartDurationMs);
-                    std::uint32_t lastChange[6];
-                    static_assert(sizeof keys.lastChangeTimeMs == sizeof lastChange);
-                    __builtin_memcpy(lastChange, &keys.lastChangeTimeMs, sizeof lastChange);
-                    if (!cuda::stunts::UpdateQuickly(stunts, flags, timeMs, (wheels | bodies) != 0u, guarded, judged.body.temporary.rotation, lastChange)) {
+                    bool over = false;
+                    if (!cuda::stunts::UpdateQuickly(stunts, flags, timeMs, (wheels | bodies) != 0u, guarded, judged.body.temporary.rotation, stuntKeys, over, stuntPoints)) {
                         const GmMat3 &its = state.body.current.rotation;
-                        const StuntsTick ended{its.basisX, its.basisZ, state.body.current.linearSpeed, state.vehicle.contacts.bodyContactNormalSum, wheels, bodies, timeMs, tick.periodMs, flags,
-                                               {lastChange[0], lastChange[1], lastChange[2], lastChange[3], lastChange[4], lastChange[5]}, guarded};
+                        const StuntsTick ended{its.basisX, its.basisZ, state.body.current.linearSpeed, state.vehicle.contacts.bodyContactNormalSum, wheels, bodies, timeMs, state.world.schemePeriodMs, flags,
+                                               {stuntKeys[0], stuntKeys[1], stuntKeys[2], stuntKeys[3], stuntKeys[4], stuntKeys[5]}, guarded};
                         if (!EndTickWithStunts(stunts, {judged.body.temporary.rotation, judged.body.temporary.position}, ended)) {
                             a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
                             ends(localBest);
                         }
+                        if (stunts.replayStuntsEnabled) stuntPoints = stunts.stuntsScore;
+                        over = cuda::stunts::NoMorePoints(stunts);
                     }
-                    if (stunts.replayStuntsEnabled) stuntPoints = stunts.stuntsScore;
-                    noMorePoints = kind == CudaSearchEvaluatorKind::StuntPoints && windowCount == 0u && a.conditionInstructionCount == 0u && cuda::stunts::NoMorePoints(stunts);
+                    if (over) noMorePoints = pointsAlone;
                 }
                 state.vehicle.contacts.bodyContactCount = state.vehicle.contacts.wheelContactCount = 0u;
                 state.vehicle.contacts.bodyContactNormalSum = {};
@@ -1698,7 +1707,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     later.kept.evaluationTick = evaluationIndex;
                     later.kept.timeMs = publicTime;
                 } else if (looksLater && car.judging && checks != 0u && !(checkDistance < 1e300)) {   // (no better)
-                } else if (CoreStunts && kind == CudaSearchEvaluatorKind::StuntPoints && localBest.valid && static_cast<double>(a.stunts ? stunts.stuntsScore : 0u) <= localBest.score) {
+                } else if (CoreStunts && kind == CudaSearchEvaluatorKind::StuntPoints && localBest.valid && static_cast<double>(stuntPoints < 0 ? 0 : stuntPoints) <= localBest.score) {
                     // (no more points than an earlier tick had, as in all ticks but those of a landing)
                 } else if (car.judging) {
                     if (looksLater) { if (later.kept.known || checks == 0u) settle(); else later.kept.there = false; }
