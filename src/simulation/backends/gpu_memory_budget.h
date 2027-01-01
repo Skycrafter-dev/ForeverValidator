@@ -45,13 +45,14 @@ inline std::uint64_t GpuMemoryKeptFree(std::uint64_t total, std::uint64_t ours) 
             std::min<std::uint64_t>(total / 100 * 15 + (total % 100 * 15 + 99) / 100, ours / 4));
 }
 // NVIDIA's driver takes a stack for every thread that the card can hold when a kernel is launched, be it for one attempt, as large as the largest
-// kernel so far wants it, and keeps it. (frame: a kernel's bytes a thread. On an RTX 5060, 30 x 2,048 threads, 0.70 to 0.73 of the product was gone.)
-inline std::uint64_t GpuStackBytes(std::uint64_t frame, std::uint64_t threads) { return frame * threads / 4u * 3u; }
+// kernel so far wants it, and keeps it. (frame: a kernel's bytes a thread; threads: as the driver counts them, 30 x 1,536 on an RTX 5060, where 0.95 to
+// 0.98 of the product was gone.)
+inline std::uint64_t GpuStackBytes(std::uint64_t frame, std::uint64_t threads) { return frame * threads; }
 // Whether a kernel with such a frame leaves enough of the free memory to search with. taken: the largest frame launched so far; always: the
 // frame of a kernel that runs in any case.
 inline bool GpuStacksLeaveRoom(std::uint64_t frame, std::uint64_t taken, std::uint64_t always, std::uint64_t threads, std::uint64_t available) {
     if (frame <= std::max(taken, always)) return true;
-    return available >= GpuStackBytes(frame - taken, threads) + (std::uint64_t{128} << 20);
+    return available >= GpuStackBytes(frame - taken, threads) + (std::uint64_t{48} << 20);
 }
 // What this process's searches hold of the cards' memory.
 inline std::atomic<std::uint64_t> &GpuSearchMemoryHeld() {
