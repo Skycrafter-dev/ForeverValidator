@@ -312,25 +312,39 @@ __device__ __noinline__ bool NearMovers(const CoreArguments a, std::uint32_t clo
     return near;
 }
 
-// The end of a tick in stunts mode (vehicle::AfterContactsForStunts and cuda::stunts::Update).
-__device__ __noinline__ bool EndTickWithStunts(
-        cuda::stunts::StuntsAtHand &stunts, CudaCandidatePhysicsState &state, const CudaCandidatePhysicsState &judged, const DeviceControlState &controls, const CudaControlTick &tick, std::uint32_t prestartDurationMs) {
-    cuda::vehicle::AfterContactsForStunts(state);
-    const auto &frame = state.vehicle.frameHistory.physicsCurrent;
+// The end of a tick in stunts mode (vehicle::AfterContactsForStunts and cuda::stunts::Update). What it wants of the car comes by value: a car whose address somebody has would stay in
+// memory in all ticks, and with conditions alone as well.
+struct StuntsTick {
+    GmVec3 basisX, basisZ, speed, normalSum;   // behind the tick
+    std::uint32_t wheelContacts, bodyContacts, timeMs, periodMs, actionFlags;
+    std::uint32_t lastChange[6];
+    bool guarded;
+};
+// (a takeoff, a landing, the start, the end and the time limit)
+__device__ __noinline__ bool EndTickWithStunts(cuda::stunts::StuntsAtHand &stunts, const GmIso4 &begun, const StuntsTick &tick) {
+    struct {
+        struct {
+            struct { std::uint32_t bodyContactCount; GmVec3 bodyContactNormalSum, bodyContactPointSum; } contacts;
+            struct { struct { bool hasBodyContact, bodyContactZPositive; float bodyContactVerticalAngle, bodyContactHorizontalAngle; } physicsCurrent; } frameHistory;
+        } vehicle;
+    } body{{{tick.bodyContacts, tick.normalSum, {}}, {}}};
+    cuda::vehicle::after_detail::UpdateBodyContactSnapshot(body);
+    const auto &frame = body.vehicle.frameHistory.physicsCurrent;
     ReplayStuntSimulationState &now = stunts.replayStuntState;
     now.tickTimeMs = tick.timeMs;
     now.inputQueryTimeOffsetMs = tick.periodMs;
     now.raceStart = (tick.actionFlags & CudaControlActionResetAtRaceStart) != 0u;
     now.finishRace = (tick.actionFlags & CudaControlActionFinishRace) != 0u;
-    now.vehicleLocation = {judged.body.temporary.rotation, judged.body.temporary.position};
-    now.forwardSpeed = frame.forwardSpeed;
-    now.sideSpeed = frame.sideSpeed;
-    now.hasWheelContact = frame.hasWheelContact;
+    now.vehicleLocation = begun;
+    now.forwardSpeed = cuda::collision::detail::Dot(tick.basisZ, tick.speed);
+    now.sideSpeed = cuda::collision::detail::Dot(tick.basisX, tick.speed);
+    now.hasWheelContact = tick.wheelContacts != 0u;
     now.hasBodyContact = frame.hasBodyContact;
     now.bodyContactVerticalAngle = frame.bodyContactVerticalAngle;
     now.bodyContactHorizontalAngle = frame.bodyContactHorizontalAngle;
-    now.noGroundFrictionGuard = frame.noGroundFrictionGuard;
-    now.inputLastChangeTimeMs = StuntsFromState(controls, prestartDurationMs).lastChangeTimeMs;
+    now.noGroundFrictionGuard = tick.guarded;
+    static_assert(sizeof now.inputLastChangeTimeMs == sizeof tick.lastChange);
+    __builtin_memcpy(&now.inputLastChangeTimeMs, tick.lastChange, sizeof tick.lastChange);
     return cuda::stunts::UpdateStateInPlace(stunts, stunts.events) == cuda::stunts::Status::Success;
 }
 
@@ -1517,9 +1531,21 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         if constexpr (CoreStunts) {
             if (judge) {
                 if (a.stunts) {
-                    if (!EndTickWithStunts(stunts, state, judged, controlState, a.baselineTicks[tickIndex], a.prestartDurationMs)) {
-                        a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
-                        ends(localBest);
+                    const CudaControlTick &tick = a.baselineTicks[tickIndex];
+                    const std::uint32_t flags = tick.actionFlags, timeMs = tick.timeMs, wheels = state.vehicle.contacts.wheelContactCount, bodies = state.vehicle.contacts.bodyContactCount;
+                    const bool guarded = state.vehicle.controls.noGroundFrictionGuard;
+                    const ReplayStuntInputState keys = StuntsFromState(controlState, a.prestartDurationMs);
+                    std::uint32_t lastChange[6];
+                    static_assert(sizeof keys.lastChangeTimeMs == sizeof lastChange);
+                    __builtin_memcpy(lastChange, &keys.lastChangeTimeMs, sizeof lastChange);
+                    if (!cuda::stunts::UpdateQuickly(stunts, flags, timeMs, (wheels | bodies) != 0u, guarded, judged.body.temporary.rotation, lastChange)) {
+                        const GmMat3 &its = state.body.current.rotation;
+                        const StuntsTick ended{its.basisX, its.basisZ, state.body.current.linearSpeed, state.vehicle.contacts.bodyContactNormalSum, wheels, bodies, timeMs, tick.periodMs, flags,
+                                               {lastChange[0], lastChange[1], lastChange[2], lastChange[3], lastChange[4], lastChange[5]}, guarded};
+                        if (!EndTickWithStunts(stunts, {judged.body.temporary.rotation, judged.body.temporary.position}, ended)) {
+                            a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
+                            ends(localBest);
+                        }
                     }
                     if (stunts.replayStuntsEnabled) stuntPoints = stunts.stuntsScore;
                     noMorePoints = kind == CudaSearchEvaluatorKind::StuntPoints && windowCount == 0u && a.conditionInstructionCount == 0u && cuda::stunts::NoMorePoints(stunts);
