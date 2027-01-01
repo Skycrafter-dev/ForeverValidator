@@ -1,5 +1,6 @@
 #include <forevervalidator/validation.h>
 #include <forevervalidator/experimental/around_walls_table.h>
+#include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 
@@ -3987,6 +3988,64 @@ bool FillPreviousValues(simulation::CudaSearchEvaluatorConfiguration *evaluator,
     return fits;
 }
 
+// Whether every point that is more than 5 cm outside a trigger's box along one of the axes is in front of one of its triangles at least, by a millimetre: then a car out there has a
+// distance to it. The points that are not lie behind all of those planes at once, and the corners of where that is must all be within the box. (False: nobody knows, or too many.)
+bool LooksOutwards(const std::array<double, 9> *triangles, std::size_t count, const double *minimum, const double *maximum) {
+    constexpr double Front = 1e-3, Within = 0.05, Around = 10.0;
+    if (count > 64u) return false;
+    std::vector<std::array<double, 4>> planes;   // (a normal, how far along it)
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        std::array<double, 4> low{}, high{};
+        low[axis] = -1.0;
+        low[3] = Around - minimum[axis];
+        high[axis] = 1.0;
+        high[3] = Around + maximum[axis];
+        planes.push_back(low);
+        planes.push_back(high);
+    }
+    for (std::size_t index = 0u; index < count; ++index) {
+        const std::array<double, 9> &at = triangles[index];
+        std::array<double, 4> plane{};
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const std::size_t u = (axis + 1u) % 3u, v = (axis + 2u) % 3u;
+            plane[axis] = (at[3u + u] - at[u]) * (at[6u + v] - at[v]) - (at[3u + v] - at[v]) * (at[6u + u] - at[u]);
+        }
+        const double length = std::sqrt(plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]);
+        if (!(length > 1e-4)) continue;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) plane[axis] /= length;
+        plane[3] = plane[0] * at[0] + plane[1] * at[1] + plane[2] * at[2] + Front;
+        planes.push_back(plane);
+    }
+    bool any = false;
+    for (std::size_t i = 0u; i < planes.size(); ++i) {
+        for (std::size_t j = i + 1u; j < planes.size(); ++j) {
+            const std::array<double, 4> &a = planes[i], &b = planes[j];
+            const double line[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+            for (std::size_t k = j + 1u; k < planes.size(); ++k) {
+                const std::array<double, 4> &c = planes[k];
+                const double all = line[0] * c[0] + line[1] * c[1] + line[2] * c[2];
+                if (std::fabs(all) < 1e-9) continue;
+                double corner[3];
+                for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                    const std::size_t u = (axis + 1u) % 3u, v = (axis + 2u) % 3u;
+                    corner[axis] = (a[3] * (b[u] * c[v] - b[v] * c[u]) + b[3] * (c[u] * a[v] - c[v] * a[u]) + c[3] * line[axis]) / all;
+                }
+                bool inside = true;
+                for (std::size_t axis = 0u; axis < 3u; ++axis) inside = inside && corner[axis] > minimum[axis] - Within && corner[axis] < maximum[axis] + Within;
+                if (inside && any) continue;
+                bool behind = true;
+                for (const std::array<double, 4> &plane : planes) {
+                    if (plane[0] * corner[0] + plane[1] * corner[1] + plane[2] * corner[2] > plane[3] + 1e-6) { behind = false; break; }
+                }
+                if (!behind) continue;
+                if (!inside) return false;
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
 // The ordinary Distance target keeps its selected triggers as a prefix.
 // Explicit car-to-trigger expressions may append surfaces without changing
 // that prefix or its around-walls table indexing.
@@ -4041,6 +4100,7 @@ void AppendDistanceTrigger(
     // a hundredth of a millimetre, a fraction of what
     // car_trigger_distance::MeasureRoughly allows for.
     simulation::CudaSearchRoughTrigger rough;
+    rough.slot = static_cast<std::int32_t>(trigger[0]);
     rough.isRough = motion == 0u && !surface.triangles.empty();
     for (std::size_t axis = 0u; axis < 3u; ++axis) {
         const double middle = (minimum[axis] + maximum[axis]) * 0.5;
@@ -4063,6 +4123,8 @@ void AppendDistanceTrigger(
                         tables->triangles[index][number] - rough.place[number % 3u]);
             }
         }
+        if (LooksOutwards(tables->triangles.data() + (tables->triangles.size() - surface.triangles.size()), surface.triangles.size(), minimum, maximum))
+            tables->roughTriggers.back().isRough = simulation::CudaSearchRoughTrigger::RoughAndClosed;
     }
 }
 
@@ -4138,11 +4200,36 @@ bool FillDistanceShapes(
         const VehicleSimulationDefinition &vehicle,
         simulation::CudaSearchEvaluatorConfiguration *configuration,
         double *bodyBoundRadius, std::string *error) {
-    return FillDistanceShapes(
+    if (!FillDistanceShapes(
             vehicle, configuration->distanceShapeCount,
             configuration->distanceShapes, configuration->distanceShapeSources,
             configuration->distanceShapeWheels, configuration->distanceShapeRound,
-            *bodyBoundRadius, error);
+            *bodyBoundRadius, error)) return false;
+    namespace metric = experimental::car_trigger_distance;
+    configuration->distanceBodyReach = 0.0f;
+    float largest = 0.0f;
+    for (std::uint32_t s = 0u; s < configuration->distanceShapeCount; ++s) {
+        const double *const shape = configuration->distanceShapes[s];
+        simulation::CudaSearchRoughShape &rough = configuration->distanceRoughShapes[s];
+        const auto at = [&](int number) { return static_cast<float>(shape[number]); };
+        for (int axis = 0; axis < 3; ++axis) {
+            const metric::RoughVec turned = metric::Rotate(metric::RoughQuat{at(3), at(4), at(5), at(6)},
+                                                           {axis == 0 ? 1.0f : 0.0f, axis == 1 ? 1.0f : 0.0f, axis == 2 ? 1.0f : 0.0f});
+            rough.center[axis] = at(axis);
+            rough.radii[axis] = at(7 + axis);
+            rough.axes[axis][0] = turned.x;
+            rough.axes[axis][1] = turned.y;
+            rough.axes[axis][2] = turned.z;
+        }
+        rough.longest = std::max({rough.radii[0], rough.radii[1], rough.radii[2]});
+        largest = std::max(largest, rough.longest);
+        if (configuration->distanceShapeWheels[s] < 0) {
+            configuration->distanceBodyReach = std::max(configuration->distanceBodyReach,
+                    std::sqrt(at(0) * at(0) + at(1) * at(1) + at(2) * at(2)) + rough.longest);
+        }
+    }
+    if (!(largest > 0.1f)) configuration->distanceBodyReach = 1.0e15f;   // (LooksOutwards says nothing of the last centimetres around a box: then no car is far)
+    return true;
 }
 
 // The body sphere around walls: at the centre of the shapes' box, as wide as
