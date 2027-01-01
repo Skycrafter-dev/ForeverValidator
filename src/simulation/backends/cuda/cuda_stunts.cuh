@@ -924,17 +924,22 @@ __device__ __noinline__ void GoOnInAir(StuntsAtHand &race, const GmMat3 &rotatio
     detail::AddRotation(race, rotation);
     race.stuntPreviousLocation.rotation = rotation;
 }
+// What it asks of the car's memory it reads first, all at once, and the questions come after: each read just before its question was a wait of its own, and there were 15 of them.
+// over: the time for stunts is over; points: as many as there are (-1: none are counted).
 __device__ __forceinline__ bool UpdateQuickly(
-        StuntsAtHand &race, std::uint32_t actionFlags, std::uint32_t tickTimeMs, bool contact, bool guarded, const GmMat3 &rotation, const std::uint32_t (&lastChange)[6]) {
-    if (!race.replayStuntsEnabled || (actionFlags & (CudaControlActionResetAtRaceStart | CudaControlActionFinishRace)) != 0u ||
-        (race.stuntInProgress ? contact || guarded : !contact && !guarded) ||
-        (!race.stuntScoreAtTimeLimit.present && detail::IsStuntTimeOver(race, tickTimeMs))) {
-        return false;
-    }
+        StuntsAtHand &race, std::uint32_t actionFlags, std::uint32_t tickTimeMs, bool contact, bool guarded, const GmMat3 &rotation, const std::uint32_t (&lastChange)[6], bool &over, std::int64_t &points) {
+    const bool enabled = race.replayStuntsEnabled, flies = race.stuntInProgress, kept = race.stuntScoreAtTimeLimit.present;
+    const std::uint32_t start = race.replayStuntsRaceStartTimeMs, limit = race.replayStuntsTimeLimitMs, score = race.stuntsScore;
+    const GmMat3 lay = rotation;
+    const std::uint32_t keys[6] = {lastChange[0], lastChange[1], lastChange[2], lastChange[3], lastChange[4], lastChange[5]};
+    const bool late = (start != UINT32_MAX) & (start < tickTimeMs) & (limit < tickTimeMs - start), touches = contact | guarded;   // (IsStuntTimeOver)
+    if (!(enabled & ((actionFlags & (CudaControlActionResetAtRaceStart | CudaControlActionFinishRace)) == 0u) & (flies != touches) & (kept | !late))) return false;
+    over = late;
+    points = score;
     race.replayStuntStateAvailable = true;
-    race.replayStuntState.tickTimeMs = tickTimeMs;   // (NoMorePoints)
-    detail::PushTick(race, tickTimeMs, lastChange, rotation);
-    if (race.stuntInProgress) GoOnInAir(race, rotation);
+    race.replayStuntState.tickTimeMs = tickTimeMs;
+    detail::PushTick(race, tickTimeMs, keys, lay);
+    if (flies) GoOnInAir(race, rotation);
     return true;
 }
 
