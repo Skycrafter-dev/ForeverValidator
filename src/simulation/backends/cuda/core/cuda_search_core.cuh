@@ -1257,7 +1257,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const std::uint32_t *const rest = partial ? a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords : its;
         const std::uint32_t *const race = (flags & CoreOwnRace) != 0u ? its : rest;
         MoveCoreState<false>(its, state, rest);
-        if constexpr (CoreStunts) if (a.stunts) stunts.Load(reinterpret_cast<CudaStuntState *>(its + CoreStuntsAt), reinterpret_cast<CudaStuntState *>(its + CoreStuntsNow));
+        if constexpr (CoreStunts) if (a.stunts) stunts.Load(reinterpret_cast<CudaStuntState *>(its + CoreStuntsAt), reinterpret_cast<cuda::stunts::StuntsPushed *>(its + CoreStuntsNow));
         if constexpr (CoreStunts && !CoreRich) {   // (of the tick at hand alone, and only stunts ask: the plain core's cars do not have them)
             state.vehicle.contacts.bodyContactCount = state.vehicle.contacts.wheelContactCount = 0u;
             state.vehicle.contacts.bodyContactNormalSum = {};
@@ -1707,6 +1707,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     later.kept.evaluationTick = evaluationIndex;
                     later.kept.timeMs = publicTime;
                 } else if (looksLater && car.judging && checks != 0u && !(checkDistance < 1e300)) {   // (no better)
+                } else if (CoreStunts && kind == CudaSearchEvaluatorKind::StuntPoints && localBest.valid && static_cast<double>(a.stunts ? stunts.stuntsScore : 0u) <= localBest.score) {
+                    // (no more points than an earlier tick had, as in all ticks but those of a landing)
                 } else if (car.judging) {
                     if (looksLater) { if (later.kept.known || checks == 0u) settle(); else later.kept.there = false; }
                     if (!CoreJudges || kind != CudaSearchEvaluatorKind::StuntPoints) look.Place(state);
