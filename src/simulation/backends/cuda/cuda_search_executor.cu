@@ -404,6 +404,10 @@ struct CudaSearchExecutor::Impl {
 #else
     static constexpr bool TableLikely = false;
 #endif
+    // Crowded ground (CoreWay::Crowded): so much of the run, with more than so many triangles within so many metres. (Of 24 maps one has it, at nine places in ten; on all others there is none.)
+    static constexpr double CrowdedLeast = 0.25;
+    static constexpr std::uint32_t CrowdedTriangles = 512u;
+    static constexpr float CrowdedRound = 4.0f;
     // (for tests, which want the table from the first launch on)
     static bool AlwaysByTable() { static const bool always = std::getenv("FOREVERVALIDATOR_CORE_MAP_ALWAYS") != nullptr || std::getenv("FOREVERVALIDATOR_CORE_MAP_LEAST") != nullptr; return always; }
     void CoreSliceOver(std::uint32_t slot, bool whole, double milliseconds) {
@@ -727,6 +731,10 @@ struct CudaSearchExecutor::Impl {
     // The table is made or taken over before a batch, when the session's own memory is all there: before the first slice is measured, whose launch it would lengthen otherwise.
     template <typename Cancelled>
     void MakeCoreMap(const Cancelled &cancelled) {
+        if (coreMapSource != nullptr && coreWay != nullptr && coreWay->IsNew()) {
+            const double share = nearlist::CrowdedShare(coreMapSource->made->scene.data(), coreMapSource->made->built, BaselinePath(), CrowdedTriangles, CrowdedRound);
+            if (share >= CrowdedLeast) coreWay->Crowded();
+        }
         if (coreMapSource != nullptr && coreMap.Get() == nullptr && (coreWay == nullptr || coreWay->WantsTable())) {
             const CoreMapSource *const source = coreMapSource.get();
             const auto began = std::chrono::steady_clock::now();
@@ -2349,7 +2357,7 @@ struct CudaSearchExecutor::Impl {
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
 #if FOREVERVALIDATOR_CORE_MAP
         // (the launch after one that asked for many blocks goes by the lists: so many cars wait for them)
-        const bool byTable = a.map.bricks != nullptr && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
+        const bool byTable = a.map.bricks != nullptr && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least() || (coreWay != nullptr && coreWay->LastByTable()));
 #else
         const bool byTable = false;
 #endif

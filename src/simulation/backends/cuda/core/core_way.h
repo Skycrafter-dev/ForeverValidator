@@ -27,7 +27,7 @@ public:
     // the same places (or of a part of one batch, if it has more than LongBatch launches: neighbours are alike there). The table is slow at first, while its blocks
     // are still being made: a round in which it gained more than Rises on the best before it says nothing yet. From Rounds on the mean of the last two
     // decides, or where that is as near as Near to what decides, the last four of CloseRounds, and at MostRounds in any case; and a table with less than Hopeless of the lists' speed that hardly gains any more is given up in the second.
-    static constexpr std::uint32_t Samples = 8u, Rounds = 4u, CloseRounds = 8u, MostRounds = 12u, MostBatches = 200u, CheckEvery = 16u, LongBatch = 40u;
+    static constexpr std::uint32_t Samples = 8u, Rounds = 4u, CloseRounds = 8u, MostRounds = 12u, MostBatches = 200u, CheckEvery = 16u, CrowdedCheck = 32u, LongBatch = 40u;
     static constexpr double Rises = 1.04, Hopeless = 0.6, Near = 0.04;
     // The next trial comes no sooner than so many times what this one lost against the lists.
     static constexpr double Patience = 60.0;
@@ -55,6 +55,17 @@ public:
         if (trialBatches_ >= MostBatches) { ToLists(); return; }   // (batches too small to say anything)
         if (++roundBatches_ % 2u == 0u && Enough()) RoundOver();
     }
+    // Whether nobody has looked yet at the ground that the search goes over (Crowded); asked once.
+    bool IsNew() { const std::lock_guard<std::mutex> lock(mutex_); return !std::exchange(looked_, true); }
+    // The run goes over ground of so many small triangles that the lists are many times slower: by the table at once, and only one launch in CrowdedCheck by the lists. (RTX 5060, a map with up to 14,000
+    // triangles within reach: a plain search had gone 4 s by the lists before the table was made, and then every other launch for the trial.)
+    void Crowded() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (phase_ != Phase::Lists || gain_ != 0.0) return;
+        phase_ = Phase::Table; crowded_ = true; low_ = 0u; Forget();
+    }
+    // (the last attempts of a batch, which go by the lists elsewhere, then go by the table too; one launch in four is for those that wait for the lists)
+    bool LastByTable() { const std::lock_guard<std::mutex> lock(mutex_); return crowded_ && phase_ == Phase::Table && ++last_ % 4u != 0u; }
     // Whether there has to be a table for the launches that come.
     bool WantsTable() const { const std::lock_guard<std::mutex> lock(mutex_); return phase_ != Phase::Lists; }
     // The way of the next launch: by the table?
@@ -66,7 +77,7 @@ public:
             return ((index_++ + 1u + 2u * (batch_ & 1u)) & 2u) != 0u;
         }
         if (phase_ == Phase::Trying) return ((index_++ + batch_) & 1u) != 0u;
-        return ++checked_ % CheckEvery != 0u;   // (cars may wait for the lists' way, too, where the table has nothing and never will)
+        return ++checked_ % (crowded_ ? CrowdedCheck : CheckEvery) != 0u;   // (cars may wait for the lists' way, too, where the table has nothing and never will)
     }
     // There is none to be had.
     void Without() {
@@ -164,7 +175,7 @@ private:
         phase_ = Phase::Lists;
         next_ = spent_ + std::max(wait_, Patience * lost);
         wait_ = std::min(2.0 * wait_, Longest);
-        likely_ = false;   // (the next trial is a long one)
+        likely_ = crowded_ = false;   // (the next trial is a long one)
         Forget();
     }
 
@@ -174,6 +185,8 @@ private:
     double ticks_[2] = {}, milliseconds_[2] = {};
     double trial_ = 0.0, trialTicks_ = 0.0, listed_ = 0.0, listedTicks_ = 0.0;   // (milliseconds and ticks of the trial at hand: all, and by the lists)
     std::vector<double> rounds_;
+    bool looked_ = false, crowded_ = false;   // (Crowded)
+    std::uint32_t last_ = 0u;                 // (LastByTable)
     bool likely_ = false;      // the short trial
     std::uint32_t warm_ = 0u;  // its first launches by the table that are over
     std::uint32_t low_ = 0u;   // rounds in a row in which the table was not worth it
