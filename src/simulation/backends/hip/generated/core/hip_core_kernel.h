@@ -6,6 +6,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cstddef>
+#include <cstdint>
 
 namespace forevervalidator::simulation {
 
@@ -26,6 +27,9 @@ hipError_t SetHipCoreTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreCarsTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreClipsTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreWideConstants(const void *constants, std::size_t bytes);
+// With blocks that move: where each of so many surfaces (nearlist::MovedSurface) is at each clock (HipSceneSurfacePlace, a row of surfaces after the
+// other), by the operations of the present kernel.
+hipError_t PlaceMovedSurfaces(const void *scene, const void *surfaces, std::uint32_t surfaceCount, std::uint32_t firstMs, std::uint32_t stepMs, std::uint32_t rows, void *places);
 hipError_t SetHipCoreJudgedConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreFinishConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreFinishTableConstants(const void *constants, std::size_t bytes);

@@ -127,6 +127,11 @@ struct alignas(16) MoverBox { float center[3], half[3], unused[2]; };
 // (movers: what moves is not in the tree. A car that comes near any of these boxes is not the core's)
 // The boxes of the moving blocks, in the order of Built::movers: first over all of their ways, then as they are at each of these clocks (count 0: not known).
 struct MoverRows { std::vector<MoverBox> boxes; std::uint32_t firstMs = 0u, stepMs = 1u, count = 0u; };
+// A surface of a block that moves: where its mesh's cells are, and the box (MoverRows) that it is in; those of a box one after the other.
+struct alignas(16) MovedSurface { std::uint32_t surface, firstCell, cellCount, box; };   // (box: with MovedTrigger, where it is one)
+constexpr std::uint32_t MovedTrigger = 0x80000000u;
+// For cars near them: the boxes, the surfaces, and where each surface is at each clock that has a row (a row of all surfaces after the other).
+struct Moved { const MoverBox *boxes; const MovedSurface *surfaces; const HipSceneSurfacePlace *places; std::uint32_t boxCount, surfaceCount, firstMs, stepMs, rows; float reach; };
 struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; std::vector<MoverBox> movers; std::vector<std::vector<std::uint32_t>> moverSurfaces; };
 
 struct Item { float low[3], high[3]; std::uint32_t child, surface; };
@@ -272,6 +277,32 @@ inline void MergeMovers(std::vector<MoverBox> &boxes, std::vector<std::vector<st
         }
         boxes = std::move(fewer); surfaces = std::move(its);
     }
+}
+// The surfaces of all of them, if the core can touch them: meshes, on blocks that are only turned and shifted. Else none.
+inline std::vector<MovedSurface> MovedSurfaces(const void *packed, const Built &built) {
+    const auto *base = static_cast<const std::byte *>(packed);
+    const auto &h = *static_cast<const HipPackedSceneHeader *>(packed);
+    const auto *surfaces = reinterpret_cast<const HipSceneSurface *>(base + h.surfaces.offset);
+    const auto *actors = reinterpret_cast<const HipSceneActor *>(base + h.actors.offset);
+    const auto *motions = reinterpret_cast<const HipSceneSurfaceMotion *>(base + h.surfaceMotions.offset);
+    const auto *movers = reinterpret_cast<const HipSceneMover *>(base + h.movers.offset);
+    const auto *links = reinterpret_cast<const GmIso4 *>(base + h.motionLinks.offset);
+    const auto turns = [](const GmMat3 &m) {   // (the rows are of length 1 and stand on each other)
+        const float *a = &m.basisX.x;
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) { float sum = 0.0f; for (int k = 0; k < 3; ++k) sum += a[3 * r + k] * a[3 * c + k]; if (!(std::fabs(sum - (r == c ? 1.0f : 0.0f)) < 1.0e-4f)) return false; }
+        return true;
+    };
+    std::vector<MovedSurface> all;
+    for (std::size_t box = 0u; box < built.moverSurfaces.size(); ++box) for (std::uint32_t surface : built.moverSurfaces[box]) {
+        const HipSceneSurface &s = surfaces[surface];
+        const HipSceneSurfaceMotion &motion = motions[surface];
+        bool turned = turns(movers[motion.mover].blockLocation.rotation);
+        for (std::uint32_t link = 0u; link < motion.linkCount; ++link) turned = turned && turns(links[motion.firstLink + link].rotation);
+        if (s.type != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Mesh) || !turned) return {};
+        const bool trigger = static_cast<std::uint32_t>(actors[s.actorIndex].itemProperties.collisionGroup) == 1u;
+        if (s.octreeCellCount != 0u) all.push_back({surface, s.firstOctreeCell, s.octreeCellCount, static_cast<std::uint32_t>(box) | (trigger ? MovedTrigger : 0u)});
+    }
+    return all;
 }
 // Where they are in the ticks of a search. (Not for so many places that it would keep the search waiting.)
 inline MoverRows RowsOfMovers(const void *packed, const Built &built, std::uint32_t firstMs, std::uint32_t stepMs, std::uint32_t count) {
