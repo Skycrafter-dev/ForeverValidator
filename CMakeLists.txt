@@ -905,6 +905,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         set_tests_properties(forevervalidator-recorded-replay-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(forevervalidator-script-digest-tests
+        tests/script_digest_tests.cpp)
+    target_link_libraries(forevervalidator-script-digest-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-script-digest-tests)
+    target_include_directories(forevervalidator-script-digest-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-script-digest
+             COMMAND forevervalidator-script-digest-tests)
+
     add_executable(forevervalidator-script-car-growth-tests
         tests/script_car_growth_tests.cpp)
     target_link_libraries(forevervalidator-script-car-growth-tests PRIVATE

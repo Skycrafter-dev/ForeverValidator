@@ -468,7 +468,7 @@ private:
             can = its == 0u ? D::Same : its == 1u ? D::More : D::Less;
         } else {
             if (const auto some = state.results.find(node); some != state.results.end()) can = some->second;
-            if (order == D::Unsigned && y == Constant(0u)) can &= ~D::Less;
+            if (y == Constant(0u) && (order == D::Unsigned || (order == D::Whole && Most(x) <= 0x7fffffffu))) can &= ~D::Less;
         }
         if ((can & wanted) == can || (can & wanted) == 0u) {
             *goes = (can & wanted) != 0u;
@@ -507,7 +507,7 @@ private:
         if (order == D::Real || !IsConstant(y)) return;
         if (results == D::Same) {
             state.known[x] = nodes_[y].value;
-        } else if (nodes_[y].value == 0u && Most(x) == 1u) {
+        } else if ((results & D::Same) == 0u && nodes_[y].value == 0u && Most(x) == 1u) {
             state.known[x] = 1u;
         }
     }
@@ -1028,6 +1028,8 @@ private:
             }
             effects.push_back(op);
         }
+        // (nobody stops among these: the card takes no more steps than that)
+        if (At() - firstOp_ + effects.size() + writes.size() + 1u > D::MostSteps) return false;
         for (const ScriptDigestOp &op : effects) Put(op);
         for (const auto &write : writes) {
             ScriptDigestOp op;

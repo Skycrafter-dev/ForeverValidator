@@ -1240,16 +1240,25 @@ FV_SCRIPT_CALL bool ScriptMachine<Host>::Digest(std::uint32_t at,
                 words[op.value] = x;
             }
             continue;
-        // (what the game refuses here it refuses the machine too, and the
-        // attempt is none then)
+        // (what is refused here the machine is refused too. It can't begin
+        // again: the game is no longer as it was)
         case What::Store:
-            if (!host_.Store(op.value, 4u, x)) left = 1u;
+            if (!host_.Store(op.value, 4u, x)) {
+                state_ = ScriptResult::NotSimulated;
+                return true;
+            }
             continue;
         case What::Play: host_.PlayClip(x, y); continue;
         case What::Scale:
-            if (!host_.ScaleCar(x, y, has[op.to])) left = 1u;
+            if (!host_.ScaleCar(x, y, has[op.to])) {
+                state_ = ScriptResult::NotSimulated;
+                return true;
+            }
             continue;
-        case What::End: value_ = x; return true;
+        case What::End:
+            value_ = x;
+            state_ = ScriptResult::Finished;
+            return true;
         default: left = 1u; continue;  // (gives up)
         }
         has[op.to] = made;

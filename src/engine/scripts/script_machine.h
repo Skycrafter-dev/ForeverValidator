@@ -78,7 +78,6 @@ public:
         if (program_.digestStarts != nullptr && dropped_ == 0u &&
             program_.digestStarts[function] != 0u &&
             Digest(program_.digestStarts[function], arguments)) {
-            state_ = ScriptResult::Finished;
             return state_;
         }
         sp_ -= count;
@@ -888,8 +887,8 @@ private:
         FreeDropped();
     }
 
-    // An event by its digest. False: it is the machine's, and nothing of it is
-    // done yet.
+    // An event by its digest, with its result in state_. False: it is the
+    // machine's, and nothing of it is done yet.
     FV_SCRIPT_CALL bool Digest(std::uint32_t at, const std::uint32_t *given);
     FV_SCRIPT_CALL void Execute();
     // Of ExecuteCommon on a graphics card, for one event.
