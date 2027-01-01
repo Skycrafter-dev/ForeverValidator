@@ -471,6 +471,14 @@ private:
 
 }  // namespace detail
 
+// How many instructions at the most go in the round of another.
+constexpr std::uint32_t MostFollowing = 8u;
+// The places where the cars of a warp part.
+FV_SCRIPT_HD constexpr bool Jumps(Op op) {
+    return (op >= Op::JMP && op <= Op::JNP) || op == Op::JLowZ ||
+           op == Op::JLowNZ;
+}
+
 // The common instructions one after another with the machine's own numbers at
 // hand; memory has them again only at one that is not among them, or that names
 // a place where something is to be looked at: that one is Execute's, nothing
@@ -492,7 +500,7 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
     const ScriptType *const types = program_.types;
     const bool dropped = dropped_ != 0u;
     std::uint32_t used = memory_.Used();
-    const std::uint32_t fp = fp_, frames = frames_ * FrameWords;
+    std::uint32_t fp = fp_, frames = frames_ * FrameWords;
     std::uint32_t pc = pc_, sp = sp_;
     std::uint64_t value = value_;
     std::uint32_t object = object_;
@@ -510,6 +518,41 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
                 program_.codeSize);
         if (turn == 0u) break;
         if (turn != pc + 1u) continue;
+        // Into a function of the scripts and out of it: as Execute does it, but
+        // not where that ends the event.
+        if (const bool calls = static_cast<Op>(op.code) == Op::CALL;
+            calls || static_cast<Op>(op.code) == Op::RET) {
+            const std::uint32_t bottom = frames + FrameWords,
+                                needs = calls ? program_.functions[op.value]
+                                                        .stackWords
+                                              : 0u;
+            if (calls ? sp < bottom || sp - bottom < needs ||
+                                (gap != 0u && (bottom > program_.stackFrames ||
+                                               sp - needs < lowest))
+                      : frames <= FrameWords) {
+                leaves = true;
+                continue;
+            }
+            pc_ = pc + 1u;
+            sp_ = sp;
+            if (calls) {
+                Enter(op.value);
+            } else {
+                Leave();
+            }
+            --left;
+            pc = pc_;
+            sp = sp_;
+            fp = fp_;
+            frames = frames_ * FrameWords;
+            if (state_ != ScriptResult::Running || pc >= last) {
+                leaves = true;
+                continue;
+            }
+            op = code[pc];
+            next = code[pc + 1u];
+            continue;
+        }
         // The places of the instruction, and what the first ones hold.
         const std::uint32_t a = fp - static_cast<std::uint32_t>(
                                              std::int32_t{op.a});
@@ -960,10 +1003,165 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
         if (clears != Nowhere) stack[clears - gap] = 0u;
         if (static_cast<Op>(op.code) == Op::LdGRdR4) value = op.value;
         --left;
-        const bool jumps = target != pc + 1u;
-        pc = target;
-        op = jumps ? code[pc] : next;
-        next = code[pc + 1u];
+        // The instructions behind it that have to wait for nothing from the
+        // memory (constants, tests, jumps, what the one before has just put on
+        // the stack) go in the same round: more than half of a script's. A
+        // jump ends it, so that all cars begin their rounds at the same places.
+        std::uint32_t at = clears == Nowhere && then != Stores && then != Adds
+                                   ? to
+                                   : Nowhere,
+                      held = word;  // (a place of the stack and what is in it)
+        bool goes = !Jumps(static_cast<Op>(op.code));
+        bool jumps = target != pc + 1u;
+        for (std::uint32_t more = 0u;; ++more) {
+            pc = target;
+            op = jumps ? code[pc] : next;
+            next = code[pc + 1u];
+            if (!goes || more == MostFollowing || left == 0u) break;
+            const Op which = static_cast<Op>(op.code);
+            const std::uint32_t own = fp - static_cast<std::uint32_t>(
+                                                   std::int32_t{op.a});
+            // (Nowhere is no place: what comes to it is the next round's)
+            if (own == Nowhere || sp == 0u) break;
+            const bool top = sp == at;
+            const std::int32_t sign = static_cast<std::int32_t>(
+                    static_cast<std::uint32_t>(value));
+            std::uint32_t putAt = Nowhere, put = 0u, below = sp;
+            std::uint64_t result = value;
+            std::uint32_t handed = object;
+            target = pc + 1u;
+            goes = true;
+            switch (which) {
+            case Op::PopPtr: ++below; break;
+            case Op::PshC4:
+            case Op::TYPEID:
+            case Op::OBJTYPE:
+            case Op::PGA:
+            case Op::FuncPtr:
+                putAt = --below;
+                put = op.value;
+                break;
+            case Op::PSF:
+                putAt = --below;
+                put = StackBase + own * 4u;
+                break;
+            case Op::VAR:
+                putAt = --below;
+                put = static_cast<std::uint32_t>(std::int32_t{op.a});
+                break;
+            case Op::PshNull: putAt = --below; break;
+            case Op::PshRPtr:
+                putAt = --below;
+                put = static_cast<std::uint32_t>(value);
+                break;
+            case Op::PshV4:
+            case Op::PshVPtr:
+                goes = own == at;
+                putAt = --below;
+                put = held;
+                break;
+            case Op::PopRPtr:
+                goes = top;
+                result = held;
+                ++below;
+                break;
+            case Op::ADDSi:
+                goes = top && held != 0u;
+                putAt = sp;
+                put = held + static_cast<std::uint32_t>(std::int32_t{op.a});
+                break;
+            case Op::ClrVPtr: putAt = own; break;
+            case Op::SetV1:
+            case Op::SetV2:
+            case Op::SetV4:
+                putAt = own;
+                put = op.value;
+                break;
+            case Op::CpyRtoV4:
+                putAt = own;
+                put = static_cast<std::uint32_t>(value);
+                break;
+            case Op::STOREOBJ:
+                putAt = own;
+                put = object;
+                handed = 0u;
+                break;
+            case Op::FREE:
+                goes = types[op.value].kind == ScriptTypeKind::Host ||
+                       (own == at && held == 0u);
+                putAt = own;
+                break;
+            case Op::RefCpyV: {
+                const ScriptTypeKind kind = types[op.value].kind;
+                goes = top && kind != ScriptTypeKind::Object &&
+                       kind != ScriptTypeKind::Handle;
+                putAt = own;
+                put = held;
+                break;
+            }
+            case Op::CpyVtoV4:
+                goes = at != Nowhere &&
+                       fp - static_cast<std::uint32_t>(std::int32_t{op.b}) ==
+                               at;
+                putAt = own;
+                put = held;
+                break;
+            case Op::CpyVtoR4:
+                goes = own == at;
+                result = (value & ~std::uint64_t{0xffffffffu}) | held;
+                break;
+            case Op::NOT:
+                goes = own == at;
+                putAt = own;
+                put = held == 0u ? 1u : 0u;
+                break;
+            case Op::JMP: target = op.value; break;
+            case Op::JZ: target = sign == 0 ? op.value : target; break;
+            case Op::JNZ: target = sign != 0 ? op.value : target; break;
+            case Op::JS: target = sign < 0 ? op.value : target; break;
+            case Op::JNS: target = sign >= 0 ? op.value : target; break;
+            case Op::JP: target = sign > 0 ? op.value : target; break;
+            case Op::JNP: target = sign <= 0 ? op.value : target; break;
+            case Op::JLowZ:
+                target = (value & 0xffu) == 0u ? op.value : target;
+                break;
+            case Op::JLowNZ:
+                target = (value & 0xffu) != 0u ? op.value : target;
+                break;
+            case Op::TZ: result = sign == 0 ? 1u : 0u; break;
+            case Op::TNZ: result = sign != 0 ? 1u : 0u; break;
+            case Op::TS: result = sign < 0 ? 1u : 0u; break;
+            case Op::TNS: result = sign >= 0 ? 1u : 0u; break;
+            case Op::TP: result = sign > 0 ? 1u : 0u; break;
+            case Op::TNP: result = sign <= 0 ? 1u : 0u; break;
+            case Op::ClrHi: result = value & ~std::uint64_t{0xffffff00u}; break;
+            case Op::LDG: result = op.value; break;
+            case Op::LDV: result = StackBase + own * 4u; break;
+            case Op::LoadVObjR:
+                result = StackBase + own * 4u +
+                         static_cast<std::uint32_t>(std::int32_t{op.b});
+                break;
+            case Op::SUSPEND:
+            case Op::JitEntry: break;
+            default: goes = false; break;
+            }
+            // (one that does not go is the next round's, where it is looked at)
+            if (!goes || (putAt != Nowhere && putAt - lowest >= room) ||
+                target >= last) {
+                break;
+            }
+            sp = below;
+            value = result;
+            object = handed;
+            if (putAt != Nowhere) {
+                stack[putAt - gap] = put;
+                at = putAt;
+                held = put;
+            }
+            --left;
+            goes = !Jumps(which);
+            jumps = target != pc + 1u;
+        }
     }
     rounds -= round < rounds ? round : rounds;
     pc_ = pc;
