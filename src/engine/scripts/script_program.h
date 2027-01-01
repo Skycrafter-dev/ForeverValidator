@@ -171,6 +171,8 @@ struct ScriptModuleInfo {
     std::uint32_t initialiserCount = 0u;
 };
 
+struct ScriptDigestOp;
+
 // Pointers into the memory of the processor or of a graphics card.
 struct ScriptProgram {
     const ScriptOp *code = nullptr;
@@ -192,6 +194,9 @@ struct ScriptProgram {
     std::uint32_t functionCount = 0u;
     std::uint32_t classCount = 0u;
     std::uint32_t moduleCount = 0u;
+    // What the events come to (script_digest.h); null: nothing of it is there.
+    const ScriptDigestOp *digest = nullptr;
+    const std::uint32_t *digestStarts = nullptr;
     // The module whose events the game calls; those from ParameterSet on are
     // called in the module that a map names.
     std::uint32_t mainModule = ScriptModuleInfo::None;
