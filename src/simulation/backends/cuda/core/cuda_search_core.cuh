@@ -1070,21 +1070,21 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool movers = CoreRich && !CoreScripted && a.moverCount != 0u;
     std::uint32_t pauses = 0u;          // (or one that waits for a later launch: CoreWaited, CoreRefused)
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-    // The ticks that begin with a respawn. (Not with race clips or moving blocks: another car, or another place among them.)
+    // The ticks that begin with a respawn. (Not among moving blocks: the car is at another place then than the one that was asked about.)
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
     const CudaPackedStaticConfigurationHeader *const first = whole;
 #else
     const CudaPackedStaticConfigurationHeader *const first = configuration;
 #endif
-    const bool respawnsHere = !CoreClips && !movers && first->raceClips.setupCount == 0u && first->blockClock == CudaBlockClock::Still;
+    const bool respawnsHere = !movers && first->blockClock == CudaBlockClock::Still;
     [[maybe_unused]] bool respawned = false;   // (KeepRespawn is to come)
-    [[maybe_unused]] std::uint32_t respawnChanged[CoreClips ? 1u : (CoreCarWords + 31u) / 32u];
+    [[maybe_unused]] std::uint32_t respawnChanged[(CoreCarWords + 31u) / 32u];
 #endif
     const auto save = [&]() {
         if (looksLater) settle();
         if (nearestLater) settleNearest();
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        if constexpr (!CoreClips) if (respawned) { KeepRespawn(its, judged, respawnChanged); respawned = false; }
+        if (respawned) { KeepRespawn(its, judged, respawnChanged); respawned = false; }
 #endif
         constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
         std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
@@ -1364,7 +1364,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 car.moves = 0u;
                 [[maybe_unused]] bool respawns = false;
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-                if constexpr (!CoreClips) if (respawnsHere && a.baselineTicks[tickIndex].respawnAtCheckpointCount != 0u) {
+                if (respawnsHere && a.baselineTicks[tickIndex].respawnAtCheckpointCount != 0u) {
                     respawns = true;
                     if (tickIndex != firstTick) { save(); firstTick = tickIndex; }
                     complete();
@@ -1418,7 +1418,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         cuda::race::AwaitEvent(state.race, AwaitedEvent(*a.evaluator, state.race.progress.requiredCheckpointCount));
                     }
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-                    if constexpr (!CoreClips) if (respawns) {
+                    if (respawns) {
                         for (std::uint32_t count = RespawnAtBegin(its, judged, first, tick, respawnChanged); count != 0u; --count) if constexpr (CoreStunts) if (a.stunts) cuda::stunts::ApplyRespawnPenalty(stunts);
                         TakeRespawned(judged, state);
                         respawned = true;
@@ -1530,7 +1530,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         // (the programs read where the tick began, before a respawn in it; the stunts above, as in the present kernel, where the respawn has put the car. In the ticks after that one until the next save both are the same place)
-        if constexpr (CoreJudges && !CoreClips) if (judge && respawned) { judged.body.temporary.position = previousPosition; judged.body.temporary.linearSpeed = previousVelocity; }
+        if constexpr (CoreJudges) if (judge && respawned) { judged.body.temporary.position = previousPosition; judged.body.temporary.linearSpeed = previousVelocity; }
 #endif
         if (judge && car.has) {   // its tick is over
             ++drove;
