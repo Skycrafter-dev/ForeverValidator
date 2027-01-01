@@ -316,6 +316,65 @@ __device__ inline void AfterContactsWithoutSnapshots(
     contacts.bodyContactNormalSum = {};
 }
 
+// The same on a map with scripts: and what those read of AfterContacts
+// (scripts::CarFrameReads).
+template <bool Seen = true>
+__device__ inline void AfterContactsForScripts(
+        CudaCandidatePhysicsState &candidate,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        std::uint32_t reads) {
+    if (reads != 0u) {
+        auto &vehicle = candidate.vehicle;
+        auto &before = vehicle.frameHistory.physicsPrevious;
+        auto &frame = vehicle.frameHistory.physicsCurrent;
+        if ((reads & scripts::ReadsFrameSpeeds) != 0u) {
+            const auto &current = candidate.body.current;
+            const GmVec3 speed = {
+                    collision::detail::Dot(
+                            current.rotation.basisX, current.linearSpeed),
+                    collision::detail::Dot(
+                            current.rotation.basisY, current.linearSpeed),
+                    collision::detail::Dot(
+                            current.rotation.basisZ, current.linearSpeed),
+            };
+            before.sideSpeed = frame.sideSpeed;
+            before.localLinearSpeed = frame.localLinearSpeed;
+            frame.sideSpeed = speed.x;
+            frame.localLinearSpeed = collision::detail::TransformDirection(
+                    candidate.body.corpusLocalIso.rotation, speed);
+            if (configuration->raceClips.gravityVaries == 0u) {
+                before.forwardSpeed = frame.forwardSpeed;
+                frame.forwardSpeed = speed.z;
+            }
+        }
+        if ((reads & scripts::ReadsFrameInputs) != 0u) {
+            before.steeringControl = frame.steeringControl;
+            before.lowSpeedGateA = frame.lowSpeedGateA;
+            before.lowSpeedGateB = frame.lowSpeedGateB;
+            frame.steeringControl = vehicle.controls.steeringControl;
+            frame.lowSpeedGateA = vehicle.controls.lowSpeedGateA;
+            frame.lowSpeedGateB = vehicle.controls.lowSpeedGateB;
+        }
+        if ((reads & scripts::ReadsFrameEngine) != 0u) {
+            before.turboActive = frame.turboActive;
+            before.wheelSpeedOverrideActive = frame.wheelSpeedOverrideActive;
+            before.engineInputMemory = frame.engineInputMemory;
+            before.engineControlState = frame.engineControlState;
+            frame.turboActive = vehicle.turbo.type !=
+                    CSceneVehicleCar::ETurboType_Inactive;
+            frame.wheelSpeedOverrideActive =
+                    vehicle.gearedDrive.wheelSpeedOverrideActive;
+            frame.engineInputMemory = vehicle.engine.engineInputMemory;
+            frame.engineControlState = vehicle.gearedDrive.engineState;
+        }
+        if ((reads & scripts::ReadsFrameContact) != 0u) {
+            before.airControlRefreshMemory = frame.airControlRefreshMemory;
+            frame.airControlRefreshMemory = vehicle.airControl.refreshMemory;
+        }
+    }
+    AfterContactsWithoutSnapshots<Seen>(candidate, configuration);
+}
+
 // What the stunts read of AfterContacts (cuda::stunts::Update).
 __device__ inline void AfterContactsForStunts(
         CudaCandidatePhysicsState &candidate) {

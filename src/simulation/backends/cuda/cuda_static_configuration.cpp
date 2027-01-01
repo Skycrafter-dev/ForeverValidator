@@ -1134,6 +1134,7 @@ CudaPackedRaceScripts DescribeCudaRaceScripts(
     packed.handlesContacts =
             plan.Handles(scripts::ScriptEvent::VehicleCollision) ? 1u : 0u;
     packed.looksClosely = plan.looksClosely ? 1u : 0u;
+    packed.frameReads = plan.frameReads;
     packed.mainModule = image.mainModule;
     packed.globalWords = image.globalWords;
     packed.memoryWords = image.memoryWords;

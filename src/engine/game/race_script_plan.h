@@ -31,6 +31,7 @@ struct RaceScriptPlan {
     bool switchesStaticBlocks = false;
     // Scripts may look at something of the car that a search need not keep.
     bool looksClosely = false;
+    std::uint32_t frameReads = 0u;  // forevervalidator::scripts::CarFrameReads
 
     bool Handles(forevervalidator::scripts::ScriptEvent event) const;
 };

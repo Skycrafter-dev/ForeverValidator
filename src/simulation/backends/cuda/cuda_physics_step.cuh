@@ -250,6 +250,15 @@ __device__ inline Status Step(
             vehicle::AfterContacts(candidate, configuration);
         } else if constexpr (CountsStunts && !Seen) {
             vehicle::AfterContactsForStunts(candidate);
+        } else if constexpr (Scripts::Runs) {
+            const std::uint32_t reads = scripts.packed->frameReads;
+            if (CountsStunts ||
+                (reads & ::forevervalidator::scripts::ReadsWholeFrame) != 0u) {
+                vehicle::AfterContacts(candidate, configuration);
+            } else {
+                vehicle::AfterContactsForScripts<Seen>(
+                        candidate, configuration, reads);
+            }
         } else {
             vehicle::AfterContactsWithoutSnapshots<Seen>(
                     candidate, configuration);

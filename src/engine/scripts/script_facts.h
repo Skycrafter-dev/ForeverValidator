@@ -288,6 +288,16 @@ inline constexpr std::uint32_t ResetsMaterials = 1u << MaximumTunings;
 inline constexpr std::uint32_t SetsGravityX = ResetsMaterials << 1u;
 }  // namespace host_memory
 
+// What scripts read of the car as it was at the end of a tick
+// (VehicleCarState). A search works that out for nobody else.
+enum CarFrameReads : std::uint32_t {
+    ReadsFrameSpeeds = 1u,
+    ReadsFrameInputs = 2u,
+    ReadsFrameEngine = 4u,
+    ReadsFrameContact = 8u,
+    ReadsWholeFrame = 16u,  // the wheels' too (State)
+};
+
 // Where a linked program has the records and what the race's memory holds.
 struct ScriptFacts {
     std::uint32_t race = 0u;  // addresses among the constants

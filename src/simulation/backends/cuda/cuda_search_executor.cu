@@ -562,6 +562,7 @@ struct CudaSearchExecutor::Impl {
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
         const bool movers = head.movers.count != 0u;   // (only the wide core knows them)
         if (movers && coreScripted) return refuse("moving blocks and scripts");
+        if (coreScripted && (packed.scripts.frameReads & scripts::ReadsWholeFrame) != 0u) return refuse("scripts that read all of the car's last frame");
         coreRich = coreRich || movers;
         coreWide = coreWide || movers;
         std::vector<std::uint64_t> car((packed.totalSize + 7u) / 8u);

@@ -459,9 +459,52 @@ bool RaceScriptsChangeBlock(const RaceScriptPlan &plan,
 
 namespace {
 
+std::uint32_t FrameReadsOf(const TMUnlimiterMapScripts &scripts) {
+    using forevervalidator::scripts::ReadsFrameContact;
+    using forevervalidator::scripts::ReadsFrameEngine;
+    using forevervalidator::scripts::ReadsFrameInputs;
+    using forevervalidator::scripts::ReadsFrameSpeeds;
+    using forevervalidator::scripts::ReadsWholeFrame;
+    struct Read {
+        std::string_view property;
+        std::uint32_t reads;
+    };
+    static constexpr Read Reads[] = {
+            {"VehicleCarState.speedForward", ReadsFrameSpeeds},
+            {"VehicleCarState.speedSideward", ReadsFrameSpeeds},
+            {"VehicleCarState.worldSpeed", ReadsFrameSpeeds},
+            {"VehicleCarState.inputSteer", ReadsFrameInputs},
+            {"VehicleCarState.inputGas", ReadsFrameInputs},
+            {"VehicleCarState.inputBrake", ReadsFrameInputs},
+            {"VehicleCarState.isTurbo", ReadsFrameEngine},
+            {"VehicleCarState.burnoutActive", ReadsFrameEngine},
+            {"VehicleCarState.rpm", ReadsFrameEngine},
+            {"VehicleCarState.gearboxState", ReadsFrameEngine},
+            {"VehicleCarState.hasAnyContact", ReadsFrameContact},
+            // (the scripts' own memory has it: host_memory::CarPlaces)
+            {"VehicleCarState.worldLocation", 0u}};
+    std::uint32_t reads = 0u;
+    for (const std::string &property : scripts.properties) {
+        if (property.compare(0u, 16u, "VehicleCarState.") != 0 &&
+            property.compare(0u, 6u, "State.") != 0) {
+            continue;
+        }
+        const auto known = std::find_if(
+                std::begin(Reads), std::end(Reads),
+                [&](const Read &read) { return read.property == property; });
+        reads |= known != std::end(Reads) ? known->reads
+                                         : ReadsWholeFrame;
+    }
+    return reads;
+}
+
 // Whether scripts use a property of the car other than these. The search keeps
 // these as they are; of the rest it works out what it needs itself.
-bool LooksClosely(const TMUnlimiterMapScripts &scripts) {
+bool LooksClosely(const TMUnlimiterMapScripts &scripts,
+                  std::uint32_t frameReads) {
+    if ((frameReads & forevervalidator::scripts::ReadsWholeFrame) != 0u) {
+        return true;
+    }
     static constexpr std::string_view Kept[] = {
             "HmsDyna.currentState",
             "HmsStateDyna.rotation", "HmsStateDyna.location",
@@ -474,7 +517,7 @@ bool LooksClosely(const TMUnlimiterMapScripts &scripts) {
             "VehicleCar.syncVehicleState", "VehicleCar.prevSyncVehicleState",
             "VehicleCar.hasAnyContact", "VehicleCar.hasAnyBodyContact",
             "VehicleCar.hasAnyLateralContact"};
-    // (VehicleCarState is as the last frame had it, whoever drives.)
+    // (VehicleCarState: FrameReadsOf.)
     static constexpr std::string_view Car[] = {
             "HmsDyna.", "HmsStateDyna.", "SimulationWheel.", "RealTimeState.",
             "State.", "VehicleCar.", "Engine."};
@@ -506,7 +549,8 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     const TMUnlimiterMapScripts &scripts =
             clips.scripts != nullptr ? *clips.scripts : none;
     plan.image = scripts.image;
-    plan.looksClosely = LooksClosely(scripts);
+    plan.frameReads = FrameReadsOf(scripts);
+    plan.looksClosely = LooksClosely(scripts, plan.frameReads);
     FactWriter out(plan.image);
     ScriptFacts &facts = plan.facts;
 
