@@ -415,6 +415,8 @@ struct CudaSearchExecutor::Impl {
 #endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
+    DeviceAllocation<CudaSizedCar> coreSizes;       // (with scripts that change its size)
+    std::uint32_t coreLaunch = 0u;
     DeviceAllocation<nearlist::MoverBox> coreMovers;   // (with blocks that move)
     DeviceAllocation<nearlist::MovedSurface> coreMovedSurfaces;   // (their surfaces, and where they are at each clock: where the core touches them itself)
     DeviceAllocation<CudaSceneSurfacePlace> coreMovedPlaces;
@@ -665,19 +667,20 @@ struct CudaSearchExecutor::Impl {
             if (!there) { static_cast<void>(cudaGetLastError()); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); }
         }
         ShareCars();
-        // (scripts that change the car's size: one for each car that is driven at once, which the card makes: Lane::Size)
+        // (scripts that change the car's size: one for each of CudaSizedCar, and for each car that is driven at once, as many as can be named; the card makes them: Lane::Size)
         const bool sized = coreScripted && packed.scripts.shapeCount != 0u;
-        const std::size_t kindCount = sized ? static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep * CoreBlockSize : kinds.size();
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kindCount) || !coreMovers.Allocate(rows.boxes.size()) ||
+        const std::size_t kindCount = sized ? std::min<std::size_t>(CudaSizedCar::Count + static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep * CoreBlockSize, 65536u) : kinds.size();
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kindCount) || !coreSizes.Allocate(sized ? CudaSizedCar::Count : 0u) || !coreMovers.Allocate(rows.boxes.size()) ||
             (!rows.boxes.empty() && cudaMemcpy(coreMovers.Get(), rows.boxes.data(), coreMovers.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
+            (sized && cudaMemset(coreSizes.Get(), 0, coreSizes.Bytes()) != cudaSuccess) ||
             (kindCount != 0u && (sized ? cudaMemset(coreKinds.Get(), 0, coreKinds.Bytes()) : cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice)) != cudaSuccess) ||
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
-            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreSizes.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
             // (once more when there is more of it: Mend)
             if (coreLater == nullptr) coreLater = std::make_unique<CudaPackedStaticConfigurationHeader>(packed);
             coreTriedAt = std::chrono::steady_clock::now();
@@ -877,6 +880,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(coreGround);
         ADD_BYTES(coreDrives);
         ADD_BYTES(coreKinds);
+        ADD_BYTES(coreSizes);
         ADD_BYTES(coreMovers);
         ADD_BYTES(coreMovedSurfaces);
         ADD_BYTES(coreMovedPlaces);
@@ -1194,7 +1198,7 @@ struct CudaSearchExecutor::Impl {
         static_cast<void>(cudaGetLastError());
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: its stack (%s)\n", cudaGetErrorString(error));
         usesCore = false;
-        coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+        coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreSizes.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
         return ScratchLanes(configuration.maximumBatchSize) == scratchLanes || ResizeBatchCapacity(configuration.maximumBatchSize, nullptr, true);
     }
 #endif
@@ -2240,6 +2244,9 @@ struct CudaSearchExecutor::Impl {
         a.clipDrives = coreDrives.Get();
         a.clipBodies = coreBodies;
         a.kinds = coreKinds.Get();
+        a.kindCount = static_cast<std::uint32_t>(coreKinds.Count());
+        a.sizes = coreSizes.Get();
+        a.launch = ++coreLaunch;
         a.movers = coreMovers.Get();
         a.moverCount = moverBoxes;
         a.moverFirstMs = moverFirstMs; a.moverStepMs = moverStepMs; a.moverRows = moverRows;

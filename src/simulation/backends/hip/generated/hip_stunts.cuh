@@ -707,6 +707,13 @@ __device__ inline void Configure(
     detail::Reset(stunts);
 }
 
+// After a tick: the time for stunts is over, and no later one brings points.
+template <typename Race>
+__device__ inline bool NoMorePoints(const Race &race) {
+    return !race.replayStuntsEnabled ||
+            detail::IsStuntTimeOver(race, race.replayStuntState.tickTimeMs);
+}
+
 template <typename Race>
 __device__ inline void ApplyRespawnPenalty(Race &race) {
     if (!race.replayStuntsEnabled) return;
@@ -739,15 +746,14 @@ __device__ inline Status ApplyTimePenalty(
             false, false, false, 0u);
 }
 
+// A tick whose state is in race.replayStuntState.
 template <typename Race, typename Events>
-__device__ inline Status UpdateState(
+__device__ inline Status UpdateStateInPlace(
         Race &race,
-        Events &stuntEvents,
-        const ReplayStuntSimulationState &state) {
-    race.replayStuntState = state;
+        Events &stuntEvents) {
     race.replayStuntStateAvailable = true;
-    if (state.raceStart) {
-        race.replayStuntsRaceStartTimeMs = state.tickTimeMs;
+    if (race.replayStuntState.raceStart) {
+        race.replayStuntsRaceStartTimeMs = race.replayStuntState.tickTimeMs;
         race.stuntScoreAtTimeLimit = {};
         detail::Reset(race);
     }
@@ -830,6 +836,15 @@ __device__ inline Status UpdateState(
         race.stuntScoreAtTimeLimit.value = race.stuntsScore;
     }
     return Status::Success;
+}
+
+template <typename Race, typename Events>
+__device__ inline Status UpdateState(
+        Race &race,
+        Events &stuntEvents,
+        const ReplayStuntSimulationState &state) {
+    race.replayStuntState = state;
+    return UpdateStateInPlace(race, stuntEvents);
 }
 
 __device__ inline Status UpdateState(

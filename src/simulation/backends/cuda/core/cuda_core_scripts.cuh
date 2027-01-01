@@ -52,10 +52,11 @@ struct ScriptsAtHand {
 
 // A car's scripts for its turn, from the words as the car's record goes with them; and as they were then, if the turn's ticks do
 // not count after all.
-__device__ __noinline__ static void OpenScripts(ScriptsAtHand &hand, ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
+__device__ __noinline__ static void OpenScripts(ScriptsAtHand &hand, ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot, CudaSizedCar *sizes, std::uint32_t number) {
     run = race_scripts::Open(state, static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), static_cast<const CudaPackedSceneHeader *>(scene), launch.places,
                              launch.words + static_cast<std::uint64_t>(slot) * launch.places.words);
-    run.sized = run.packed->shapeCount != 0u;
+    run.sizes = sizes;
+    run.launch = number;
     if (launch.places.stackWords <= ScriptsAtHand::StackWords) run.stack = hand.stack;
     hand.there = nullptr;
     if (launch.places.memoryWords <= ScriptsAtHand::MemoryWords) {
@@ -68,6 +69,11 @@ __device__ __noinline__ static void OpenScripts(ScriptsAtHand &hand, ScriptRun &
         run.setup = run.installed[1];
         run.written = run.installed[2];
         run.materialsWritten = run.installed[3] != 0u;
+        if (sizes != nullptr) {
+            const std::uint32_t *const scale = race_scripts::detail::HostWords(run, ::forevervalidator::scripts::host_memory::CarScale);
+            const CudaSizedCar *const one = race_scripts::detail::FindSized(run, run.setup, scale[0], scale[1], scale[2]);
+            if (one != nullptr) run.shared = &one->numbers;
+        }
     } else {
         race_scripts::Restore(run);
     }
@@ -81,9 +87,37 @@ __device__ __noinline__ static void TakeBackScripts(ScriptsAtHand &hand, ScriptR
 __device__ __noinline__ static void SaveScripts(const ScriptsAtHand &hand) {
     if (hand.there != nullptr) ScriptsAtHand::Copy(hand.there, hand.words);
 }
-// The car's numbers for the physics: what many cars have in common, as long as no script has changed any. (Where scripts change its size, always its own: they do it within a tick, too.)
+// The car's numbers for the physics: what many cars have in common, as long as no script has changed any, or only its size.
 __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Numbers(const ScriptRun &run) {
-    return run.written == 0u && !run.materialsWritten && !run.sized ? run.first + run.setup : run.car;
+    if (run.written != 0u || run.materialsWritten) return run.car;
+    return run.sizes == nullptr ? run.first + run.setup : run.shared != nullptr ? run.shared : run.car;
+}
+
+// The car with the size that its scripts gave it, for the launches after this one: where there is a place, and nobody else in this one does it. Its place, or Count.
+__device__ __noinline__ static std::uint32_t KeepSized(const ScriptRun &run, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    const std::uint32_t tag = race_scripts::detail::TagOfSize(run.setup, x, y, z);
+    for (std::uint32_t index = 0u; index < CudaSizedCar::Tries; ++index) {
+        const std::uint32_t at = (tag + index) % CudaSizedCar::Count;
+        CudaSizedCar &one = run.sizes[at];
+        const std::uint32_t there = atomicCAS(&one.tag, 0u, tag);
+        if (there == tag) return CudaSizedCar::Count;
+        if (there != 0u) continue;
+        const CudaPackedStaticConfigurationHeader *const from = run.first + run.setup;
+        const std::uint32_t *const source = reinterpret_cast<const std::uint32_t *>(from);
+        std::uint32_t *const target = reinterpret_cast<std::uint32_t *>(&one.numbers);
+        for (std::uint32_t word = 0u; word < sizeof(one.numbers) / 4u; ++word) target[word] = source[word];
+        race_scripts::detail::MoveSections(one.numbers, from);
+        one.numbers.wheels = run.car->wheels;
+        one.numbers.carScale = run.car->carScale;
+        const CudaVehicleCollisionShape *const shapes = tuning::Section<CudaVehicleCollisionShape>(run.car, run.car->collisionShapes);
+        for (std::uint32_t shape = 0u; shape < 8u && shape < run.car->collisionShapes.count; ++shape) one.shapes[shape] = shapes[shape];
+        one.numbers.collisionShapes.offset = reinterpret_cast<std::uint64_t>(one.shapes) - reinterpret_cast<std::uint64_t>(&one.numbers);
+        one.setup = run.setup;
+        one.scale[0] = x; one.scale[1] = y; one.scale[2] = z;
+        one.madeIn = run.launch;
+        return at;
+    }
+    return CudaSizedCar::Count;
 }
 
 // All that a tick does before its physics.

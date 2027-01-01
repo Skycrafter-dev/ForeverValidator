@@ -319,7 +319,7 @@ __device__ __noinline__ bool EndTickWithStunts(
         hip::stunts::StuntsAtHand &stunts, HipCandidatePhysicsState &state, const HipCandidatePhysicsState &judged, const DeviceControlState &controls, const HipControlTick &tick, std::uint32_t prestartDurationMs) {
     hip::vehicle::AfterContactsForStunts(state);
     const auto &frame = state.vehicle.frameHistory.physicsCurrent;
-    ReplayStuntSimulationState now;
+    ReplayStuntSimulationState &now = stunts.replayStuntState;
     now.tickTimeMs = tick.timeMs;
     now.inputQueryTimeOffsetMs = tick.periodMs;
     now.raceStart = (tick.actionFlags & HipControlActionResetAtRaceStart) != 0u;
@@ -333,7 +333,7 @@ __device__ __noinline__ bool EndTickWithStunts(
     now.bodyContactHorizontalAngle = frame.bodyContactHorizontalAngle;
     now.noGroundFrictionGuard = frame.noGroundFrictionGuard;
     now.inputLastChangeTimeMs = StuntsFromState(controls, prestartDurationMs).lastChangeTimeMs;
-    return hip::stunts::UpdateState(stunts, stunts.events, now) == hip::stunts::Status::Success;
+    return hip::stunts::UpdateStateInPlace(stunts, stunts.events) == hip::stunts::Status::Success;
 }
 
 // The end of a tick on a map with race clips or blocks that move, before anybody judges it. begun: how the tick found the body.
@@ -354,9 +354,11 @@ __device__ __forceinline__ bool CoreOwnWord(std::uint32_t w) {   // (as a mask: 
 // reads: CoreReads.
 __device__ __forceinline__ void CopyJudged(const HipCandidatePhysicsState &from, HipCandidatePhysicsState &to, std::uint32_t reads = ReadsAll) {
 #define CORE_JUDGED(member) to.member = from.member
+    if ((reads & ReadsPlace) != 0u) {
     CORE_JUDGED(body.current.position.x); CORE_JUDGED(body.current.position.y); CORE_JUDGED(body.current.position.z);
     CORE_JUDGED(body.current.linearSpeed.x); CORE_JUDGED(body.current.linearSpeed.y); CORE_JUDGED(body.current.linearSpeed.z);
     CORE_JUDGED(body.current.rotationQuat.x); CORE_JUDGED(body.current.rotationQuat.y); CORE_JUDGED(body.current.rotationQuat.z); CORE_JUDGED(body.current.rotationQuat.w);
+    }
     if ((reads & ReadsTurned) != 0u) {
     CORE_JUDGED(body.current.angularSpeed.x); CORE_JUDGED(body.current.angularSpeed.y); CORE_JUDGED(body.current.angularSpeed.z);
     CORE_JUDGED(body.current.rotation.basisX.x); CORE_JUDGED(body.current.rotation.basisX.y); CORE_JUDGED(body.current.rotation.basisX.z);
@@ -822,6 +824,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         , a.map
 #elif defined(FOREVERVALIDATOR_CORE_MOVES)
         , nearlist::Moved{a.movers, a.movedSurfaces, a.movedPlaces, a.moverCount, a.movedCount, a.moverFirstMs, a.moverStepMs, a.movedPlaces != nullptr ? a.moverRows : 0u, a.moverReach}
+#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        , static_cast<const HipPackedStaticConfigurationHeader *>(Constants().any.configuration)->scripts.shapeCount != 0u
 #endif
     };
 
@@ -957,6 +961,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool nearestLater = CoreJudges && !CoreWide && kind == HipSearchEvaluatorKind::Scripted && a.evaluator->scriptedObjectiveCount == 1u && a.temporalWords == nullptr &&
             a.evaluator->scriptedObjectives[0].kind == 0u && a.evaluator->scriptedObjectives[0].instructionCount == 1u &&
             a.evaluator->scriptedInstructions[a.evaluator->scriptedObjectives[0].firstInstruction].opcode == HipSearchConditionOpcode::CarTriggerDistance;
+    // (a distance of 0, or the very number that is asked for: nothing is better)
+    const bool bounded = CoreJudges && kind == HipSearchEvaluatorKind::Scripted && windowCount == 0u && a.evaluator->scriptedObjectiveCount == 1u &&
+            (nearestLater || a.evaluator->scriptedObjectives[0].kind == 2u);
     struct {
         bool there;
         float least, most, wheels[4];
@@ -1346,6 +1353,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         hip::race::AwaitEvent(state.race, AwaitedEvent(*a.evaluator, state.race.progress.requiredCheckpointCount));
                     }
                     car.Begin(configuration, tick);
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+                    car.Size(memory);
+#endif
 #if defined(FOREVERVALIDATOR_CORE_MOVES)
                     if (car.moves != 0u && a.movedTriggers) {   // (MeetMovingTriggers)
                         const GmVec3 &speed = state.body.current.linearSpeed;
@@ -1428,6 +1438,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const bool judge = ended;
         ended = false;
         std::int64_t stuntPoints = -1;
+        [[maybe_unused]] bool noMorePoints = false;   // (and they are all that is asked for)
         if constexpr (CoreStunts) {
             if (judge) {
                 if (a.stunts) {
@@ -1436,6 +1447,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         ends(localBest);
                     }
                     if (stunts.replayStuntsEnabled) stuntPoints = stunts.stuntsScore;
+                    noMorePoints = kind == HipSearchEvaluatorKind::StuntPoints && windowCount == 0u && a.conditionInstructionCount == 0u && hip::stunts::NoMorePoints(stunts);
                 }
                 state.vehicle.contacts.bodyContactCount = state.vehicle.contacts.wheelContactCount = 0u;
                 state.vehicle.contacts.bodyContactNormalSum = {};
@@ -1467,6 +1479,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes});
             }
             bool goesOn = false;   // nothing of this tick is judged any more
+            [[maybe_unused]] bool reachesAll = false;   // (no later tick can be better)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             hip::core::EndTickWithScripts(car.scripts, state, previousPosition, previousVelocity);
             if (car.scripts.Failed()) {
@@ -1512,7 +1525,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         ends(DeviceSample{});
                         goesOn = true;
                     } else if (car.targetDone || publicTime > evaluationEndTimeMs) {
-                        if (publicTime >= a.evaluator->conditionWindowsEndMs || car.raceCompleted) finishes();
+                        // (it goes on for the conditions alone: not when they cannot change any more, nor for an attempt that is no better than the best one)
+                        const DeviceSample &best = a.candidateBestSamples[0];
+                        if (looksLater) settle();
+                        if (nearestLater) settleNearest();
+                        if (!localBest.valid || (a.betterOnly && (kind != HipSearchEvaluatorKind::Scripted ? !StrictlyBetter(localBest, best, maximize)
+                                                                  : best.valid && a.evaluator->scriptedObjectiveCount == 1u && localBest.objectiveScores[0] < best.objectiveScores[0]))) {
+                            ends(DeviceSample{});
+                        } else if (publicTime >= a.evaluator->conditionWindowsEndMs || car.raceCompleted || !ConditionWindowsOpen(*a.evaluator, windowsMet, publicTime)) finishes();
                         goesOn = true;
                     }
                 }
@@ -1524,10 +1544,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     } else if (kind == HipSearchEvaluatorKind::Scripted) {
                         goesOn = true;
                         if (nearestLater) looksNearest(publicTime); else scores(publicTime, evaluationIndex, stuntPoints, history);
+                        reachesAll = bounded && localBest.valid && localBest.objectiveScores[0] >= 0.0;
                     }
                     if (goesOn) {
                         ++evaluationIndex;
-                        if (car.raceCompleted) finishes();
+                        if (car.raceCompleted || reachesAll) finishes();
                     }
                 }
             }
@@ -1554,7 +1575,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 } else if (looksLater && car.judging && checks != 0u && !(checkDistance < 1e300)) {   // (no better)
                 } else if (car.judging) {
                     if (looksLater) { if (later.kept.known || checks == 0u) settle(); else later.kept.there = false; }
-                    look.Place(state);
+                    if (!CoreJudges || kind != HipSearchEvaluatorKind::StuntPoints) look.Place(state);
                     bool reported = car.evaluatorReported != 0u;
                     DeviceSample sample;
                     if (CoreJudges && kind == HipSearchEvaluatorKind::GateEntry) {
@@ -1592,7 +1613,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 if (car.raceCompleted) finishes();   // (its finish ends an attempt for every target)
                 else if (entersOnce && car.evaluatorReported) {
                     if (stays) car.targetDone = true; else ends(localBest);
-                }
+                } else if (noMorePoints) finishes();
             }
             ++tickIndex;
         }

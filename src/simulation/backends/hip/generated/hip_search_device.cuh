@@ -1468,6 +1468,18 @@ __device__ bool ConditionWindowsTick(
     return true;
 }
 
+// Whether a rule after the tick at publicTime may still end the run or is not
+// met yet: if none does, the rest of the run changes nothing.
+__device__ bool ConditionWindowsOpen(
+        const HipSearchEvaluatorConfiguration &evaluator,
+        std::uint32_t met, std::int64_t publicTime) {
+    for (std::uint32_t index = 0u; index < evaluator.conditionWindowCount; ++index) {
+        const HipSearchConditionWindow &window = evaluator.conditionWindows[index];
+        if (window.toMs > publicTime && (window.once == 0u || (met & (1u << index)) == 0u)) return true;
+    }
+    return false;
+}
+
 // At a run's end: every `once` rule met.
 __device__ bool ConditionWindowsMet(
         const HipSearchEvaluatorConfiguration &evaluator,

@@ -827,7 +827,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #elif defined(FOREVERVALIDATOR_CORE_MOVES)
         , nearlist::Moved{a.movers, a.movedSurfaces, a.movedPlaces, a.moverCount, a.movedCount, a.moverFirstMs, a.moverStepMs, a.movedPlaces != nullptr ? a.moverRows : 0u, a.moverReach}
 #elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        , whole->scripts.shapeCount != 0u
+        , a.sizes, a.kindCount
 #if !defined(FOREVERVALIDATOR_CORE_OTHERS)
         , whole->scripts.looksClosely != 0u
 #endif
@@ -1213,7 +1213,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
+        cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot, a.sizes, a.launch);
 #endif
         car.has = true;
         car.measures = measures && (flags & CoreMeasures) != 0u;
