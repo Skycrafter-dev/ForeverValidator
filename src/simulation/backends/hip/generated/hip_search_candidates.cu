@@ -160,8 +160,10 @@ public:
     }
 
     // Does not call itself for the upper half: nvcc leaves the stack of a
-    // function that does out of its kernel's size.
-    __device__ std::uint64_t UniformUnsigned(std::uint64_t minimum,
+    // function that does out of its kernel's size. And a function of its own: it
+    // is called from some 40 places, and written out in each of them it took
+    // nvcc 9.4 GB of memory for sm_120.
+    __device__ __noinline__ std::uint64_t UniformUnsigned(std::uint64_t minimum,
                                              std::uint64_t maximum) {
         if (minimum > maximum) {
             const std::uint64_t swap = minimum;
@@ -597,7 +599,7 @@ __device__ void DrawSteeringInsertionHold(
     *end = *start + (hold <= remaining ? hold : remaining);
 }
 
-__device__ bool ApplyModifier(
+__device__ __noinline__ bool ApplyModifier(
         const HipSearchModifierConfiguration &modifier,
         std::uint32_t passIndex,
         std::uint64_t candidateId,
