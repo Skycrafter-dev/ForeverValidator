@@ -6050,8 +6050,10 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
         simulation::CudaSearchBatchExecution execution) {
     if (execution.status != simulation::CudaSearchStatus::Success &&
         execution.status != simulation::CudaSearchStatus::Cancelled) {
+        // (the card's memory held too little: a smaller batch may fit)
+        const bool memory = execution.diagnostic.rfind(simulation::kGpuMemoryShortfall, 0) == 0;
         const PhysicsSandboxErrorCode code =
-                execution.status ==
+                memory || execution.status ==
                                 simulation::CudaSearchStatus::CapacityExceeded
                         ? PhysicsSandboxErrorCode::AllocationFailed
                         : execution.status ==
@@ -6062,8 +6064,8 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
                                                   UnsupportedConfiguration
                         ? PhysicsSandboxErrorCode::InvalidRequest
                         : PhysicsSandboxErrorCode::SimulationFailed;
-        std::string diagnostic = "GPU search batch failed";
-        if (!execution.diagnostic.empty()) {
+        std::string diagnostic = memory ? execution.diagnostic : "GPU search batch failed";
+        if (!memory && !execution.diagnostic.empty()) {
             diagnostic += ": " + execution.diagnostic;
         }
         return PhysicsSandboxResult<
