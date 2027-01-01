@@ -120,6 +120,45 @@ __host__ __device__ __forceinline__ bool PreviousValuesStay(const HipSearchCondi
     return true;
 }
 
+// What the programs of a search read of the car after a tick, besides its place, its speed, its turn as a quaternion and its race: CopyJudged copies that alone.
+enum CoreReads : std::uint32_t {
+    ReadsTurned = 1u,   // its turn as a matrix, and how fast it turns
+    ReadsVehicle = 2u,  // the vehicle's parts
+    ReadsBefore = 4u,   // how it was before the tick
+    ReadsAll = 7u
+};
+inline std::uint32_t ReadsOf(const HipSearchConditionInstruction &instruction) {
+    using Op = HipSearchConditionOpcode;
+    using Value = HipSearchConditionValue;
+    switch (instruction.opcode) {
+    case Op::Constant: case Op::ConstantVector: case Op::StuntPoints: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::KilometersPerHour: case Op::Degrees:
+    case Op::Distance: case Op::Greater: case Op::Less: case Op::GreaterOrEqual: case Op::LessOrEqual: case Op::Equal: case Op::NotEqual: case Op::LogicalAnd: case Op::LogicalOr:
+    case Op::Absolute: case Op::SquareRoot: case Op::Round: case Op::Minimum: case Op::Maximum: case Op::TriggerDistance:
+    case Op::Previous:   // (from the car, before the tick)
+    case Op::TicksAtLeast: case Op::TickAgo: case Op::SumTicks: case Op::MaxTicks: case Op::FirstTick:   // (what they read of a tick are instructions of their own)
+        return 0u;
+    case Op::TriggerEntryTime: case Op::TriggerEntrySpeed: return ReadsBefore;
+    case Op::CarTriggerDistance: return ReadsVehicle;
+    case Op::WheelShapeDistance: return ReadsVehicle | ReadsTurned;
+    case Op::Scalar: case Op::Vector: break;
+    default: return ReadsAll;
+    }
+    switch (instruction.value) {
+    case Value::Position: case Value::Velocity: case Value::Speed: case Value::Yaw: case Value::Pitch: case Value::Roll:
+    case Value::Iterations: case Value::LastImprovementTime: case Value::LastRestartTime: case Value::CurrentTime: case Value::RaceTime:
+    case Value::CheckpointCount: case Value::CompletedLaps: case Value::MapCheckpoints: case Value::MapLaps: return 0u;
+    case Value::LocalVelocity: case Value::LocalSpeed: case Value::AngularVelocity: case Value::BodyAngularVelocity: return ReadsTurned;
+    case Value::PreviousPosition: case Value::PreviousVelocity: case Value::PreviousLocalVelocity: case Value::PreviousAngularVelocity: case Value::PreviousYaw: case Value::PreviousPitch:
+    case Value::PreviousRoll: case Value::PreviousSpeed: case Value::PreviousLocalSpeed: case Value::PreviousBodyAngularVelocity: return ReadsBefore;
+    case Value::FreeWheeling: case Value::LateralContact: case Value::Sliding: case Value::Gear: case Value::Rpm: case Value::TurningRate: case Value::TurboType: case Value::TurboBoostFactor:
+    case Value::WheelGroundContact0: case Value::WheelGroundContact1: case Value::WheelGroundContact2: case Value::WheelGroundContact3:
+    case Value::WheelSliding0: case Value::WheelSliding1: case Value::WheelSliding2: case Value::WheelSliding3:
+    case Value::WheelSurface0: case Value::WheelSurface1: case Value::WheelSurface2: case Value::WheelSurface3:
+    case Value::InputSteer: case Value::InputAccelerate: case Value::InputBrake: case Value::Burnout: case Value::BurnoutPhase: return ReadsVehicle;
+    default: return ReadsAll;
+    }
+}
+
 struct CoreArguments {
     const void *scene;
     nearlist::Scene nearScene;
@@ -134,6 +173,7 @@ struct CoreArguments {
     const HipSearchConditionInstruction *condition;
     std::uint32_t conditionInstructionCount;
     bool stunts;
+    std::uint32_t reads;   // CoreReads
     // With race clips: what the forces need of each of the car's sets of numbers with each of its bodies (nearlist::MakeClipDrives).
     const nearlist::Drive *clipDrives;
     std::uint32_t clipBodies;

@@ -728,14 +728,26 @@ __device__ inline ShapesOfCar CarShapes(
             other.bodyCenter, other.bodyRadius, other.radius};
 }
 
+// (On a processor doubles cost what floats do, and it measures each pair at once. A test there of what a card does: _AS_ON_A_CARD.)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(FOREVERVALIDATOR_TRIGGERS_AS_ON_A_CARD)
+#define FOREVERVALIDATOR_TRIGGERS_ON_A_CARD 1
+#else
+#define FOREVERVALIDATOR_TRIGGERS_ON_A_CARD 0
+#endif
 // Matches the CPU ConditionProgram's current-state collision distance.
 // Unlike the ordinary Distance target, this uses neither a coarse far-field
 // value nor a route proxy. Moving wheels are the native judge's current poses.
 // Of a distance of more than `matters` nobody asks how much more it is: any
-// larger number may be the answer.
+// larger number may be the answer. compared: it is compared with that number and
+// nothing else, so any number on the same side of it may be the answer as well.
+// bounds: only what floats say of it is asked for, and nothing is measured.
+struct TriggerBounds {
+    float least = 0.0f, most = 0.0f;   // it is from least to most (less than 0: 0), or no less than least, which is as large as what matters
+    bool known = false;                // (false: nothing is said)
+};
 __device__ __noinline__ double CarTriggerDistanceAtState(
         const CudaSearchEvaluatorConfiguration &evaluator,
-        const CudaCandidatePhysicsState &state, double selector, double matters = DBL_MAX) {
+        const CudaCandidatePhysicsState &state, double selector, double matters = DBL_MAX, bool compared = false, TriggerBounds *bounds = nullptr) {
     namespace metric = ::forevervalidator::experimental::car_trigger_distance;
     const auto asVec = [](const GmVec3 &value) -> metric::Vec { return {value.x, value.y, value.z}; };
     const auto asRough = [](const GmVec3 &value) -> metric::RoughVec { return {value.x, value.y, value.z}; };
@@ -845,7 +857,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         }
         pairCount = 0u;
     };
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
     // Of the pairs that floats cannot tell apart, those that twice as long
     // numbers can: far away floats leave dozens, and this mostly one or two.
     const auto refinePairs = [&] {
@@ -920,7 +932,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     };
     // The nearest first: then the others are mostly too far away already by
     // their boxes, the triggers and then the triangles.
-#if !defined(__CUDACC__) && !defined(__HIPCC__)
+#if !FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
     // On the processor doubles cost as much as floats: each pair at once, and
     // the car's shapes and the triangles' boxes only once.
     metric::Pose poses[MostShapes];
@@ -940,13 +952,33 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         if (lacksWheel) break;
     }
     if (nearest == UINT32_MAX) return DBL_MAX;
+    // Whether a pair says for sure that the distance is less than the number it is compared with: then how much less matters to nobody.
+    float surely = 0.0f;
+    const auto isLess = [&](const metric::RoughDistance &found) {
+        if (!compared || !found.isInFront || lacksWheel) return false;
+        surely = found.metres + found.error;
+        surely += fabsf(surely) * 1.2e-7f + 1.0e-30f;
+        return static_cast<double>(surely) < matters && matters > 0.0;
+    };
+    float upper = FLT_MAX;   // (of the pairs that have a distance for sure)
     std::uint32_t firstTurn = 0u;
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
     // Of a few triangles (a box has twelve) each at once in doubles: the cars
     // of a warp then all do the same, which looking for the likely pairs costs
     // more than it saves.
     constexpr double FewTriangles = 16.0;
-    if (evaluator.distanceTriggers[nearest][2] <= FewTriangles) {
+    if (bounds == nullptr && compared && shapes != 0u && !lacksWheel && evaluator.distanceTriggers[nearest][2] <= FewTriangles &&
+        static_cast<double>(nearestSquare) < matters * matters) {
+        // (its place is nearer than that: so is mostly the first shape)
+        const TriggerPlace place = PlaceTrigger(evaluator, nearest, state.raceClips.blockClockMs);
+        const auto first = static_cast<std::uint32_t>(place.trigger[1]);
+        const auto count = static_cast<std::uint32_t>(place.trigger[2]);
+        for (std::uint32_t t = first; t < first + count; ++t) {
+            const metric::RoughVec a = metric::Rough(place.Corner(t, 0) - position), b = metric::Rough(place.Corner(t, 1) - position), c = metric::Rough(place.Corner(t, 2) - position);
+            if (isLess(metric::MeasureRoughly(rough[0], a, b, c))) return surely > 0.0f ? static_cast<double>(surely) : 0.0;
+        }
+    }
+    if (bounds == nullptr && evaluator.distanceTriggers[nearest][2] <= FewTriangles) {
         const TriggerPlace place = PlaceTrigger(evaluator, nearest, state.raceClips.blockClockMs);
         const auto first = static_cast<std::uint32_t>(place.trigger[1]);
         const auto count = static_cast<std::uint32_t>(place.trigger[2]);
@@ -987,7 +1019,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
             const bool looksOnly = look < count;
             const std::uint32_t t = looksOnly ? look : look == count ? nearestTriangle : look - count - 1u;
             if (look > count && t == nearestTriangle) continue;
-#if !defined(__CUDACC__) && !defined(__HIPCC__)
+#if !FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
             metric::RoughBox made;
             metric::RoughBox &box = t < MostBoxes ? boxes[t] : made;
             if (looksOnly || t >= MostBoxes) {
@@ -1019,7 +1051,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
             for (std::uint32_t s = 0u; s < shapes; ++s) {
                 if (metric::kRoughShapeLanes && (near >> s & 1u) == 0u) continue;
                 if (isFar(metric::RoughBoxSquare(low, high, rough[s].center), rough[s].longest)) continue;
-#if !defined(__CUDACC__) && !defined(__HIPCC__)
+#if !FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
                 if ((posed >> s & 1u) == 0u) {
                     poses[s] = poseOf(s);
                     posed |= 1u << s;
@@ -1034,6 +1066,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                 const metric::RoughDistance found = metric::MeasureRoughly(rough[s], a, b, c);
                 const float least = found.metres - found.error;
                 if (found.isBehind || least > most) continue;
+                if (isLess(found)) return surely > 0.0f ? static_cast<double>(surely) : 0.0;
+                if (found.isInFront && found.metres + found.error < upper) upper = found.metres + found.error;
                 if (found.isInFront && found.metres + found.error < most) most = found.metres + found.error;
                 if (!measurable && found.isInFront) {
                     limit();
@@ -1042,6 +1076,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                 }
                 if (pairCount == MostPairs) keepNearPairs();
                 if (pairCount == MostPairs) {
+                    if (bounds != nullptr) return 0.0;   // (too many for floats)
                     refinePairs();
                     if (pairCount > MostPairs / 2u) measurePairs();
                 }
@@ -1052,7 +1087,15 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         if (lacksWheel) break;
     }
     keepNearPairs();
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
+    if (bounds != nullptr) {
+        float least = most;
+        for (std::uint32_t k = 0u; k < pairCount; ++k) if (pairs[k].least < least) least = pairs[k].least;
+        // (sums of floats: a rounding or two)
+        const float highest = upper + fabsf(upper) * 1.2e-7f;
+        *bounds = {least > 0.0f ? least * (1.0f - 1.2e-7f) : 0.0f, highest > 0.0f ? highest : 0.0f, measurable && !lacksWheel};
+        return 0.0;
+    }
     refinePairs();
 #endif
     measurePairs();
@@ -1155,12 +1198,14 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
             if (size >= 32u || geometry == nullptr) return {};
             // (compared with a number right away: how much more it is than that matters to nobody)
             double matters = known;
+            bool compared = false;
             if (index + 2u < instructionCount && instructions[index + 1u].opcode == CudaSearchConditionOpcode::Constant &&
                 (instructions[index + 2u].opcode == CudaSearchConditionOpcode::Less || instructions[index + 2u].opcode == CudaSearchConditionOpcode::LessOrEqual ||
                  instructions[index + 2u].opcode == CudaSearchConditionOpcode::Greater || instructions[index + 2u].opcode == CudaSearchConditionOpcode::GreaterOrEqual)) {
                 matters = instructions[index + 1u].x;
+                compared = true;
             }
-            const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x, matters);
+            const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x, matters, compared);
             if (distance == DBL_MAX || !isfinite(distance)) return {};
             stack[size++] = {distance};
             continue;
@@ -1334,6 +1379,29 @@ __device__ __noinline__ void AdvanceTemporalHistory(
                           stuntPoints, history);
 }
 
+// The car's speed against a number, which most conditions are, where floats can
+// tell: a card does doubles at a 64th of their rate. False: they cannot, or it
+// is something else. (The square in floats is off by less than 2e-7 of it, as
+// that of the number is.)
+__device__ __forceinline__ bool SpeedComparison(
+        const CudaSearchConditionInstruction *instructions, std::uint32_t count,
+        const CudaCandidatePhysicsState &state, bool *holds) {
+    if (count != 3u) return false;
+    const auto value = instructions[0].opcode, number = instructions[1].opcode, comparison = instructions[2].opcode;
+    const auto source = instructions[0].value;
+    const float than = static_cast<float>(instructions[1].x);
+    const bool greater = comparison == CudaSearchConditionOpcode::Greater || comparison == CudaSearchConditionOpcode::GreaterOrEqual;
+    if (value != CudaSearchConditionOpcode::Scalar || number != CudaSearchConditionOpcode::Constant ||
+        (!greater && comparison != CudaSearchConditionOpcode::Less && comparison != CudaSearchConditionOpcode::LessOrEqual) ||
+        (source != CudaSearchConditionValue::Speed && source != CudaSearchConditionValue::LocalSpeed)) return false;
+    const GmVec3 speed = source == CudaSearchConditionValue::Speed ? state.body.current.linearSpeed : ConditionLocalSpeed(state.body.current);
+    const float square = speed.x * speed.x + speed.y * speed.y + speed.z * speed.z, limit = than * than;
+    if (!(than >= 0.0f && square > 1.0e-30f && square < 1.0e30f && limit < 1.0e30f)) return false;
+    const bool more = square * (1.0f - 1.0e-6f) > limit * (1.0f + 1.0e-6f), less = square * (1.0f + 1.0e-6f) < limit * (1.0f - 1.0e-6f);
+    *holds = greater ? more : less;
+    return more || less;
+}
+
 __device__ bool EvaluateCondition(
         const CudaSearchConditionInstruction *instructions,
         std::uint32_t instructionCount,
@@ -1347,6 +1415,10 @@ __device__ bool EvaluateCondition(
         const CudaSearchEvaluatorConfiguration *geometry,
         std::int64_t stuntPoints = -1,
         const experimental::TemporalHistory *history = nullptr) {
+#if FOREVERVALIDATOR_TRIGGERS_ON_A_CARD
+    bool holds = false;
+    if (SpeedComparison(instructions, instructionCount, state, &holds)) return holds;
+#endif
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,
             lastImprovementTimeSeconds, lastRestartTimeSeconds,
@@ -1390,6 +1462,18 @@ __device__ bool ConditionWindowsTick(
         }
     }
     return true;
+}
+
+// Whether a rule after the tick at publicTime may still end the run or is not
+// met yet: if none does, the rest of the run changes nothing.
+__device__ bool ConditionWindowsOpen(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        std::uint32_t met, std::int64_t publicTime) {
+    for (std::uint32_t index = 0u; index < evaluator.conditionWindowCount; ++index) {
+        const CudaSearchConditionWindow &window = evaluator.conditionWindows[index];
+        if (window.toMs > publicTime && (window.once == 0u || (met & (1u << index)) == 0u)) return true;
+    }
+    return false;
 }
 
 // At a run's end: every `once` rule met.
