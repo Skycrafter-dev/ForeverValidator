@@ -1135,6 +1135,7 @@ HipPackedRaceScripts DescribeHipRaceScripts(
     packed.present = 1u;
     packed.handlesContacts =
             plan.Handles(scripts::ScriptEvent::VehicleCollision) ? 1u : 0u;
+    packed.looksClosely = plan.looksClosely ? 1u : 0u;
     packed.mainModule = image.mainModule;
     packed.globalWords = image.globalWords;
     packed.memoryWords = image.memoryWords;

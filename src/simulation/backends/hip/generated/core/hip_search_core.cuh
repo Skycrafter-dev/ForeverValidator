@@ -15,7 +15,11 @@
 #endif
 
 // The wide core: conditions, programs as the target, cars of any kind.
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS)
+#define SimulateSearchCoreKernel SimulateSearchCorePlainScriptKernel
+#define HipCoreSearchKernel HipCorePlainScriptSearchKernel
+#define SetHipCoreConstants SetHipCorePlainScriptConstants
+#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
 #define SimulateSearchCoreKernel SimulateSearchCoreScriptKernel
 #define HipCoreSearchKernel HipCoreScriptSearchKernel
 #define SetHipCoreConstants SetHipCoreScriptConstants
@@ -314,25 +318,39 @@ __device__ __noinline__ bool NearMovers(const CoreArguments a, std::uint32_t clo
     return near;
 }
 
-// The end of a tick in stunts mode (vehicle::AfterContactsForStunts and hip::stunts::Update).
-__device__ __noinline__ bool EndTickWithStunts(
-        hip::stunts::StuntsAtHand &stunts, HipCandidatePhysicsState &state, const HipCandidatePhysicsState &judged, const DeviceControlState &controls, const HipControlTick &tick, std::uint32_t prestartDurationMs) {
-    hip::vehicle::AfterContactsForStunts(state);
-    const auto &frame = state.vehicle.frameHistory.physicsCurrent;
+// The end of a tick in stunts mode (vehicle::AfterContactsForStunts and hip::stunts::Update). What it wants of the car comes by value: a car whose address somebody has would stay in
+// memory in all ticks, and with conditions alone as well.
+struct StuntsTick {
+    GmVec3 basisX, basisZ, speed, normalSum;   // behind the tick
+    std::uint32_t wheelContacts, bodyContacts, timeMs, periodMs, actionFlags;
+    std::uint32_t lastChange[6];
+    bool guarded;
+};
+// (a takeoff, a landing, the start, the end and the time limit)
+__device__ __noinline__ bool EndTickWithStunts(hip::stunts::StuntsAtHand &stunts, const GmIso4 &begun, const StuntsTick &tick) {
+    struct {
+        struct {
+            struct { std::uint32_t bodyContactCount; GmVec3 bodyContactNormalSum, bodyContactPointSum; } contacts;
+            struct { struct { bool hasBodyContact, bodyContactZPositive; float bodyContactVerticalAngle, bodyContactHorizontalAngle; } physicsCurrent; } frameHistory;
+        } vehicle;
+    } body{{{tick.bodyContacts, tick.normalSum, {}}, {}}};
+    hip::vehicle::after_detail::UpdateBodyContactSnapshot(body);
+    const auto &frame = body.vehicle.frameHistory.physicsCurrent;
     ReplayStuntSimulationState &now = stunts.replayStuntState;
     now.tickTimeMs = tick.timeMs;
     now.inputQueryTimeOffsetMs = tick.periodMs;
     now.raceStart = (tick.actionFlags & HipControlActionResetAtRaceStart) != 0u;
     now.finishRace = (tick.actionFlags & HipControlActionFinishRace) != 0u;
-    now.vehicleLocation = {judged.body.temporary.rotation, judged.body.temporary.position};
-    now.forwardSpeed = frame.forwardSpeed;
-    now.sideSpeed = frame.sideSpeed;
-    now.hasWheelContact = frame.hasWheelContact;
+    now.vehicleLocation = begun;
+    now.forwardSpeed = hip::collision::detail::Dot(tick.basisZ, tick.speed);
+    now.sideSpeed = hip::collision::detail::Dot(tick.basisX, tick.speed);
+    now.hasWheelContact = tick.wheelContacts != 0u;
     now.hasBodyContact = frame.hasBodyContact;
     now.bodyContactVerticalAngle = frame.bodyContactVerticalAngle;
     now.bodyContactHorizontalAngle = frame.bodyContactHorizontalAngle;
-    now.noGroundFrictionGuard = frame.noGroundFrictionGuard;
-    now.inputLastChangeTimeMs = StuntsFromState(controls, prestartDurationMs).lastChangeTimeMs;
+    now.noGroundFrictionGuard = tick.guarded;
+    static_assert(sizeof now.inputLastChangeTimeMs == sizeof tick.lastChange);
+    __builtin_memcpy(&now.inputLastChangeTimeMs, tick.lastChange, sizeof tick.lastChange);
     return hip::stunts::UpdateStateInPlace(stunts, stunts.events) == hip::stunts::Status::Success;
 }
 
@@ -860,14 +878,17 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const std::int64_t evaluationEndTimeMs = a.evaluationStartTimeMs + static_cast<std::int64_t>(a.evaluationTickCount - 1u) * a.tickDurationMs;
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
-    const hip::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const HipPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips ? a.kinds : nullptr, (CoreRich && !CoreScripted) || CoreClips ? Constants().clipCars : nearlist::ClipCars{}
+    const hip::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const HipPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips || CoreScripted ? a.kinds : nullptr, CoreRich || CoreClips || CoreScripted ? Constants().clipCars : nearlist::ClipCars{}
 #if defined(FOREVERVALIDATOR_CORE_MOVES)
         , nearlist::Moved{a.movers, a.movedSurfaces, a.movedPlaces, a.moverCount, a.movedCount, a.moverFirstMs, a.moverStepMs, a.movedPlaces != nullptr ? a.moverRows : 0u, a.moverReach}
 #endif
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
         , a.map
 #elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        , static_cast<const HipPackedStaticConfigurationHeader *>(Constants().any.configuration)->scripts.shapeCount != 0u
+        , a.sizes, a.kindCount
+#if !defined(FOREVERVALIDATOR_CORE_OTHERS)
+        , whole->scripts.looksClosely != 0u
+#endif
 #endif
     };
 
@@ -934,7 +955,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     hip::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
 #endif
     car.Empty();
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
     car.clipBodies = a.clipBodies;
@@ -1072,21 +1093,21 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const bool movers = CoreRich && !CoreScripted && a.moverCount != 0u;
     std::uint32_t pauses = 0u;          // (or one that waits for a later launch: CoreWaited, CoreRefused)
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-    // The ticks that begin with a respawn. (Not with race clips or moving blocks: another car, or another place among them.)
+    // The ticks that begin with a respawn. (Not among moving blocks: the car is at another place then than the one that was asked about.)
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
     const HipPackedStaticConfigurationHeader *const first = whole;
 #else
     const HipPackedStaticConfigurationHeader *const first = configuration;
 #endif
-    const bool respawnsHere = !CoreClips && !movers && first->raceClips.setupCount == 0u && first->blockClock == HipBlockClock::Still;
+    const bool respawnsHere = !movers && first->blockClock == HipBlockClock::Still;
     [[maybe_unused]] bool respawned = false;   // (KeepRespawn is to come)
-    [[maybe_unused]] std::uint32_t respawnChanged[CoreClips ? 1u : (CoreCarWords + 31u) / 32u];
+    [[maybe_unused]] std::uint32_t respawnChanged[(CoreCarWords + 31u) / 32u];
 #endif
     const auto save = [&]() {
         if (looksLater) settle();
         if (nearestLater) settleNearest();
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        if constexpr (!CoreClips) if (respawned) { KeepRespawn(its, judged, respawnChanged); respawned = false; }
+        if (respawned) { KeepRespawn(its, judged, respawnChanged); respawned = false; }
 #endif
         constexpr std::uint32_t CursorAt = offsetof(HipCandidatePhysicsState, controlCursor) / 4u;
         std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
@@ -1267,7 +1288,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         car.finishes = kind == HipSearchEvaluatorKind::FinishTime;
         kept = HipCarKept{};   // (another car's)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        hip::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
+        hip::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot, a.sizes, a.launch);
 #endif
         car.has = true;
         car.measures = measures && (flags & CoreMeasures) != 0u;
@@ -1366,7 +1387,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 car.moves = 0u;
                 [[maybe_unused]] bool respawns = false;
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-                if constexpr (!CoreClips) if (respawnsHere && a.baselineTicks[tickIndex].respawnAtCheckpointCount != 0u) {
+                if (respawnsHere && a.baselineTicks[tickIndex].respawnAtCheckpointCount != 0u) {
                     respawns = true;
                     if (tickIndex != firstTick) { save(); firstTick = tickIndex; }
                     complete();
@@ -1420,7 +1441,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         hip::race::AwaitEvent(state.race, AwaitedEvent(*a.evaluator, state.race.progress.requiredCheckpointCount));
                     }
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-                    if constexpr (!CoreClips) if (respawns) {
+                    if (respawns) {
                         for (std::uint32_t count = RespawnAtBegin(its, judged, first, tick, respawnChanged); count != 0u; --count) if constexpr (CoreStunts) if (a.stunts) hip::stunts::ApplyRespawnPenalty(stunts);
                         TakeRespawned(judged, state);
                         respawned = true;
@@ -1429,7 +1450,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                         if (car.looks != 0u) observer = {a.evaluator, car.Own(configuration), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds, 1e300};   // (what is known of it is of the place before)
                     }
 #endif
-                    car.Begin(configuration, tick, respawns);
+                    car.Begin(configuration, tick, respawns, memory.closely);
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
                     car.Size(memory);
 #endif
@@ -1519,9 +1540,21 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         if constexpr (CoreStunts) {
             if (judge) {
                 if (a.stunts) {
-                    if (!EndTickWithStunts(stunts, state, judged, controlState, a.baselineTicks[tickIndex], a.prestartDurationMs)) {
-                        a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
-                        ends(localBest);
+                    const HipControlTick &tick = a.baselineTicks[tickIndex];
+                    const std::uint32_t flags = tick.actionFlags, timeMs = tick.timeMs, wheels = state.vehicle.contacts.wheelContactCount, bodies = state.vehicle.contacts.bodyContactCount;
+                    const bool guarded = state.vehicle.controls.noGroundFrictionGuard;
+                    const ReplayStuntInputState keys = StuntsFromState(controlState, a.prestartDurationMs);
+                    std::uint32_t lastChange[6];
+                    static_assert(sizeof keys.lastChangeTimeMs == sizeof lastChange);
+                    __builtin_memcpy(lastChange, &keys.lastChangeTimeMs, sizeof lastChange);
+                    if (!hip::stunts::UpdateQuickly(stunts, flags, timeMs, (wheels | bodies) != 0u, guarded, judged.body.temporary.rotation, lastChange)) {
+                        const GmMat3 &its = state.body.current.rotation;
+                        const StuntsTick ended{its.basisX, its.basisZ, state.body.current.linearSpeed, state.vehicle.contacts.bodyContactNormalSum, wheels, bodies, timeMs, tick.periodMs, flags,
+                                               {lastChange[0], lastChange[1], lastChange[2], lastChange[3], lastChange[4], lastChange[5]}, guarded};
+                        if (!EndTickWithStunts(stunts, {judged.body.temporary.rotation, judged.body.temporary.position}, ended)) {
+                            a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
+                            ends(localBest);
+                        }
                     }
                     if (stunts.replayStuntsEnabled) stuntPoints = stunts.stuntsScore;
                     noMorePoints = kind == HipSearchEvaluatorKind::StuntPoints && windowCount == 0u && a.conditionInstructionCount == 0u && hip::stunts::NoMorePoints(stunts);
@@ -1532,7 +1565,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         // (the programs read where the tick began, before a respawn in it; the stunts above, as in the present kernel, where the respawn has put the car. In the ticks after that one until the next save both are the same place)
-        if constexpr (CoreJudges && !CoreClips) if (judge && respawned) { judged.body.temporary.position = previousPosition; judged.body.temporary.linearSpeed = previousVelocity; }
+        if constexpr (CoreJudges) if (judge && respawned) { judged.body.temporary.position = previousPosition; judged.body.temporary.linearSpeed = previousVelocity; }
 #endif
         if (judge && car.has) {   // its tick is over
             ++drove;
@@ -1562,7 +1595,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             bool goesOn = false;   // nothing of this tick is judged any more
             [[maybe_unused]] bool reachesAll = false;   // (no later tick can be better)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            hip::core::EndTickWithScripts(car.scripts, state, previousPosition, previousVelocity);
+            hip::core::EndTickWithScripts(car.scripts, state, previousPosition, previousVelocity, memory.closely);
             if (car.scripts.Failed()) {
                 a.statuses[slot] = car.scripts.unsupported ? DeviceCandidateStatus::CapacityExceeded : DeviceCandidateStatus::ScriptMemoryExceeded;
                 ends(localBest);

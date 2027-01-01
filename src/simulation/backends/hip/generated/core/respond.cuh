@@ -104,9 +104,9 @@ __device__ __forceinline__ void ForgetNormals(State &state, std::uint32_t which)
 
 // The car's contacts one after another. false: the present kernel makes this tick (none of its changes counts then).
 template <typename State, typename Its>
-__device__ __forceinline__ bool RespondTogether(const HipPackedSceneHeader *scene, const Answer &car, State &state, Its &its, HipCarKept &kept, bool goes = true) {   // (goes: as MoveCar's)
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (scripts look at what the wheels met)
-    constexpr bool Seen = true;
+__device__ __forceinline__ bool RespondTogether(const HipPackedSceneHeader *scene, const Answer &car, State &state, Its &its, HipCarKept &kept, bool goes = true, [[maybe_unused]] bool closely = true) {   // (goes: as MoveCar's)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (scripts may look at what the wheels met: RaceScriptPlan::looksClosely)
+    const bool Seen = closely;
 #else
     constexpr bool Seen = false;
 #endif
@@ -191,7 +191,7 @@ __device__ __forceinline__ bool RespondTogether(const HipPackedSceneHeader *scen
             if (present) real.contactMaterial = static_cast<EPlugSurfaceMaterialId>(material);
             atMost = out & (taken > most) ? taken : most;
             if (atMost != 0.0f) real.maxReplacementY = atMost;
-            if constexpr (Seen) {
+            if (Seen) {
                 if (present) ++real.contactNormalSampleCount;
                 else { real.rejectedNormalContactPoint = point; real.rejectedNormalContact = true; }
             }
