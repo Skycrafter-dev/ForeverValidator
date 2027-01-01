@@ -3418,6 +3418,18 @@ struct PhysicsSandbox::Impl {
         return ReplaySimulationRunResult::Success;
     }
 
+    // What the caller is told of ticks that could not be driven: with the GPU engine's own reason, if it has one. (Too little of the card's
+    // memory is an allocation failure, as in searches.)
+    PhysicsSandboxError AdvanceError(ReplaySimulationRunResult result, const char *what) const {
+        const bool gpu = result == ReplaySimulationRunResult::CudaUnavailable || result == ReplaySimulationRunResult::CudaInitializationFailed ||
+                result == ReplaySimulationRunResult::CudaExecutionFailed;
+        const std::string reason = gpu && session ? session->CudaInitializationDiagnostic() : std::string();
+        if (reason.empty()) return SandboxError(PhysicsSandboxErrorCode::SimulationFailed, what);
+        const bool memory = reason.rfind(simulation::kGpuMemoryShortfall, 0) == 0;
+        return SandboxError(memory ? PhysicsSandboxErrorCode::AllocationFailed : PhysicsSandboxErrorCode::SimulationFailed,
+                            memory ? reason.c_str() : (std::string(what) + ": " + reason).c_str());
+    }
+
     PhysicsSandboxResult<PhysicsSandboxStateView> Restart(
             std::uint64_t raceTick) {
         if (!loaded || !session || raceTick >
@@ -3473,8 +3485,7 @@ struct PhysicsSandbox::Impl {
         if (advanced != ReplaySimulationRunResult::Success ||
             !deterministicScope.Restore()) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
-                                 "sandbox simulation could not be restored"));
+                    AdvanceError(advanced, "sandbox simulation could not be restored"));
         }
         cursor = targetCursor;
         return ReadView();
@@ -5470,8 +5481,7 @@ PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
         if (result != ReplaySimulationRunResult::Success ||
             !deterministicScope.Restore()) {
             return PhysicsSandboxResult<std::uint64_t>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
-                                 "sandbox tick advance failed"));
+                    impl_->AdvanceError(result, "sandbox tick advance failed"));
         }
         impl_->cursor += count;
         if (std::optional<PhysicsSandboxError> error =
@@ -5624,8 +5634,7 @@ PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
         if (result != ReplaySimulationRunResult::Success ||
             !deterministicScope.Restore() || kept.recorder.size != count) {
             return PhysicsSandboxResult<std::uint64_t>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
-                                 "sandbox tick advance failed"));
+                    impl_->AdvanceError(result, "sandbox tick advance failed"));
         }
         impl_->cursor += count;
         return PhysicsSandboxResult<std::uint64_t>::Success(
