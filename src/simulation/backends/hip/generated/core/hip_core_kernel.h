@@ -1,4 +1,5 @@
 // Generated from src/simulation/backends/cuda/core/cuda_core_kernel.h by tools/hipify_backend.py. Do not edit.
+#include "hip/hip_runtime.h"
 // The core kernel of the search (hip_search_core.cu), as the runtime launches it: the same sources as the present search
 // kernel, compiled apart, so that all of the physics can be put into one straight kernel.
 #ifndef FOREVERVALIDATOR_SIMULATION_BACKENDS_HIP_CORE_HIP_CORE_KERNEL_H
