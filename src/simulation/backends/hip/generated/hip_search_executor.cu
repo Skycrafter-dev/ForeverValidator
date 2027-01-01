@@ -551,7 +551,6 @@ struct HipSearchExecutor::Impl {
             if (SimulatesStunts()) return refuse("scripts and stunts");
             if (packed.scripts.handlesContacts != 0u) return refuse("scripts that handle contacts");
             if (packed.scripts.changesBlocks != 0u) return refuse("scripts that change blocks");
-            if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
         const bool judged = SimulatesStunts() || ConditionLength() != 0u || programs.conditionWindowCount != 0u ||
@@ -663,13 +662,16 @@ struct HipSearchExecutor::Impl {
             if (!there) { static_cast<void>(hipGetLastError()); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); }
         }
         ShareCars();
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) || !coreMovers.Allocate(rows.boxes.size()) ||
+        // (scripts that change the car's size: one for each car that is driven at once, which the card makes: Lane::Size)
+        const bool sized = coreScripted && packed.scripts.shapeCount != 0u;
+        const std::size_t kindCount = sized ? static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep * CoreBlockSize : kinds.size();
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kindCount) || !coreMovers.Allocate(rows.boxes.size()) ||
             (!rows.boxes.empty() && hipMemcpy(coreMovers.Get(), rows.boxes.data(), coreMovers.Bytes(), hipMemcpyHostToDevice) != hipSuccess) ||
             !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
             hipMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), hipMemcpyHostToDevice) != hipSuccess ||
             hipMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), hipMemcpyHostToDevice) != hipSuccess ||
             hipMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), hipMemcpyHostToDevice) != hipSuccess ||
-            (!kinds.empty() && hipMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), hipMemcpyHostToDevice) != hipSuccess) ||
+            (kindCount != 0u && (sized ? hipMemset(coreKinds.Get(), 0, coreKinds.Bytes()) : hipMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), hipMemcpyHostToDevice)) != hipSuccess) ||
             (!drives.empty() && hipMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), hipMemcpyHostToDevice) != hipSuccess)) {
             static_cast<void>(hipGetLastError());
             coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
@@ -1094,6 +1096,7 @@ struct HipSearchExecutor::Impl {
         const auto kind = evaluator.kind;
         if ((kind != HipSearchEvaluatorKind::Scripted && kind != HipSearchEvaluatorKind::StuntPoints && kind != HipSearchEvaluatorKind::Velocity && kind != HipSearchEvaluatorKind::Point && kind != HipSearchEvaluatorKind::Pose)) return ReadsAll;
         std::uint32_t reads = SimulatesStunts() ? static_cast<std::uint32_t>(ReadsBefore) : 0u;   // (EndTickWithStunts)
+        if (kind != HipSearchEvaluatorKind::StuntPoints || ConditionLength() != 0u || evaluator.conditionWindowCount != 0u || TemporalWords() != 0u) reads |= ReadsPlace;
         for (const auto &instruction : evaluator.scriptedInstructions) reads |= ReadsOf(instruction);
         if (configuration.condition) for (const auto &instruction : configuration.condition->instructions) reads |= ReadsOf(instruction);
         return reads;
