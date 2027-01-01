@@ -92,7 +92,7 @@ def safe(scratch):
 
 TABLE = "by the map table (not used without a safe size)"
 KINDS = (("SearchCoreScriptKernel", "new, maps with scripts"), ("SearchCorePlainScriptKernel", "new, maps with scripts, plain"), ("SearchCoreClipsKernel", "new, race clips"), ("SearchCoreCarsKernel", "new, other cars"),
-         ("SearchCoreWideKernel", "new, clips and other cars with conditions, programs or stunts"), ("SearchCoreJudgedKernel", "new, Stadium with conditions, programs or stunts"),
+         ("SearchCoreWideKernel", "new, clips and other cars with conditions, programs or stunts"), ("SearchCoreJudgedKernel", "new, Stadium with conditions, programs or stunts"), ("SearchCoreJudgedCarsKernel", "new, other cars with conditions, programs or stunts"),
          ("SearchCoreFinishKernel", "new, Stadium at a finish"), ("SearchCoreKernel", "new, Stadium"),
          ("SearchCoreTableKernel", TABLE), ("SearchCoreClipsTableKernel", TABLE), ("SearchCorePlainScriptTableKernel", TABLE), ("SearchCoreCarsTableKernel", TABLE),
          ("SearchCoreWideTableKernel", TABLE), ("SearchCoreJudgedTableKernel", TABLE), ("SearchCoreJudgedCarsTableKernel", TABLE), ("SearchCoreFinishTableKernel", TABLE),
