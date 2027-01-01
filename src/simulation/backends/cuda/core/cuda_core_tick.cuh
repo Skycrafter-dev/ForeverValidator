@@ -44,7 +44,16 @@ struct NearMemory {
     const nl::MapTable &map;
 #endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-    bool sized = false;                // scripts change the car's size: 'kinds' has one for each car that is driven at once, 32 for a warp, which the card makes (Lane::Size)
+    // Scripts change the car's size: the cars made so far, and in 'kinds' (so many) the shapes of each of them; behind those one for each car that is driven at once, 32 for a warp, where its car is not among them (Lane::Size).
+    CudaSizedCar *sizes = nullptr;
+    std::uint32_t kindCount = 0u;
+#if defined(FOREVERVALIDATOR_CORE_OTHERS)
+    static constexpr bool closely = false;   // (those that do have the other kernel)
+#else
+    bool closely = true;               // scripts look at more of the car than the core keeps (RaceScriptPlan::looksClosely)
+#endif
+#else
+    static constexpr bool closely = false;
 #endif
 };
 
@@ -53,12 +62,12 @@ struct NoLook {
     __device__ __forceinline__ void operator()(const CudaCandidatePhysicsState &) const {}
 };
 
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
 // A car whose numbers are worked out from what it has now.
 template <typename State>
-__device__ __noinline__ bool RespondAnyhow(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader &numbers, State &state, nl::Touches &touches, CudaCarKept &kept) {
+__device__ __noinline__ bool RespondAnyhow(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader &numbers, State &state, nl::Touches &touches, CudaCarKept &kept, bool closely = true) {
     const nl::Answer its = nl::AnswerOf(numbers, state.body.parameters, exact::Divide(1.0f, state.body.parameters.mass));
-    return nl::RespondTogether(scene, its, state, touches, kept);
+    return nl::RespondTogether(scene, its, state, touches, kept, true, closely);
 }
 #endif
 
@@ -81,8 +90,13 @@ __device__ __forceinline__ bool PassesWaypoint(const CudaPackedSceneHeader *scen
     return passes;
 }
 
-// The shapes of the car as a script has scaled them. False: not a car for the core.
-__device__ __noinline__ bool MakeKind(nl::Kind &own, const CudaPackedStaticConfigurationHeader *numbers) { return nl::MakeCar(numbers, own.car, &own.any); }
+// The shapes of the car as a script has scaled them, for this lane and for the launches to come. False: not a car for the core.
+__device__ __noinline__ static bool MakeKind(nl::Kind &own, const ScriptRun &run, std::uint32_t x, std::uint32_t y, std::uint32_t z, nl::Kind *kinds) {
+    if (!nl::MakeCar(run.car, own.car, &own.any)) return false;
+    const std::uint32_t at = KeepSized(run, x, y, z);
+    if (at != CudaSizedCar::Count) kinds[at] = own;
+    return true;
+}
 
 // The answer in such a substep: the present kernel's own, for the script looks at all of the car in the middle of it, and may change it.
 template <typename State>
@@ -112,11 +126,12 @@ struct Lane {
     ScriptRun &scripts;
     ReplayScriptInputs &scriptInputs;   // (the tick's)
     // What its kind in NearMemory::kinds was made of, where scripts change the car's size: its set of numbers and the scripts' scale; and whether the core knows such a car.
-    std::uint32_t sizeSetup = 0xffffffffu, sizeX = 0u, sizeY = 0u, sizeZ = 0u;
+    std::uint32_t sizeSetup = 0xffffffffu, sizeX = 0u, sizeY = 0u, sizeZ = 0u, sizeKind = 0u;
     bool sizeKnown = true;
+    float listReach = 0.0f, listFlatness = 0.0f;   // (the largest that its list was made for)
 #endif
     nl::Mine mine;
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
     // The configuration outside of the constant memory, with race clips the first of the car's sets of numbers; and what the forces
     // need of each (null: there is one set, and it is in the constant memory).
     const CudaPackedStaticConfigurationHeader *firstConfiguration = nullptr;
@@ -150,7 +165,7 @@ struct Lane {
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        return Numbers(scripts);
+        return scripts.sizes != nullptr && looks != 0u ? scripts.car : Numbers(scripts);   // (who looks at it within the tick has the address from its beginning, and a script may change the size on the way)
 #elif defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
         return firstConfiguration + state.raceClips.setup;
 #else
@@ -165,7 +180,7 @@ struct Lane {
     static constexpr bool Seen = false;
 #endif
     // (whether race clips may give the car other shapes)
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && (!defined(FOREVERVALIDATOR_CORE_OTHERS) || defined(FOREVERVALIDATOR_CORE_SCRIPTED))
     static constexpr bool Kinds = true;
 #else
     static constexpr bool Kinds = false;
@@ -180,22 +195,29 @@ struct Lane {
     // Which of the car's sets of numbers it has. A lane without a car has the first: its state was perhaps never written, and all 32 threads look at the shapes.
     __device__ __forceinline__ std::uint32_t KindNow() const { return has != 0u ? state.raceClips.setup : 0u; }
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-    // The same where scripts change its size: the lane's own. 'kinds' are the warp's then.
-    __device__ __forceinline__ std::uint32_t KindNow(const NearMemory &memory) const { return memory.sized ? nl::WarpLane() : KindNow(); }
-    __device__ __forceinline__ static const nl::Kind *KindsOf(const NearMemory &memory) { return memory.sized ? memory.kinds + 32u * nl::WarpAt() : memory.kinds; }
-    // After scripts have run: the car's shapes, if they are not those that the lane had last. (A script sets a size now and then, and most cars have the same.)
+    __device__ __forceinline__ std::uint32_t KindNow(const NearMemory &memory) const { return memory.sizes != nullptr ? sizeKind : KindNow(); }
+    // After scripts have run: the car's shapes, if they are not those that the lane had last. (A script may set another size each tick, but the same one for all cars at that tick.)
     __device__ __forceinline__ void Size(const NearMemory &memory) {
-        if (!memory.sized) return;
+        if (memory.sizes == nullptr) return;
         const std::uint32_t *const scale = race_scripts::detail::HostWords(scripts, ::forevervalidator::scripts::host_memory::CarScale);
         const std::uint32_t x = scale[0], y = scale[1], z = scale[2];
         if (scripts.setup == sizeSetup && x == sizeX && y == sizeY && z == sizeZ) return;
         sizeSetup = scripts.setup; sizeX = x; sizeY = y; sizeZ = z;
-        sizeKnown = MakeKind(const_cast<nl::Kind *>(KindsOf(memory))[nl::WarpLane()], Numbers(scripts));
-        mine = nl::Mine{};   // (the rooms in its list are for the size that it had)
+        nl::Kind *const kinds = const_cast<nl::Kind *>(memory.kinds);
+        const CudaSizedCar *const one = race_scripts::detail::FindSized(scripts, sizeSetup, x, y, z);
+        if (one != nullptr) {
+            sizeKind = static_cast<std::uint32_t>(one - memory.sizes);
+            sizeKnown = true;
+        } else {
+            const std::uint32_t own = CudaSizedCar::Count + 32u * nl::WarpAt() + nl::WarpLane();
+            sizeKnown = own < memory.kindCount && MakeKind(kinds[own], scripts, x, y, z, kinds);
+            sizeKind = sizeKnown ? own : 0u;
+        }
+        // (the rooms in its list are for no larger one)
+        if (!sizeKnown || !(kinds[sizeKind].car.reach <= listReach && kinds[sizeKind].car.flatness <= listFlatness)) mine = nl::Mine{};
     }
 #else
     __device__ __forceinline__ std::uint32_t KindNow(const NearMemory &) const { return KindNow(); }
-    __device__ __forceinline__ static const nl::Kind *KindsOf(const NearMemory &memory) { return memory.kinds; }
 #endif
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
@@ -234,7 +256,7 @@ struct Lane {
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
         const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
         GmVec3 lower, upper;
-        const nl::Kind *const itsKinds = Kinds ? KindsOf(memory) : nullptr;
+        const nl::Kind *const itsKinds = Kinds ? memory.kinds : nullptr;
         const std::uint32_t itsKind = Kinds ? KindNow(memory) : 0u;
         if (Kinds && itsKinds != nullptr) {
             GmVec3 its[2]; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]};
@@ -254,16 +276,20 @@ struct Lane {
             const float ticksMs = static_cast<float>(state.world.schemePeriodMs);
             float reach = car.reach, flatness = car.flatness;   // (of the largest that there is)
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            if (memory.sized) {
+            if (memory.sizes != nullptr) {
                 if (has != 0u) { const nl::Car &its = itsKinds[itsKind].car; reach = fmaxf(reach, its.reach); flatness = fmaxf(flatness, its.flatness); }
                 for (std::uint32_t k = 1u; k < 32u; k <<= 1u) { reach = fmaxf(reach, __shfl_xor_sync(0xffffffffu, reach, k)); flatness = fmaxf(flatness, __shfl_xor_sync(0xffffffffu, flatness, k)); }
+                reach *= 1.25f; flatness *= 1.25f;   // (it may grow)
             }
 #endif
             std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
             for (;; ++attempt) {
                 const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
                 const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (attempt == 0u ? NEAR_AHEAD : 0.0f)));
-                const float margin = attempt == 0u ? 0.1f : 0.03f;
+                float margin = attempt == 0u ? 0.1f : 0.03f;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+                if (memory.sizes != nullptr && attempt == 0u) margin = 0.3f;
+#endif
                 nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, reach, flatness, (car.plain >> 8u) != 0u, block, back, attempt == 0u ? alive : turn && rank < cars,
                               {lower.x + fminf(travel.x, 0.0f) - margin, lower.y + fminf(travel.y, 0.0f) - margin, lower.z + fminf(travel.z, 0.0f) - margin},
                               {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh);
@@ -273,6 +299,9 @@ struct Lane {
             if (crowd != 0u && (++tries & 15u) == 0u) --crowd;   // (now and then it tries more again)
             later = turn && attempt >= 2u && rank >= 32u >> (attempt - 1u);
             mine = fresh;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+            listReach = reach; listFlatness = flatness;
+#endif
         };
         const bool lists = __any_sync(0xffffffffu, turn && !within);
         bool room = true;
@@ -353,7 +382,7 @@ struct Lane {
     float split = 0.0f, remaining = 0.0f;
 
     // A car's tick begins: the car alone.
-    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick, [[maybe_unused]] bool prepared = false) {   // (prepared: RespawnAtBegin has done it)
+    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick, [[maybe_unused]] bool prepared, [[maybe_unused]] bool closely) {   // (prepared: RespawnAtBegin has done it)
         auto &body = state.body;
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
@@ -364,7 +393,8 @@ struct Lane {
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        BeginTickWithScripts(scripts, state, tick, scriptInputs);
+        BeginTickWithScripts(scripts, state, tick, scriptInputs, closely);
+        kept.bodyConstants = false;   // (they may have changed the body)
 #endif
         const float dt = __int2float_rn(static_cast<std::int32_t>(state.world.schemePeriodMs)) * 0.001f;
         const GmVec3 &linear = body.current.linearSpeed, &angular = body.current.angularSpeed;
@@ -392,7 +422,20 @@ struct Lane {
         {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = !goes || (sizeKnown && nl::MoveAnyhow(state, Numbers(scripts), kept, step, first != 0u));
+            // (by the numbers in the constant memory while they are the car's: no script has written any, and the forces would leave the body as it is)
+            const nl::ClipCars &clips = memory.clips;
+            const char *const base = reinterpret_cast<const char *>(&drive);
+            if (goes && first != 0u) {
+                const bool plain = clips.table != 0u && scripts.written == 0u && !scripts.materialsWritten && scripts.setup == state.raceClips.setup && (sizeX | sizeY | sizeZ) == 0u && body.dynamicActive &&
+                                   body.parameters.maxStepDistance == body.physicalParameters.physicalResponseCoefB;
+                itsClips = plain ? nl::FindClipCar(base, clips, state) : nl::ClipCar{clips.headers, 0u, 0u};
+                if (itsClips.answer == 0u) itsClips = nl::ClipCar{clips.headers, 0u, 0u};
+            }
+            const nl::Drive &its = *reinterpret_cast<const nl::Drive *>(base + itsClips.drive);
+            const auto *const numbers = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(base + itsClips.header);
+            GmVec3 gravity = its.gravity;
+            if (itsClips.drive != 0u && numbers->raceClips.gravityVaries != 0u) gravity = state.raceClips.gravity;
+            const bool moved = nl::MoveCar(its, gravity, numbers, state, kept, step, first != 0u, memory.any, Numbers(scripts), goes && sizeKnown, memory.closely) && (sizeKnown || !goes);
 #elif defined(FOREVERVALIDATOR_CORE_OTHERS)
             const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole, goes);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
@@ -440,7 +483,7 @@ struct Lane {
         if (left != 0u && found == nl::NoList) { left = 0u; has = 0u; }
         const bool answers = left != 0u && held == 0u;
         const nl::Car *whose = &itsCar;   // (which of its shapes are wheels, and their materials: each of the clips' cars has them in an order of its own)
-        if constexpr (Kinds) if (const nl::Kind *const itsKinds = KindsOf(memory); itsKinds != nullptr) whose = &itsKinds[KindNow(memory)].car;
+        if constexpr (Kinds) if (memory.kinds != nullptr) whose = &memory.kinds[KindNow(memory)].car;
         nl::Touches touches{&block, memory.back + nl::WarpAt(), whose, found};
         touches.triggers = &triggers;
         __syncwarp();
@@ -476,10 +519,19 @@ struct Lane {
                 const bool answered = RespondWithScripts(scene, scripts, state, touches, itsKept);
                 kept = itsKept;
                 Size(memory);
+                first = 1u;   // (the script may have changed anything: what goes by what the car was is made anew)
+                kept.bodyConstants = false;
                 if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
                 else if (finishes != 0u && state.race.progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
             } else {
-            const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
+            const nl::Answer &its = *reinterpret_cast<const nl::Answer *>(reinterpret_cast<const char *>(&drive) + itsClips.answer);
+            if (itsClips.answer == 0u) {
+                nl::Touches itsTouches = touches; CudaCarKept itsKept = kept;
+                const bool answered = RespondAnyhow(scene, *Numbers(scripts), state, itsTouches, itsKept, memory.closely);
+                kept = itsKept;
+                if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
+                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere; left = 0u; has = 0u; }
+            } else
 #else   // (race clips change the car's numbers: from the car as it is, unless what is at hand is surely that)
             const char *const base = reinterpret_cast<const char *>(&drive);
             const bool clips = clipDrives != nullptr || memory.clips.table != 0u, known = !clips || (memory.clips.table != 0u && itsClips.answer != 0u);
@@ -492,7 +544,7 @@ struct Lane {
                 else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | (TimesFinishes ? left << 8u : 0u); left = 0u; has = 0u; }
             } else
 #endif
-            if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
+            if (!nl::RespondTogether(scene, its, state, touches, kept, true, memory.closely)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
             else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { why = EventHere | (TimesFinishes ? left << 8u : 0u); left = 0u; has = 0u; }
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)

@@ -425,6 +425,19 @@ __device__ inline std::uint32_t WheelForceMode(
 }  // namespace cuda::facts
 #endif
 
+// A car that scripts have given another size, as the search core keeps it for
+// every candidate whose car has that size (RaceScriptRun::sizes): the numbers
+// of its setup with its own wheels and shapes.
+struct CudaSizedCar {
+    static constexpr std::uint32_t Count = 2048u, Tries = 4u;
+    std::uint32_t tag = 0u;     // of setup and scale, 0: a free place
+    std::uint32_t madeIn = 0u;  // the launch that wrote it; later ones read it
+    std::uint32_t setup = 0u;
+    std::uint32_t scale[3] = {};
+    CudaPackedStaticConfigurationHeader numbers{};
+    CudaVehicleCollisionShape shapes[8]{};
+};
+
 }  // namespace forevervalidator::simulation
 
 #endif

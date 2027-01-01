@@ -178,6 +178,8 @@ struct CoreArguments {
     std::uint32_t clipBodies;
     const nearlist::Kind *kinds;   // (null: its shapes are the same with all of them)
     CudaRaceScriptLaunch scripts;   // (the core's for maps with scripts)
+    CudaSizedCar *sizes;   // (null unless they change the car's size)
+    std::uint32_t kindCount, launch;   // (of 'kinds'; the number of this launch, for 'sizes')
     double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
     // Programs that read the latest ticks: each candidate's experimental::TemporalHistory, and behind it the same as it was when the car's
     // record was written, for a tick that has to be made again ('temporalStride' words for the two; none: null).
