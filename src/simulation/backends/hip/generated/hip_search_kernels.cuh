@@ -17,7 +17,7 @@ enum class SearchKernel {
 const void *HipSearchKernel(SearchKernel which);
 const void *HipSearchCandidatesKernel(SearchKernel which);   // (those of hip_search_candidates.cu)
 // The kernels that drive attempts, for maps without scripts (the others: hip_script_kernels.h).
-const void *HipSearchSimulationKernel(bool stunts, bool gearedDriveWater, bool eightOrderedEllipsoids);
+const void *HipSearchSimulationKernel(bool stunts, bool gearedDrive, bool eightOrderedEllipsoids);
 const void *HipSearchFinishKernel(bool eightOrderedEllipsoids);
 const void *HipSearchWinnerKernel();
 

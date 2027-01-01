@@ -245,6 +245,25 @@ __device__ __forceinline__ void LoadWords(const std::uint32_t *from, std::uint32
 #pragma unroll 1
     for (; w < count; ++w) to[w] = from[w];
 }
+// A large struct into its place, some words at a time. (As an assignment the compiler reads all of it into registers before it writes any: 4 KB
+// of a car's state went to the stack on the way, and the driver keeps a stack of that size for each thread that the card can hold.)
+template <typename T>
+__device__ __forceinline__ void CopyWhole(const T &from, T &to) {
+    static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % 4u == 0u && alignof(T) >= 4u);
+    constexpr std::uint32_t Words = sizeof(T) / 4u, Whole = Words / 8u * 8u;
+    const auto *const source = reinterpret_cast<const std::uint32_t *>(&from);
+    auto *const target = reinterpret_cast<std::uint32_t *>(&to);
+#pragma unroll 1
+    for (std::uint32_t w = 0u; w < Whole; w += 8u) {
+        std::uint32_t some[8];
+#pragma unroll
+        for (std::uint32_t k = 0u; k < 8u; ++k) some[k] = source[w + k];
+#pragma unroll
+        for (std::uint32_t k = 0u; k < 8u; ++k) target[w + k] = some[k];
+    }
+#pragma unroll 1
+    for (std::uint32_t w = Whole; w < Words; ++w) target[w] = source[w];
+}
 
 // The search core's own way with triggers: the car's race is only in its record, as the core loads it. The first trigger that
 // the car touches brings it here, and it goes back when the record is saved.

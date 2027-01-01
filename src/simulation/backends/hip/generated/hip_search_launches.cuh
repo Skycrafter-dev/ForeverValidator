@@ -303,6 +303,8 @@ private:
 };
 
 std::string HipFailure(const char *operation, hipError_t error) {
+    // (a launch whose stack the driver finds no room for says this too)
+    if (error == hipErrorMemoryAllocation) return std::string(kGpuMemoryShortfall) + "none was left for " + operation;
     return std::string(operation) + " failed: " +
             hipGetErrorName(error) + " (" +
             hipGetErrorString(error) + ")";

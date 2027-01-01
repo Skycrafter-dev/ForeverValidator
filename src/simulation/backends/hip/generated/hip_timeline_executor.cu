@@ -24,6 +24,7 @@
 #include "simulation/backends/hip/generated/hip_vehicle_powertrain.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_wheels.cuh"
+#include "simulation/backends/gpu_memory_budget.h"
 #if defined(__HIP_PLATFORM_AMD__)
 #include "simulation/backends/hip/hip_scratch_guard.h"
 #endif
@@ -461,6 +462,7 @@ __global__ void ExecuteTimelineKernel(
 }
 
 std::string HipFailure(const char *operation, hipError_t error) {
+    if (error == hipErrorMemoryAllocation) return std::string(kGpuMemoryShortfall) + "none was left for " + operation;
     return std::string(operation) + " failed: " +
            hipGetErrorName(error) + " (" +
            hipGetErrorString(error) + ")";

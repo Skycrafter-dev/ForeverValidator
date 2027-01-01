@@ -1872,7 +1872,8 @@ __device__ inline double NearestTrigger(
 
 // At the tick's end: the car's shapes car-local. Far from a trigger its box
 // stands in.
-__device__ inline double CarDistance(
+template <typename = void>
+__device__ __noinline__ double CarDistance(
         const HipSearchEvaluatorConfiguration &evaluator,
         const HipCheckpointSlots &passed,
         const GmVec3 &position,
@@ -3235,28 +3236,27 @@ template <typename State, bool SimulateStunts>
 __device__ void LoadSearchState(
         State &state,
         const HipCandidateState *branchState) {
-    static_cast<HipCandidatePhysicsState &>(state) =
-            static_cast<const HipCandidatePhysicsState &>(*branchState);
+    hip::race::CopyWhole(static_cast<const HipCandidatePhysicsState &>(*branchState), static_cast<HipCandidatePhysicsState &>(state));
     if constexpr (SimulateStunts) {
-        state.stunts = branchState->stunts;
+        hip::race::CopyWhole(branchState->stunts, state.stunts);
         state.stuntEvents = {branchState->stuntEvents.count};
     }
 }
 
 // Between the winner's state while it is driven and the captured one, which
 // has the stunt events from the start.
-__device__ HipCaptureState LoadCaptureState(HipCandidateState &captured) {
-    return HipCaptureState{
-            static_cast<const HipCandidatePhysicsState &>(captured),
-            captured.vehiclePassthrough, captured.stunts,
-            {captured.stuntEvents.count, captured.stuntEvents.values}};
+__device__ void LoadCaptureState(HipCandidateState &captured, HipCaptureState &state) {
+    hip::race::CopyWhole(static_cast<const HipCandidatePhysicsState &>(captured), static_cast<HipCandidatePhysicsState &>(state));
+    hip::race::CopyWhole(captured.vehiclePassthrough, state.vehiclePassthrough);
+    hip::race::CopyWhole(captured.stunts, state.stunts);
+    state.stuntEvents = {captured.stuntEvents.count, captured.stuntEvents.values};
 }
 
 __device__ void StoreCaptureState(
         const HipCaptureState &state, HipCandidateState &captured) {
-    static_cast<HipCandidatePhysicsState &>(captured) = state;
-    captured.vehiclePassthrough = state.vehiclePassthrough;
-    captured.stunts = state.stunts;
+    hip::race::CopyWhole(static_cast<const HipCandidatePhysicsState &>(state), static_cast<HipCandidatePhysicsState &>(captured));
+    hip::race::CopyWhole(state.vehiclePassthrough, captured.vehiclePassthrough);
+    hip::race::CopyWhole(state.stunts, captured.stunts);
     captured.stuntEvents.count = state.stuntEvents.count;
 }
 

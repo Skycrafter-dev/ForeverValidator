@@ -143,6 +143,8 @@ __device__ inline RaceScriptRun<State> Open(
     program.modules = Section<scripts::ScriptModuleInfo>(first, packed.modules);
     program.initialisers = Section<std::uint32_t>(first, packed.initialisers);
     program.constants = Section<std::uint32_t>(first, packed.constants);
+    program.digest = Section<scripts::ScriptDigestOp>(first, packed.digest);
+    program.digestStarts = packed.digestStarts.count != 0u ? Section<std::uint32_t>(first, packed.digestStarts) : nullptr;
     program.constantWords = packed.constants.count;
     program.codeSize = packed.code.count;
     program.functionCount = packed.functions.count;

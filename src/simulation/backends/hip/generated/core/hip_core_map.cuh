@@ -36,7 +36,7 @@ public:
     static constexpr std::uint32_t Batch = 256u, LeastBatch = 16u, Polls = 3u, FirstRoom = 1024u;
     static constexpr std::size_t CandidateWords = std::size_t{1} << 20;   // of a filling
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
-    static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
+    static constexpr double PieceBytes = 400.0;   // (of a piece in all that is made of it at the beginning: 'fixed'; 386 on a map with 829,011 of them, and with more the table did not come up beside 5.4 GB free)
 
     // The most memory that a table may take on a card with so much free. (Half of it and not an eighth: a table of a whole race, made anew three times in a batch and four times slower than none.)
     static std::size_t Limit(std::size_t available) { return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u); }
@@ -46,12 +46,12 @@ public:
         std::size_t available = 0u, total = 0u;
         if (hipMemGetInfo(&available, &total) != hipSuccess || path.empty()) return false;
         limit = Limit(available);
-        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory. Where even 64 m round it are too much, up to three fifths, and fewer metres: one map has a
+        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory. Where even 64 m round it are too much, up to three fifths, or four, and fewer metres: one map has a
         // million triangles within 16 m of its run, and by the lists its cars went 12 times slower than elsewhere.
         const nearlist::MapAround around(scene, near);
         const double most = path.size() > 1u ? Said("FOREVERVALIDATOR_CORE_MAP_ASIDE", 1.0e6) : 600.0; double region[6]; bool found = false;
         struct Part { double aside, share; };
-        for (const Part &part : {Part{1.0e6, 3.0}, Part{256.0, 3.0}, Part{128.0, 3.0}, Part{64.0, 3.0}, Part{64.0, 1.7}, Part{32.0, 1.7}, Part{16.0, 1.7}}) {
+        for (const Part &part : {Part{1.0e6, 3.0}, Part{256.0, 3.0}, Part{128.0, 3.0}, Part{64.0, 3.0}, Part{64.0, 1.7}, Part{32.0, 1.7}, Part{16.0, 1.7}, Part{32.0, 1.25}, Part{16.0, 1.25}}) {
             const std::size_t its = around.Region(path, std::min(part.aside, most), region); double all = 1.0; bool sane = true;
             for (int a = 0; a < 3; ++a) { sane = sane && region[a] >= -1.0e6 && region[3 + a] <= 1.0e6; all *= (region[3 + a] - region[a]) / nearlist::BlockSize; }
             if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / part.share) { found = true; break; }
@@ -422,7 +422,7 @@ private:
     std::vector<std::array<std::size_t, 2>> needed;
     static constexpr std::size_t MostEntries = std::size_t{1} << 24, MostNames = std::size_t{1} << 26;   // (of the body's lists; of the wheels': a cell's word counts them in fours)
     static constexpr std::size_t Guess[2] = {1024u, 384u};   // entries of the wheels' lists and eights of the body's for a block: four times what they are on the average where they are many
-    static constexpr std::size_t NamesMore = 4u;   // (of a crowded one, and a cell's four: a piece that is given to a coarse cell is in so many lists of its cells and their halves that are written, or fewer)
+    static constexpr std::size_t NamesMore = 5u;   // (of a crowded one, and a cell's four: a piece that is given to a coarse cell is in so many lists of its cells and their halves that are written, or fewer)
     std::array<Upload, 8> uploads;
     std::uint32_t nextUpload = 0u, madeKnown = nearlist::FirstBlock, waits = 0u;   // madeKnown: usedNow is of so many blocks; waits: how many fillings waited for the card
     bool again = false;   // lists had no room: all anew

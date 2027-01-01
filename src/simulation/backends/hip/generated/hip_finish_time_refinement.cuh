@@ -194,7 +194,7 @@ __device__ inline void RefineSubstep(
             }
             continue;
         }
-        probe = preSubstep;
+        race::CopyWhole(preSubstep, probe);
         if constexpr (Scripts::Runs) {
             scripts.candidate = &probe;
             scripts.TakeKept();
@@ -339,7 +339,7 @@ __device__ inline physics::Status StepAndRefine(
                     ? exact::Divide(
                               dt, exact::FromUnsignedInteger(substeps))
                     : remaining;
-            preSubstep = candidate;
+            race::CopyWhole(static_cast<const HipCandidatePhysicsState &>(candidate), preSubstep);
             if constexpr (Scripts::Runs) scripts.Keep();
             const bool wasFinished =
                     preSubstep.race.progress.raceCompleted;

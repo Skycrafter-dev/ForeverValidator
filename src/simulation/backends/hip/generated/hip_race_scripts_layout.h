@@ -76,6 +76,8 @@ struct HipPackedRaceScripts {
     HipStaticConfigurationSection modules{};
     HipStaticConfigurationSection initialisers{};
     HipStaticConfigurationSection constants{};
+    HipStaticConfigurationSection digest{};
+    HipStaticConfigurationSection digestStarts{};
     // Of RaceScriptPlan and RaceClipPlan.
     HipStaticConfigurationSection groups{};
     HipStaticConfigurationSection numberOfPlacement{};

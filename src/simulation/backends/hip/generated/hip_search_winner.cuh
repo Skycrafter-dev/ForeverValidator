@@ -114,9 +114,11 @@ __global__ void CaptureSearchWinnerStateKernel(
     candidateScratch.responseOrderStorage =
             responseOrderScratch;
     if (!resumed) {
-        *capturedWinnerState = *branchState;
+        hip::race::CopyWhole(*branchState, *capturedWinnerState);
     }
-    HipCaptureState state = LoadCaptureState(*capturedWinnerState);
+    SearchStateStorage<HipCaptureState> stateStorage;
+    HipCaptureState &state = stateStorage.value;
+    LoadCaptureState(*capturedWinnerState, state);
     state.candidateId =
             static_cast<std::uint32_t>(winner.candidateId);
     DeviceControlState controlState = *mutableBoundaryControls;

@@ -22,12 +22,20 @@ enum class Status : std::uint32_t {
     EventCapacityExceeded = 1u,
 };
 
+// What the ticks of a car at hand left since its record was written: one place for each of the last 32, with its input (the time, the six keys' last changes) and how
+// the car lay (all that anybody reads of where it was), written in four strokes; and the points of each figure, once one of them has changed.
+struct alignas(16) StuntsPushed {
+    uint4 ticks[32][4];
+    std::uint32_t figures[39];
+};
+static_assert(sizeof(StuntsPushed) <= sizeof(HipStuntState));
+
 // The same as HipStuntState for a car that drives in the search core, without
 // its histories: those are in the car's record as they were when it was
-// written, and what the ticks since then pushed is at the same places of
-// another one. What a tick does not want (and no later one reads) stays
+// written, and what the ticks since then pushed is in a StuntsPushed
+// behind it. What a tick does not want (and no later one reads) stays
 // there as well: the points of each figure, which a landing alone asks for, are
-// in the record until the first one, and in the other one from then on.
+// in the record until the first one, and there from then on.
 // stuntMasterJump and replayStuntState are not the record's: every tick
 // writes the state anew before it reads it, and the first is read by nothing but
 // its own next value.
@@ -56,12 +64,12 @@ struct alignas(16) StuntsAtHand {
     std::uint32_t pushed;   // how many ticks since the record was written
     bool figures;           // their points are in 'latest'
     HipStuntState *record;
-    HipStuntState *latest;
+    StuntsPushed *latest;
 
     static constexpr std::uint32_t Head = offsetof(HipStuntState, replayStuntState) / 4u,
             Tail = offsetof(HipStuntState, stuntPreviousLocation) / 4u, Figures = offsetof(HipStuntState, stuntFigureScores) / 4u,
             Points = offsetof(HipStuntState, stuntsScore) / 4u;   // (and the events behind them)
-    __device__ __forceinline__ void Load(HipStuntState *from, HipStuntState *now) {
+    __device__ __forceinline__ void Load(HipStuntState *from, StuntsPushed *now) {
         constexpr std::uint32_t At = offsetof(StuntsAtHand, stuntPreviousLocation) / 4u;
         static_assert(Head == offsetof(StuntsAtHand, replayStuntState) / 4u && At + Figures - Tail == offsetof(StuntsAtHand, stuntsScore) / 4u &&
                       offsetof(StuntsAtHand, events) == offsetof(StuntsAtHand, stuntsScore) + 4u && sizeof(HipStuntState) / 4u == Points + 1u && Points == Figures + 39u);
@@ -93,7 +101,7 @@ struct alignas(16) StuntsAtHand {
         words[Points + 1u] = events.count;
         if (figures) {
 #pragma unroll 1
-            for (std::uint32_t f = 0u; f < 39u; ++f) record->stuntFigureScores[f] = latest->stuntFigureScores[f];
+            for (std::uint32_t f = 0u; f < 39u; ++f) record->stuntFigureScores[f] = latest->figures[f];
             figures = false;
         }
         record->stuntInputHistorySize = stuntInputHistorySize;
@@ -101,11 +109,13 @@ struct alignas(16) StuntsAtHand {
 #pragma unroll 1
         for (std::uint32_t k = 1u; k <= pushed && k <= 32u; ++k) {
             const std::uint32_t input = (stuntInputHistorySize + 32u - k) % 32u, location = (stuntLocationHistorySize + 40u - k) % 20u;
-            const CTrackManiaRace::ReplayStuntInputSnapshot snapshot = latest->stuntInputHistory[input];
-            record->stuntInputHistory[input] = snapshot;
+            static_assert(sizeof(CTrackManiaRace::ReplayStuntInputSnapshot) == 28u && sizeof(GmMat3) == 36u);
+            const uint4 a = latest->ticks[input][0], b = latest->ticks[input][1], c = latest->ticks[input][2], d = latest->ticks[input][3];
+            auto *const keys = reinterpret_cast<std::uint32_t *>(&record->stuntInputHistory[input]);
+            keys[0] = a.x; keys[1] = a.y; keys[2] = a.z; keys[3] = a.w; keys[4] = b.x; keys[5] = b.y; keys[6] = b.z;
             if (k > 20u) continue;
-            const GmMat3 there = latest->stuntLocationHistory[location].rotation;
-            record->stuntLocationHistory[location].rotation = there;
+            auto *const lay = reinterpret_cast<std::uint32_t *>(&record->stuntLocationHistory[location].rotation);
+            lay[0] = b.w; lay[1] = c.x; lay[2] = c.y; lay[3] = c.z; lay[4] = c.w; lay[5] = d.x; lay[6] = d.y; lay[7] = d.z; lay[8] = d.w;
         }
     }
 };
@@ -343,14 +353,24 @@ __device__ inline bool IsLatest(
 }
 __device__ inline CTrackManiaRace::ReplayStuntInputSnapshot InputAt(
         const StuntsAtHand &race, std::uint32_t place) {
-    return (IsLatest<32u>(race.stuntInputHistorySize, place, race.pushed)
-                    ? race.latest : race.record)->stuntInputHistory[place];
+    if (!IsLatest<32u>(race.stuntInputHistorySize, place, race.pushed)) return race.record->stuntInputHistory[place];
+    CTrackManiaRace::ReplayStuntInputSnapshot snapshot;
+    const uint4 a = race.latest->ticks[place][0], b = race.latest->ticks[place][1];
+    const std::uint32_t words[7] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z};
+    __builtin_memcpy(&snapshot, words, sizeof snapshot);
+    return snapshot;
 }
 // (Nobody reads where the car was then, only how it lay: that alone is pushed.)
 __device__ inline GmIso4 LocationAt(
         const StuntsAtHand &race, std::uint32_t place) {
-    return (IsLatest<20u>(race.stuntLocationHistorySize, place, race.pushed)
-                    ? race.latest : race.record)->stuntLocationHistory[place];
+    if (!IsLatest<20u>(race.stuntLocationHistorySize, place, race.pushed)) return race.record->stuntLocationHistory[place];
+    // (so many ticks ago: that one's place among the inputs)
+    const std::uint32_t ago = ((race.stuntLocationHistorySize - 1u) % 20u + 20u - place) % 20u, input = (race.stuntInputHistorySize + 31u - ago) % 32u;
+    const uint4 b = race.latest->ticks[input][1], c = race.latest->ticks[input][2], d = race.latest->ticks[input][3];
+    GmIso4 location{};
+    location.rotation = {{__uint_as_float(b.w), __uint_as_float(c.x), __uint_as_float(c.y)}, {__uint_as_float(c.z), __uint_as_float(c.w), __uint_as_float(d.x)},
+                         {__uint_as_float(d.y), __uint_as_float(d.z), __uint_as_float(d.w)}};
+    return location;
 }
 
 // The points of a figure so far.
@@ -364,16 +384,16 @@ __device__ inline void AddFigureScore(
 }
 __device__ inline std::uint32_t FigureScore(
         const StuntsAtHand &race, std::uint32_t figure) {
-    return (race.figures ? race.latest : race.record)->stuntFigureScores[figure];
+    return race.figures ? race.latest->figures[figure] : race.record->stuntFigureScores[figure];
 }
 __device__ inline void AddFigureScore(
         StuntsAtHand &race, std::uint32_t figure, std::uint32_t score) {
     if (!race.figures) {
 #pragma unroll 1
-        for (std::uint32_t f = 0u; f < 39u; ++f) race.latest->stuntFigureScores[f] = race.record->stuntFigureScores[f];
+        for (std::uint32_t f = 0u; f < 39u; ++f) race.latest->figures[f] = race.record->stuntFigureScores[f];
         race.figures = true;
     }
-    race.latest->stuntFigureScores[figure] += score;
+    race.latest->figures[figure] += score;
 }
 
 template <typename Race>
@@ -405,11 +425,17 @@ __device__ inline CTrackManiaRace::ReplayStuntInputSnapshot InputNow(
             race.replayStuntState.inputLastChangeTimeMs;
     return snapshot;
 }
-__device__ inline void PushRotation(StuntsAtHand &race, const GmMat3 &rotation) {
-    std::uint32_t &size = race.stuntLocationHistorySize;
-    const std::uint32_t place = size < 20u ? size : size - 20u;
-    race.latest->stuntLocationHistory[place].rotation = rotation;
-    size = size + 1u == 40u ? 20u : size + 1u;
+// (both histories have one entry more, whose places are as Push has them)
+__device__ __forceinline__ void PushTick(StuntsAtHand &race, std::uint32_t tickTimeMs, const std::uint32_t (&lastChange)[6], const GmMat3 &rotation) {
+    const std::uint32_t inputs = race.stuntInputHistorySize, locations = race.stuntLocationHistorySize;
+    uint4 *const to = race.latest->ticks[inputs % 32u];
+    to[0] = {tickTimeMs, lastChange[0], lastChange[1], lastChange[2]};
+    to[1] = {lastChange[3], lastChange[4], lastChange[5], __float_as_uint(rotation.basisX.x)};
+    to[2] = {__float_as_uint(rotation.basisX.y), __float_as_uint(rotation.basisX.z), __float_as_uint(rotation.basisY.x), __float_as_uint(rotation.basisY.y)};
+    to[3] = {__float_as_uint(rotation.basisY.z), __float_as_uint(rotation.basisZ.x), __float_as_uint(rotation.basisZ.y), __float_as_uint(rotation.basisZ.z)};
+    race.stuntInputHistorySize = inputs + 1u == 64u ? 32u : inputs + 1u;
+    race.stuntLocationHistorySize = locations + 1u == 40u ? 20u : locations + 1u;
+    ++race.pushed;
 }
 __device__ inline void PushTick(HipStuntState &race) {
     Push(race.stuntInputHistory, race.stuntInputHistorySize, InputNow(race));
@@ -417,10 +443,11 @@ __device__ inline void PushTick(HipStuntState &race) {
          race.replayStuntState.vehicleLocation);
 }
 __device__ inline void PushTick(StuntsAtHand &race) {
-    Push(race.latest->stuntInputHistory, race.stuntInputHistorySize,
-         InputNow(race));
-    PushRotation(race, race.replayStuntState.vehicleLocation.rotation);
-    ++race.pushed;
+    const auto now = InputNow(race);
+    std::uint32_t lastChange[6];
+    static_assert(sizeof now.lastChangeTimeMs == sizeof lastChange);
+    __builtin_memcpy(lastChange, &now.lastChangeTimeMs, sizeof lastChange);
+    PushTick(race, now.tickTimeMs, lastChange, race.replayStuntState.vehicleLocation.rotation);
 }
 
 template <typename Race>
@@ -908,13 +935,7 @@ __device__ __forceinline__ bool UpdateQuickly(
     }
     race.replayStuntStateAvailable = true;
     race.replayStuntState.tickTimeMs = tickTimeMs;   // (NoMorePoints)
-    CTrackManiaRace::ReplayStuntInputSnapshot snapshot;
-    snapshot.tickTimeMs = tickTimeMs;
-    static_assert(sizeof snapshot.lastChangeTimeMs == sizeof lastChange);
-    __builtin_memcpy(&snapshot.lastChangeTimeMs, lastChange, sizeof lastChange);
-    detail::Push(race.latest->stuntInputHistory, race.stuntInputHistorySize, snapshot);
-    detail::PushRotation(race, rotation);
-    ++race.pushed;
+    detail::PushTick(race, tickTimeMs, lastChange, rotation);
     if (race.stuntInProgress) GoOnInAir(race, rotation);
     return true;
 }

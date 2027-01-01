@@ -4,22 +4,13 @@
 #include "simulation/backends/hip/generated/hip_search_simulation.cuh"
 
 namespace forevervalidator::simulation {
-namespace {
-template <typename State, bool Stunts, HipHandlingSpecialization Handling>
-const void *ForShapes(bool eightOrderedEllipsoids) {
-    return eightOrderedEllipsoids ? reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<State, Stunts, Handling, true, false>)
-                                  : reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<State, Stunts, Handling, false, false>);
-}
-template <typename State, bool Stunts>
-const void *ForHandling(bool gearedDriveWater, bool eightOrderedEllipsoids) {
-    return gearedDriveWater ? ForShapes<State, Stunts, HipHandlingSpecialization::GearedDriveWater>(eightOrderedEllipsoids)
-                            : ForShapes<State, Stunts, HipHandlingSpecialization::Generic>(eightOrderedEllipsoids);
-}
-}  // namespace
 
-const void *HipSearchSimulationKernel(bool stunts, bool gearedDriveWater, bool eightOrderedEllipsoids) {
-    return stunts ? ForHandling<HipSearchStuntState, true>(gearedDriveWater, eightOrderedEllipsoids)
-                  : ForHandling<HipCandidatePhysicsState, false>(gearedDriveWater, eightOrderedEllipsoids);
+// (Three, and not one for each car with and without stunts: the core drives nearly all of a search, and each of these is most of a minute to compile for every kind of card.)
+const void *HipSearchSimulationKernel(bool stunts, bool gearedDrive, bool eightOrderedEllipsoids) {
+    if (stunts) return reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<HipSearchStuntState, true, HipHandlingSpecialization::Generic, false, false>);
+    return gearedDrive && eightOrderedEllipsoids
+            ? reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<HipCandidatePhysicsState, false, HipHandlingSpecialization::GearedDriveWater, true, false>)
+            : reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<HipCandidatePhysicsState, false, HipHandlingSpecialization::Generic, false, false>);
 }
 
 }  // namespace forevervalidator::simulation

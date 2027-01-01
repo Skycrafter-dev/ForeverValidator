@@ -186,7 +186,7 @@ __global__ void RefineSearchFinishTimesKernel(
         if (finishCheckpointStates != nullptr &&
             checkpointTick != FinishCheckpointInvalidTick &&
             targetTickIndex >= checkpointTick) {
-            state = finishCheckpointStates[slot];
+            hip::race::CopyWhole(finishCheckpointStates[slot], static_cast<HipCandidatePhysicsState &>(state));
             firstTickIndex = checkpointTick;
             atCheckpoint = true;
             const std::int64_t checkpointPublicTime =
@@ -275,7 +275,7 @@ __global__ void RefineSearchFinishTimesKernel(
         if constexpr (!Scripted && !SimulateStunts) {
             // (the tick with the finish has 24 tries to come: a launch does not begin it late)
             if (tickIndex != firstTickIndex && tickIndex <= lastPause && over()) {
-                finishCheckpointStates[slot] = state;
+                hip::race::CopyWhole(static_cast<const HipCandidatePhysicsState &>(state), finishCheckpointStates[slot]);
                 finishCheckpointTicks[slot] = tickIndex;
                 refinement.left = hip::finish::Refinement::Attempt;
                 *running = 1u;

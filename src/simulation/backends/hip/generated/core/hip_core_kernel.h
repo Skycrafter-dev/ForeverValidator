@@ -19,6 +19,8 @@ const void *HipCoreWideTableSearchKernel();   // and with conditions and program
 const void *HipCoreWideSearchKernel();   // with conditions and programs, any car
 const void *HipCoreJudgedSearchKernel();   // with conditions and programs, for what the plain one drives
 const void *HipCoreJudgedTableSearchKernel();   // the same with a map table
+const void *HipCoreJudgedCarsSearchKernel();   // conditions, programs and stunts, any car, but no race clips and no blocks that move
+const void *HipCoreJudgedCarsTableSearchKernel();   // the same with a map table
 const void *HipCoreFinishSearchKernel();   // the plain one, and it measures finish times
 const void *HipCoreFinishTableSearchKernel();   // the same with a map table
 const void *HipCoreCarsSearchKernel();   // any car, but nothing else of the wide one
@@ -38,6 +40,8 @@ hipError_t SetHipCoreWideConstants(const void *constants, std::size_t bytes);
 hipError_t PlaceMovedSurfaces(const void *scene, const void *surfaces, std::uint32_t surfaceCount, std::uint32_t firstMs, std::uint32_t stepMs, std::uint32_t rows, void *places);
 hipError_t SetHipCoreJudgedConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreJudgedTableConstants(const void *constants, std::size_t bytes);
+hipError_t SetHipCoreJudgedCarsConstants(const void *constants, std::size_t bytes);
+hipError_t SetHipCoreJudgedCarsTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreFinishConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreFinishTableConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreCarsConstants(const void *constants, std::size_t bytes);

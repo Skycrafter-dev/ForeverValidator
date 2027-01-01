@@ -882,6 +882,8 @@ bool AppendRaceScripts(const HipHostStaticConfiguration &source,
            AppendSection(image.modules, bytes, packed.modules) &&
            AppendSection(image.initialisers, bytes, packed.initialisers) &&
            AppendSection(image.constants, bytes, packed.constants) &&
+           AppendSection(image.digest, bytes, packed.digest) &&
+           AppendSection(image.digestStarts, bytes, packed.digestStarts) &&
            AppendSection(plan.groups, bytes, packed.groups) &&
            AppendSection(plan.numberOfPlacement, bytes,
                          packed.numberOfPlacement) &&
@@ -934,6 +936,7 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
           &header.scripts.members, &header.scripts.interfaces,
           &header.scripts.virtualFunctions, &header.scripts.modules,
           &header.scripts.initialisers, &header.scripts.constants,
+          &header.scripts.digest, &header.scripts.digestStarts,
           &header.scripts.groups, &header.scripts.numberOfPlacement,
           &header.scripts.placementOfNumber, &header.scripts.draws,
           &header.scripts.tunings, &header.scripts.ticksWithMoreFrames}) {

@@ -335,7 +335,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 (Scripted || tickIndex % FinishCheckpointInterval == 0u ||
                  (ran == 0u && (!resumed || coldUntil != UINT32_MAX))) &&
                 !state.race.progress.raceCompleted) {
-                finishCheckpointStates[slot] = state;
+                hip::race::CopyWhole(static_cast<const HipCandidatePhysicsState &>(state), finishCheckpointStates[slot]);
                 finishCheckpointTicks[slot] = tickIndex;
                 if constexpr (Scripted) scripts.Keep();
             }
