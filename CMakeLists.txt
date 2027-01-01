@@ -483,8 +483,6 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
     target_sources(forevervalidator_core PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_batch.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_candidates.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_simulation.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_finish.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_winner.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_core_launches.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
@@ -533,16 +531,21 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
                 CUDA_ARCHITECTURES "75-real;80-real;86")
         endif()
     endif()
-    # The kernels for maps with scripts (cuda_script_kernels.h). With separable
-    # compilation they share the code that scripts can call; otherwise ptxas
-    # copies it for each kernel, which takes it more than 6 GB. The shared code
-    # may not use more registers than the launch bounds leave a search kernel:
-    # 96 on sm_120. A library for each, device-linked by itself: both have the
-    # same functions.
-    foreach(kernels search timeline)
-        set(library forevervalidator_cuda_${kernels}_scripts)
+    # Kernels that are compiled separately: the ones for maps with scripts, those
+    # of an attempt's first ticks and those of finish times. With separable
+    # compilation the kernels of a file share the functions that they call;
+    # otherwise ptxas copies them for each kernel, which takes it up to ten times
+    # as long and more than 4 GB. The shared code may not use more registers than
+    # the launch bounds leave a search kernel: 96 on sm_120. A library for each
+    # file, device-linked by itself: they have functions of the same names.
+    foreach(kernels
+            cuda_search_scripts
+            cuda_timeline_scripts
+            cuda_search_simulation
+            cuda_search_finish)
+        set(library forevervalidator_${kernels})
         add_library(${library} STATIC
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_${kernels}_scripts.cu")
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/${kernels}.cu")
         target_include_directories(${library} PRIVATE
             "$<TARGET_PROPERTY:forevervalidator_core,INCLUDE_DIRECTORIES>")
         target_compile_definitions(${library} PRIVATE
