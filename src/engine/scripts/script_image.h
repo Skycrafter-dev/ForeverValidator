@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/scripts/script_digest.h"
 #include "engine/scripts/script_program.h"
 
 namespace forevervalidator::scripts {
@@ -24,6 +25,9 @@ struct ScriptImage {
     std::vector<ScriptModuleInfo> modules;
     std::vector<std::uint32_t> initialisers;
     std::vector<std::uint32_t> constants;
+    // DigestScripts; a start for each function, 0 where there is none.
+    std::vector<ScriptDigestOp> digest;
+    std::vector<std::uint32_t> digestStarts;
     std::uint32_t mainModule = ScriptModuleInfo::None;
     std::uint32_t globalWords = 0u;
     std::uint32_t memoryWords = 0u;
@@ -49,6 +53,8 @@ struct ScriptImage {
         view.functionCount = static_cast<std::uint32_t>(functions.size());
         view.classCount = static_cast<std::uint32_t>(classes.size());
         view.moduleCount = static_cast<std::uint32_t>(modules.size());
+        view.digest = digest.data();
+        view.digestStarts = digestStarts.empty() ? nullptr : digestStarts.data();
         view.mainModule = mainModule;
         view.globalWords = globalWords;
         view.memoryWords = memoryWords;

@@ -536,11 +536,12 @@ struct HipSearchExecutor::Impl {
     bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, corePlainScripts = false, coreJudged = false, coreFinishes = false;   // the core with conditions and programs, and for cars other than Stadium's (hip_search_core_wide.cu)
     std::uint32_t coreReads = ReadsAll;
     const void *CoreKernel() const { return corePlainScripts ? HipCorePlainScriptSearchKernel() : coreScripted ? HipCoreScriptSearchKernel() : coreClips ? HipCoreClipsSearchKernel() : coreJudged ? HipCoreJudgedSearchKernel() : coreRich ? HipCoreWideSearchKernel() : coreWide ? HipCoreCarsSearchKernel() : coreFinishes ? HipCoreFinishSearchKernel() : HipCoreSearchKernel(); }
-    const void *CoreTableKernel() const { return coreClips ? HipCoreClipsTableSearchKernel() : coreRich ? HipCoreWideTableSearchKernel() : coreWide ? HipCoreCarsTableSearchKernel() : coreFinishes ? HipCoreFinishTableSearchKernel() : coreJudged ? HipCoreJudgedTableSearchKernel() : HipCoreTableSearchKernel(); }
+    const void *CoreTableKernel() const { return corePlainScripts ? HipCorePlainScriptTableSearchKernel() : coreClips ? HipCoreClipsTableSearchKernel() : coreRich ? HipCoreWideTableSearchKernel() : coreWide ? HipCoreCarsTableSearchKernel() : coreFinishes ? HipCoreFinishTableSearchKernel() : coreJudged ? HipCoreJudgedTableSearchKernel() : HipCoreTableSearchKernel(); }
     static bool MeasuresFinishes() {
         static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
         return measures;
     }
+    bool finishesApart = false;   // the core leaves the finishes' exact times to the refinement's kernel (its own kernel for them wants 2 KB more of stack)
     void PrepareCore(const HipPackedStaticConfigurationHeader &packed, const hipDeviceProp_t &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -643,13 +644,21 @@ struct HipSearchExecutor::Impl {
         coreStack = coreKernelMetrics.localBytesPerThread;
         cardThreads = static_cast<std::uint64_t>(properties.multiProcessorCount) * properties.maxThreadsPerMultiProcessor;
         std::size_t unused = 0u, all = 0u;
-        if (hipGetDevice(&coreDevice) == hipSuccess && hipMemGetInfo(&unused, &all) == hipSuccess &&
-            !GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused)) return refuse("its stack leaves too little memory");
+        if (hipGetDevice(&coreDevice) == hipSuccess && hipMemGetInfo(&unused, &all) == hipSuccess) {
+            const auto leavesRoom = [&] { return GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused); };
+            finishesApart = coreFinishes && !leavesRoom();
+            if (finishesApart) {
+                coreFinishes = false;
+                if (!LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse("the kernel");
+                coreStack = coreKernelMetrics.localBytesPerThread;
+            }
+            if (!leavesRoom()) return refuse("its stack leaves too little memory");
+        }
 #endif
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes, and no surface turned by what is no rotation: the table's rooms know nothing of these.
-        // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        // Nor of cars whose size a script changes. Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
+        const bool tabled = properties.major >= 8 && (!coreScripted || (corePlainScripts && packed.scripts.shapeCount == 0u)) && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", corePlainScripts ? "plain scripts, " : "", coreWide ? "wide" : coreJudged ? "plain judged" : coreFinishes ? "plain finish" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
@@ -703,7 +712,7 @@ struct HipSearchExecutor::Impl {
         key.car = its[0] ^ its[1];
         coreMapSource.reset(new CoreMapSource{made, key});
         if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
-        coreWay = hip::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u) | (coreJudged ? 16u : 0u), key.scene[0], key.scene[1], key.car,
+        coreWay = hip::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u) | (coreJudged ? 16u : 0u) | (coreScripted ? 32u : 0u), key.scene[0], key.scene[1], key.car,
                                       static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely || coreFinishes || coreJudged || (coreRich && coreConstants->car.plain >> 8u == 0u));   // (a RTX 5060 at a finish of Stadium: 1.54 by the table)
 #endif
     }
@@ -2321,7 +2330,7 @@ struct HipSearchExecutor::Impl {
         a.candidateBestSamples = candidateBestSamples.Get();
         a.finishCheckpointTicks = finishCheckpointTicks.Get();
         a.finishCheckpointStates = finishCheckpointStates.Get();
-        a.finishRefinements = MeasuresFinishes() ? finishRefinements.Get() : nullptr;
+        a.finishRefinements = MeasuresFinishes() && !finishesApart ? finishRefinements.Get() : nullptr;
         a.finishBests = finishBests.Get();
         a.baselineInputs = baselineInputs.Get();
         a.candidateEvents = candidateEvents.Get();
@@ -2402,11 +2411,11 @@ struct HipSearchExecutor::Impl {
         if (error == hipSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : corePlainScripts ? 13 : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
+            const std::pair<int, int> here(device, byTable ? (corePlainScripts ? 14 : coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : corePlainScripts ? 13 : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = byTable ? (coreClips ? SetHipCoreClipsTableConstants : coreRich ? SetHipCoreWideTableConstants : coreWide ? SetHipCoreCarsTableConstants : coreFinishes ? SetHipCoreFinishTableConstants : coreJudged ? SetHipCoreJudgedTableConstants : SetHipCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
+                error = byTable ? (corePlainScripts ? SetHipCorePlainScriptTableConstants : coreClips ? SetHipCoreClipsTableConstants : coreRich ? SetHipCoreWideTableConstants : coreWide ? SetHipCoreCarsTableConstants : coreFinishes ? SetHipCoreFinishTableConstants : coreJudged ? SetHipCoreJudgedTableConstants : SetHipCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         corePlainScripts ? SetHipCorePlainScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetHipCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetHipCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :

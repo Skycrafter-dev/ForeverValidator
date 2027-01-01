@@ -34,7 +34,7 @@ public:
     static constexpr std::uint32_t Batch = 256u, LeastBatch = 16u, Polls = 3u, FirstRoom = 1024u;
     static constexpr std::size_t CandidateWords = std::size_t{1} << 20;   // of a filling
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
-    static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
+    static constexpr double PieceBytes = 400.0;   // (of a piece in all that is made of it at the beginning: 'fixed'; 386 on a map with 829,011 of them, and with more the table did not come up beside 5.4 GB free)
 
     // The most memory that a table may take on a card with so much free. (Half of it and not an eighth: a table of a whole race, made anew three times in a batch and four times slower than none.)
     static std::size_t Limit(std::size_t available) { return std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u); }
@@ -44,12 +44,12 @@ public:
         std::size_t available = 0u, total = 0u;
         if (cudaMemGetInfo(&available, &total) != cudaSuccess || path.empty()) return false;
         limit = Limit(available);
-        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory. Where even 64 m round it are too much, up to three fifths, and fewer metres: one map has a
+        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory. Where even 64 m round it are too much, up to three fifths, or four, and fewer metres: one map has a
         // million triangles within 16 m of its run, and by the lists its cars went 12 times slower than elsewhere.
         const nearlist::MapAround around(scene, near);
         const double most = path.size() > 1u ? Said("FOREVERVALIDATOR_CORE_MAP_ASIDE", 1.0e6) : 600.0; double region[6]; bool found = false;
         struct Part { double aside, share; };
-        for (const Part &part : {Part{1.0e6, 3.0}, Part{256.0, 3.0}, Part{128.0, 3.0}, Part{64.0, 3.0}, Part{64.0, 1.7}, Part{32.0, 1.7}, Part{16.0, 1.7}}) {
+        for (const Part &part : {Part{1.0e6, 3.0}, Part{256.0, 3.0}, Part{128.0, 3.0}, Part{64.0, 3.0}, Part{64.0, 1.7}, Part{32.0, 1.7}, Part{16.0, 1.7}, Part{32.0, 1.25}, Part{16.0, 1.25}}) {
             const std::size_t its = around.Region(path, std::min(part.aside, most), region); double all = 1.0; bool sane = true;
             for (int a = 0; a < 3; ++a) { sane = sane && region[a] >= -1.0e6 && region[3 + a] <= 1.0e6; all *= (region[3 + a] - region[a]) / nearlist::BlockSize; }
             if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / part.share) { found = true; break; }
@@ -272,17 +272,13 @@ private:
     // come to new ground together ask for so much that all of it took up to 0.8 s).
     void Answer() {
         answered = true;
-        std::vector<std::uint32_t> places;
-        while (pendingAt < pending.size() && places.size() < 4u * atOnce) { const std::uint32_t at = pending[pendingAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        pendingAt += Fill(pending.data() + pendingAt, static_cast<std::uint32_t>(pending.size() - pendingAt), 4u * atOnce);
         if (pendingAt == pending.size()) { pending.clear(); pendingAt = 0u; }
-        Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     // Two fillings, some 14 ms of the card.
     void Refill() {
-        std::vector<std::uint32_t> places;
-        while (restAt < rest.size() && places.size() < 2u * atOnce) { const std::uint32_t at = rest[restAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        restAt += Fill(rest.data() + restAt, static_cast<std::uint32_t>(rest.size() - restAt), 2u * atOnce);
         if (restAt == rest.size()) { rest.clear(); restAt = 0u; }
-        Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     void FillRun() {
         const std::vector<std::uint32_t> places = RunPlaces(0.0f, 0.0f);
@@ -319,12 +315,13 @@ private:
         return all;
     }
 
-    void Fill(const std::uint32_t *places, std::uint32_t count) {
+    // most: of so much load (a crowded block is as much as eight) no more places are begun. How many of them it has come to.
+    std::uint32_t Fill(const std::uint32_t *places, std::uint32_t count, std::uint32_t most = ~0u) {
         const auto began = std::chrono::steady_clock::now();
         std::vector<nearlist::FillWanted> now; std::vector<std::uint32_t> candidates, own, crowd;
-        std::uint32_t launched = 0u, load = 0u; bool enough = false;   // load: how many blocks that is, a crowded one for eight
+        std::uint32_t i = 0u, launched = 0u, load = 0u, all = 0u; bool enough = false;   // load: how many blocks that is, a crowded one for eight
         const auto launch = [&] { if (!now.empty()) { Launch(now, candidates, load); if (pause && ++launched % 4u == 0u) enough = pause(); } now.clear(); candidates.clear(); load = 0u; };
-        for (std::uint32_t i = 0u; i < count && !full && !enough; ++i) {
+        for (; i < count && all < most && !full && !enough; ++i) {
             const std::uint32_t at = places[i];
             if (at >= there.size() || there[at] || plan.Rim(at)) continue;
             own.clear(); plan.Candidates(at, own);
@@ -346,11 +343,12 @@ private:
             } else ++empty;
             there[at] = true;
             now.push_back({at, static_cast<std::uint32_t>(candidates.size()), its, number}); candidates.insert(candidates.end(), own.begin(), own.end());
-            load += crowded ? 8u : 1u;
+            load += crowded ? 8u : 1u; all += crowded ? 8u : 1u;
             if (load >= atOnce) launch();
         }
         launch();
         milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        return i;
     }
     // Launched, and not waited for: the card goes on meanwhile, and what the lists have used is known a little later. So there has to be room for what blocks seldom need ('Guess' for each of which nothing is known yet);
     // where the memory doesn't give that, the exact number is asked for and waited for. If blocks need more all the same, their cells say TooMany, until Fill() reads that and makes the table anew.
@@ -386,7 +384,7 @@ private:
         };
         if (Spare(false)) { fill(); return; }
         if (error == cudaSuccess) Do(cudaMemcpy(usedNow, used.Get(), sizeof usedNow, cudaMemcpyDeviceToHost));
-        madeKnown = made - static_cast<std::uint32_t>(now.size()); ++waits;
+        madeKnown = made - static_cast<std::uint32_t>(std::count_if(now.begin(), now.end(), [](const nearlist::FillWanted &one) { return one.number != nearlist::EmptyBlock; })); ++waits;   // (an empty block has no number of its own)
         if (Over()) { again = true; return; }
         if (Spare(true)) { fill(); return; }
         const std::uint32_t before[2] = {usedNow[0], usedNow[1]};
@@ -422,7 +420,7 @@ private:
     std::vector<std::array<std::size_t, 2>> needed;
     static constexpr std::size_t MostEntries = std::size_t{1} << 24, MostNames = std::size_t{1} << 26;   // (of the body's lists; of the wheels': a cell's word counts them in fours)
     static constexpr std::size_t Guess[2] = {1024u, 384u};   // entries of the wheels' lists and eights of the body's for a block: four times what they are on the average where they are many
-    static constexpr std::size_t NamesMore = 4u;   // (of a crowded one, and a cell's four: a piece that is given to a coarse cell is in so many lists of its cells and their halves that are written, or fewer)
+    static constexpr std::size_t NamesMore = 5u;   // (of a crowded one, and a cell's four: a piece that is given to a coarse cell is in so many lists of its cells and their halves that are written, or fewer)
     std::array<Upload, 8> uploads;
     std::uint32_t nextUpload = 0u, madeKnown = nearlist::FirstBlock, waits = 0u;   // madeKnown: usedNow is of so many blocks; waits: how many fillings waited for the card
     bool again = false;   // lists had no room: all anew

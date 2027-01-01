@@ -16,7 +16,7 @@ constexpr std::uint32_t CoarseCells = BodyCells, FinePerCoarse = WheelCells / Bo
 // farther off than Aloft a cell is split. Most of such cells lie nearer, in the ground or a little above it, and no wheel's middle comes there: their lists would be nine tenths of all names. Nearer than Sunk
 // they have none (TooMany: a car that is there all the same asks the map's other lists).
 constexpr std::uint32_t SplitLeast = 13u;
-constexpr float Aloft = 0.5f, Sunk = 0.27f;
+constexpr float Aloft = 0.5f, Sunk = 0.23f;
 constexpr std::uint32_t EightWords = 24u;         // of an eight as the host sends it: its names, its boxes
 struct alignas(16) FillPiece {
     float corner[2][3][3];   // of its triangles, as far out as the exact test may see them (TableMaker::Placed::reached), from the anchor block's corner
@@ -194,6 +194,33 @@ struct MapAround {
         return count;
     }
 };
+
+// How much of a run goes over crowded ground: where more than so many triangles have a box that comes within 'round' metres of the car's place. (A few ms: no more than 4,096 places go down the trees, and no farther than that many.)
+inline double CrowdedShare(const void *packed, const Built &near, const std::vector<GmVec3> &path, std::uint32_t many, float round) {
+    if (!near.good || near.root == NoNode || path.empty()) return 0.0;
+    const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(static_cast<const char *>(packed) + h.surfacePlaces.offset);
+    struct There { std::uint32_t node; bool world; GmVec3 at; };   // (under a surface: in its own axes)
+    const std::size_t step = (path.size() - 1u) / 4096u + 1u; std::size_t crowded = 0u, seen = 0u; std::vector<There> todo;
+    for (std::size_t p = 0u; p < path.size(); p += step, ++seen) {
+        std::uint32_t count = 0u; todo.assign(1u, There{near.root, true, path[p]});
+        while (!todo.empty() && count <= many) {
+            const There its = todo.back(); todo.pop_back(); const Node &node = near.nodes[its.node]; const GmVec3 &at = its.at;
+            for (int k = 0; k < 8; ++k) {
+                const std::uint32_t child = node.child[k];
+                if (child == NoNode || node.lowX[k] > at.x + round || node.highX[k] < at.x - round || node.lowY[k] > at.y + round || node.highY[k] < at.y - round || node.lowZ[k] > at.z + round || node.highZ[k] < at.z - round) continue;
+                if ((child & LeafBit) != 0u) { ++count; continue; }
+                There next{child, its.world, at};
+                if (its.world && node.surface[k] != NoSurface) {
+                    const GmIso4 &w = places[node.surface[k]].localToWorld; const auto &r = w.rotation; const GmVec3 d = {at.x - w.translation.x, at.y - w.translation.y, at.z - w.translation.z};
+                    next.world = false; next.at = {r.basisX.x * d.x + r.basisX.y * d.y + r.basisX.z * d.z, r.basisY.x * d.x + r.basisY.y * d.y + r.basisY.z * d.z, r.basisZ.x * d.x + r.basisZ.y * d.y + r.basisZ.z * d.z};
+                }
+                todo.push_back(next);
+            }
+        }
+        crowded += count > many ? 1u : 0u;
+    }
+    return static_cast<double>(crowded) / static_cast<double>(seen);
+}
 
 // The host's part: the pieces round the run, and which of them reach a block.
 struct MapFillPlan {

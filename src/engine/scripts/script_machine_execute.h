@@ -1174,6 +1174,100 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
 #endif
 
 template <class Host>
+FV_SCRIPT_CALL bool ScriptMachine<Host>::Digest(std::uint32_t at,
+                                                const std::uint32_t *given) {
+    using What = ScriptDigestOp::What;
+    if (host_.Wheels() != ScriptDigestOp::Wheels) return false;
+    std::uint32_t has[ScriptDigestOp::Places];
+    std::uint32_t *const words = memory_.Words();
+    const std::uint32_t drawn = words[ScriptMemory::DrawCount];
+    for (std::uint32_t left = ScriptDigestOp::MostSteps; left != 0u; --left) {
+        const ScriptDigestOp op = program_.digest[at];
+        ++at;
+        const std::uint32_t x =
+                op.x == ScriptDigestOp::Constant ? op.other : has[op.x];
+        const std::uint32_t y =
+                op.y == ScriptDigestOp::Constant ? op.value : has[op.y];
+        std::uint32_t made = y;  // (Value)
+        switch (op.what) {
+        case What::Value: break;
+        case What::Given: made = given[op.value]; break;
+        case What::Memory: made = words[op.value]; break;
+        case What::Look: {
+            const std::uint32_t address = x + op.value;
+            const bool byte = op.how == 1u;
+            if (!byte && (address & 3u) != 0u) {
+                at = 0u;  // (gives up)
+                continue;
+            }
+            bool there = false;
+            if (address >= HostBase) {
+                there = LoadHost(address & ~3u, &made);
+            } else if (address < StackBase) {
+                const std::uint32_t *const place = Readable(address);
+                there = place != nullptr;
+                if (there) made = *place;
+            }
+            if (!there) {
+                at = 0u;
+                continue;
+            }
+            if (byte) made = made >> (address & 3u) * 8u & 0xffu;
+            break;
+        }
+        case What::Work: made = ScriptDigestWork(op.how, op.order, x, y); break;
+        case What::Draw: {
+            if (op.how == 1u) {
+                made = host_.AnyReal(x, y);
+                break;
+            }
+            std::uint32_t answer = 0u;
+            static_cast<void>(
+                    host_.Answer(HostFunction::MathRandUintUint, x, y, &answer));
+            made = answer;
+            break;
+        }
+        case What::Part:
+            if ((ScriptDigestResult(op.order, x, y) & op.how) == 0u) at = op.other;
+            continue;
+        case What::Go: at = op.other; continue;
+        case What::Write:
+            if (op.how == 1u) {
+                const std::uint32_t shift = op.byte * 8u;
+                words[op.value] = (words[op.value] & ~(0xffu << shift)) |
+                                  (x & 0xffu) << shift;
+            } else {
+                words[op.value] = x;
+            }
+            continue;
+        // (what is refused here the machine is refused too. It can't begin
+        // again: the game is no longer as it was)
+        case What::Store:
+            if (!host_.Store(op.value, 4u, x)) {
+                state_ = ScriptResult::NotSimulated;
+                return true;
+            }
+            continue;
+        case What::Play: host_.PlayClip(x, y); continue;
+        case What::Scale:
+            if (!host_.ScaleCar(x, y, has[op.to])) {
+                state_ = ScriptResult::NotSimulated;
+                return true;
+            }
+            continue;
+        case What::End:
+            value_ = x;
+            state_ = ScriptResult::Finished;
+            return true;
+        default: left = 1u; continue;  // (gives up)
+        }
+        has[op.to] = made;
+    }
+    words[ScriptMemory::DrawCount] = drawn;
+    return false;
+}
+
+template <class Host>
 FV_SCRIPT_CALL void ScriptMachine<Host>::Execute() {
     std::uint32_t left = program_.longestEvent;
     std::uint32_t rounds = MostRounds;

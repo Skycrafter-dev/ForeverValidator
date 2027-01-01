@@ -274,17 +274,13 @@ private:
     // come to new ground together ask for so much that all of it took up to 0.8 s).
     void Answer() {
         answered = true;
-        std::vector<std::uint32_t> places;
-        while (pendingAt < pending.size() && places.size() < 4u * atOnce) { const std::uint32_t at = pending[pendingAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        pendingAt += Fill(pending.data() + pendingAt, static_cast<std::uint32_t>(pending.size() - pendingAt), 4u * atOnce);
         if (pendingAt == pending.size()) { pending.clear(); pendingAt = 0u; }
-        Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     // Two fillings, some 14 ms of the card.
     void Refill() {
-        std::vector<std::uint32_t> places;
-        while (restAt < rest.size() && places.size() < 2u * atOnce) { const std::uint32_t at = rest[restAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        restAt += Fill(rest.data() + restAt, static_cast<std::uint32_t>(rest.size() - restAt), 2u * atOnce);
         if (restAt == rest.size()) { rest.clear(); restAt = 0u; }
-        Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     void FillRun() {
         const std::vector<std::uint32_t> places = RunPlaces(0.0f, 0.0f);
@@ -321,12 +317,13 @@ private:
         return all;
     }
 
-    void Fill(const std::uint32_t *places, std::uint32_t count) {
+    // most: of so much load (a crowded block is as much as eight) no more places are begun. How many of them it has come to.
+    std::uint32_t Fill(const std::uint32_t *places, std::uint32_t count, std::uint32_t most = ~0u) {
         const auto began = std::chrono::steady_clock::now();
         std::vector<nearlist::FillWanted> now; std::vector<std::uint32_t> candidates, own, crowd;
-        std::uint32_t launched = 0u, load = 0u; bool enough = false;   // load: how many blocks that is, a crowded one for eight
+        std::uint32_t i = 0u, launched = 0u, load = 0u, all = 0u; bool enough = false;   // load: how many blocks that is, a crowded one for eight
         const auto launch = [&] { if (!now.empty()) { Launch(now, candidates, load); if (pause && ++launched % 4u == 0u) enough = pause(); } now.clear(); candidates.clear(); load = 0u; };
-        for (std::uint32_t i = 0u; i < count && !full && !enough; ++i) {
+        for (; i < count && all < most && !full && !enough; ++i) {
             const std::uint32_t at = places[i];
             if (at >= there.size() || there[at] || plan.Rim(at)) continue;
             own.clear(); plan.Candidates(at, own);
@@ -348,11 +345,12 @@ private:
             } else ++empty;
             there[at] = true;
             now.push_back({at, static_cast<std::uint32_t>(candidates.size()), its, number}); candidates.insert(candidates.end(), own.begin(), own.end());
-            load += crowded ? 8u : 1u;
+            load += crowded ? 8u : 1u; all += crowded ? 8u : 1u;
             if (load >= atOnce) launch();
         }
         launch();
         milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        return i;
     }
     // Launched, and not waited for: the card goes on meanwhile, and what the lists have used is known a little later. So there has to be room for what blocks seldom need ('Guess' for each of which nothing is known yet);
     // where the memory doesn't give that, the exact number is asked for and waited for. If blocks need more all the same, their cells say TooMany, until Fill() reads that and makes the table anew.
@@ -388,7 +386,7 @@ private:
         };
         if (Spare(false)) { fill(); return; }
         if (error == hipSuccess) Do(hipMemcpy(usedNow, used.Get(), sizeof usedNow, hipMemcpyDeviceToHost));
-        madeKnown = made - static_cast<std::uint32_t>(now.size()); ++waits;
+        madeKnown = made - static_cast<std::uint32_t>(std::count_if(now.begin(), now.end(), [](const nearlist::FillWanted &one) { return one.number != nearlist::EmptyBlock; })); ++waits;   // (an empty block has no number of its own)
         if (Over()) { again = true; return; }
         if (Spare(true)) { fill(); return; }
         const std::uint32_t before[2] = {usedNow[0], usedNow[1]};

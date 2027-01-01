@@ -213,7 +213,7 @@ __device__ inline void TurnMagnets(
 
 // ReplayVehicleSimulation::DrawFrame. Whether another car came.
 template<typename Candidate>
-__device__ inline bool Run(
+__device__ __noinline__ bool Run(
         const CudaPackedStaticConfigurationHeader *first,
         Candidate &candidate,
         std::uint32_t timeMs) {

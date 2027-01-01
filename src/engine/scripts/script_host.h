@@ -128,6 +128,18 @@ public:
         if (!library.Call(called, type)) CallRace(machine, called);
     }
 
+    // For a digest (script_digest.h).
+    FV_SCRIPT_HD std::uint32_t Wheels() { return race_.WheelCount(); }
+    FV_SCRIPT_HD std::uint32_t AnyReal(std::uint32_t low, std::uint32_t high) {
+        return math::BitsOf(ScriptLibrary<ScriptMachine<ScriptHost>>::AnyBetween(
+                memory_, math::FloatOf(low), math::FloatOf(high)));
+    }
+    FV_SCRIPT_HD bool ScaleCar(std::uint32_t x, std::uint32_t y,
+                               std::uint32_t z) {
+        return race_.Scale(geometry::Vector{math::FloatOf(x), math::FloatOf(y),
+                                            math::FloatOf(z)});
+    }
+
     // What a function gives that looks something up and changes nothing but the
     // place in the random numbers: scripts ask such things in every loop, and a
     // graphics card answers them without the call. None: it is to be called.

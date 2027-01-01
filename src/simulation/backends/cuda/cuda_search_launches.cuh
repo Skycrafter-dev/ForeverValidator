@@ -301,6 +301,8 @@ private:
 };
 
 std::string CudaFailure(const char *operation, cudaError_t error) {
+    // (a launch whose stack the driver finds no room for says this too)
+    if (error == cudaErrorMemoryAllocation) return std::string(kGpuMemoryShortfall) + "none was left for " + operation;
     return std::string(operation) + " failed: " +
             cudaGetErrorName(error) + " (" +
             cudaGetErrorString(error) + ")";

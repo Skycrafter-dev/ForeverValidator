@@ -1,4 +1,5 @@
 // Generated from src/simulation/backends/cuda/core/cuda_core_kernel.h by tools/hipify_backend.py. Do not edit.
+#include "hip/hip_runtime.h"
 // The core kernel of the search (hip_search_core.cu), as the runtime launches it: the same sources as the present search
 // kernel, compiled apart, so that all of the physics can be put into one straight kernel.
 #ifndef FOREVERVALIDATOR_SIMULATION_BACKENDS_HIP_CORE_HIP_CORE_KERNEL_H
@@ -24,6 +25,7 @@ const void *HipCoreCarsSearchKernel();   // any car, but nothing else of the wid
 const void *HipCoreClipsSearchKernel();   // race clips whose cars have room in the constants, but nothing else of the wide one
 const void *HipCoreScriptSearchKernel();   // the same for a map with scripts
 const void *HipCorePlainScriptSearchKernel();   // and without conditions and programs (RaceScriptPlan::looksClosely)
+const void *HipCorePlainScriptTableSearchKernel();   // the same with a map table
 // Its constants (CoreConstants), in the order of the launches.
 hipError_t SetHipCoreConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreTableConstants(const void *constants, std::size_t bytes);
@@ -42,6 +44,7 @@ hipError_t SetHipCoreCarsConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreClipsConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreScriptConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCorePlainScriptConstants(const void *constants, std::size_t bytes);
+hipError_t SetHipCorePlainScriptTableConstants(const void *constants, std::size_t bytes);
 
 }  // namespace forevervalidator::simulation
 

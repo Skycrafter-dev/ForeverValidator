@@ -184,7 +184,7 @@ __global__ void RefineSearchFinishTimesKernel(
         if (finishCheckpointStates != nullptr &&
             checkpointTick != FinishCheckpointInvalidTick &&
             targetTickIndex >= checkpointTick) {
-            state = finishCheckpointStates[slot];
+            cuda::race::CopyWhole(finishCheckpointStates[slot], static_cast<CudaCandidatePhysicsState &>(state));
             firstTickIndex = checkpointTick;
             atCheckpoint = true;
             const std::int64_t checkpointPublicTime =
@@ -273,7 +273,7 @@ __global__ void RefineSearchFinishTimesKernel(
         if constexpr (!Scripted && !SimulateStunts) {
             // (the tick with the finish has 24 tries to come: a launch does not begin it late)
             if (tickIndex != firstTickIndex && tickIndex <= lastPause && over()) {
-                finishCheckpointStates[slot] = state;
+                cuda::race::CopyWhole(static_cast<const CudaCandidatePhysicsState &>(state), finishCheckpointStates[slot]);
                 finishCheckpointTicks[slot] = tickIndex;
                 refinement.left = cuda::finish::Refinement::Attempt;
                 *running = 1u;

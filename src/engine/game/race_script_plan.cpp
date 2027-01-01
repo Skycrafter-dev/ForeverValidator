@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include "engine/scripts/script_digest_builder.h"
 #include "engine/scripts/script_memory.h"
 #include "engine/scripts/script_tuning.h"
 
@@ -583,7 +584,8 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     }
 
     // The race's memory: the scripts' variables, then the host's.
-    std::uint32_t words = plan.image.globalWords;
+    const std::uint32_t ownWords = plan.image.globalWords;
+    std::uint32_t words = ownWords;
     const auto reserveMemory = [&words](std::uint32_t count) {
         const std::uint32_t address =
                 ScriptMemory::Address(ScriptMemory::HeaderWords + words);
@@ -783,5 +785,17 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     plan.image.globalWords = words;
     plan.image.memoryWords = ScriptMemory::HeaderWords + words + HeapWords;
     plan.image.stackWords = StackWords;
+
+    std::vector<std::uint32_t> events;
+    if (plan.image.mainModule < plan.image.modules.size()) {
+        const ScriptModuleInfo &module =
+                plan.image.modules[plan.image.mainModule];
+        events.assign(std::begin(module.events), std::end(module.events));
+    }
+    for (const RaceGroupScripts &group : plan.groups) {
+        events.insert(events.end(), {group.condition, group.enter, group.inside,
+                                     group.leave});
+    }
+    DigestScripts(plan.image, events, facts.race, ownWords);
     return result;
 }

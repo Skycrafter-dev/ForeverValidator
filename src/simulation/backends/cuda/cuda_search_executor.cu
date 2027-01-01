@@ -404,6 +404,10 @@ struct CudaSearchExecutor::Impl {
 #else
     static constexpr bool TableLikely = false;
 #endif
+    // Crowded ground (CoreWay::Crowded): so much of the run, with more than so many triangles within so many metres. (Of 24 maps one has it, at nine places in ten; on all others there is none.)
+    static constexpr double CrowdedLeast = 0.25;
+    static constexpr std::uint32_t CrowdedTriangles = 512u;
+    static constexpr float CrowdedRound = 4.0f;
     // (for tests, which want the table from the first launch on)
     static bool AlwaysByTable() { static const bool always = std::getenv("FOREVERVALIDATOR_CORE_MAP_ALWAYS") != nullptr || std::getenv("FOREVERVALIDATOR_CORE_MAP_LEAST") != nullptr; return always; }
     void CoreSliceOver(std::uint32_t slot, bool whole, double milliseconds) {
@@ -539,6 +543,7 @@ struct CudaSearchExecutor::Impl {
         static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
         return measures;
     }
+    bool finishesApart = false;   // the core leaves the finishes' exact times to the refinement's kernel (its own kernel for them wants 2 KB more of stack)
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -643,14 +648,31 @@ struct CudaSearchExecutor::Impl {
         coreStack = coreKernelMetrics.localBytesPerThread;
         cardThreads = static_cast<std::uint64_t>(properties.multiProcessorCount) * properties.maxThreadsPerMultiProcessor;
         std::size_t unused = 0u, all = 0u;
-        if (cudaGetDevice(&coreDevice) == cudaSuccess && cudaMemGetInfo(&unused, &all) == cudaSuccess &&
-            !GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused)) return refuse("its stack leaves too little memory");
+        if (cudaGetDevice(&coreDevice) == cudaSuccess && cudaMemGetInfo(&unused, &all) == cudaSuccess) {
+            const auto leavesRoom = [&] { return GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused); };
+            finishesApart = coreFinishes && !leavesRoom();
+            if (finishesApart) {
+                coreFinishes = false;
+                if (!LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse("the kernel");
+                coreStack = coreKernelMetrics.localBytesPerThread;
+            }
+            if (!leavesRoom()) return refuse("its stack leaves too little memory");
+        }
 #endif
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes, and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Nor of cars whose size a script changes. Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && (!coreScripted || (corePlainScripts && packed.scripts.shapeCount == 0u)) && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        bool tabled = properties.major >= 8 && (!coreScripted || (corePlainScripts && packed.scripts.shapeCount == 0u)) && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
+#if !defined(__HIP_PLATFORM_AMD__)
+        // (its stack may be the larger one: then it is the one that is taken, or the table isn't used)
+        stackOfTable = tabled && coreTableMetrics.localBytesPerThread > coreStack;
+        if (stackOfTable) {
+            std::size_t left = 0u, whole = 0u;
+            stackOfTable = tabled = cudaMemGetInfo(&left, &whole) == cudaSuccess && GpuStacksLeaveRoom(coreTableMetrics.localBytesPerThread, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, left);
+            if (stackOfTable) coreStack = coreTableMetrics.localBytesPerThread;
+        }
+#endif
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, handling %u, %s forces, table %d\n", corePlainScripts ? "plain scripts, " : "", coreWide ? (coreJudged ? "wide judged" : "wide") : coreJudged ? "plain judged" : coreFinishes ? "plain finish" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), static_cast<unsigned>(packed.tuning.handlingModel), coreConstants->drive.covered != 0u ? "the core's own" : "the general way's", tabled ? 1 : 0);
 #endif
@@ -721,6 +743,10 @@ struct CudaSearchExecutor::Impl {
     // The table is made or taken over before a batch, when the session's own memory is all there: before the first slice is measured, whose launch it would lengthen otherwise.
     template <typename Cancelled>
     void MakeCoreMap(const Cancelled &cancelled) {
+        if (coreMapSource != nullptr && coreWay != nullptr && coreWay->IsNew()) {
+            const double share = nearlist::CrowdedShare(coreMapSource->made->scene.data(), coreMapSource->made->built, BaselinePath(), CrowdedTriangles, CrowdedRound);
+            if (share >= CrowdedLeast) coreWay->Crowded();
+        }
         if (coreMapSource != nullptr && coreMap.Get() == nullptr && (coreWay == nullptr || coreWay->WantsTable())) {
             const CoreMapSource *const source = coreMapSource.get();
             const auto began = std::chrono::steady_clock::now();
@@ -1150,6 +1176,15 @@ struct CudaSearchExecutor::Impl {
         return available > kept ? available - kept : 0u;
     }
 
+    // The present kernel alone: fewer of the GPU's blocks at once where the memory of all would take most of what may be taken. (Else a search that the
+    // core can't run has no memory at all where one with it runs: its scratch memory is the most of a session's.)
+    std::uint32_t aloneScratchShare = 1u;
+    void ShareScratchAlone() {
+        aloneScratchShare = 1u;
+        const std::size_t room = MemoryRoom() / 4u * 3u;
+        while (aloneScratchShare < 256u && std::uint64_t{ResidentBlocks() / aloneScratchShare} * SimulationBlockSize * LaneBytes(collisionShapeCount) > room) aloneScratchShare *= 2u;
+    }
+
     // The candidates of a batch that need scratch memory at once: a launch
     // has no more blocks than the GPU runs at once (CandidatePool).
     std::uint32_t ScratchLanes(std::uint32_t candidates) const {
@@ -1161,8 +1196,9 @@ struct CudaSearchExecutor::Impl {
         std::uint32_t most = ResidentBlocks();
 #if FOREVERVALIDATOR_SEARCH_CORE
         // (the core has no use for it, and leaves few ticks to the present kernel. It is by far the most of a session's memory: 1.6 GB on a RTX 5060)
-        if (usesCore) most = std::max(1u, most / coreScratchShare);
+        if (usesCore) most = std::max(1u, most / coreScratchShare); else
 #endif
+        most = std::max(1u, most / aloneScratchShare);
         return static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(blocks, most) *
                 SimulationBlockSize);
@@ -1181,9 +1217,15 @@ struct CudaSearchExecutor::Impl {
         static std::array<std::atomic<std::uint64_t>, 64u> taken{};
         return taken[static_cast<std::size_t>(device) % taken.size()];
     }
+    void KeepStackTaken(std::uint64_t frame) const {
+        std::atomic<std::uint64_t> &taken = StackTaken(coreDevice);
+        std::uint64_t before = taken.load();
+        while (before < frame && !taken.compare_exchange_weak(before, frame)) {}
+    }
     std::uint64_t coreStack = 0u, cardThreads = 0u;
+    bool stackOfTable = false;   // (coreStack is the one of CoreTableKernel)
     int coreDevice = 0;
-    // The core's stack is larger than that of the kernel that drives the baseline: it is taken before that, by a launch without cars, so that
+    // The core's stack is taken before the baseline is driven (by the present kernel, whose own is taken then), by a launch without cars, so that
     // the first batch is sized by what is left. Where the card has no room for it the session goes on without the core. (False: nor for that.)
     bool TakeCoreStack() {
         if (!usesCore || coreStack <= StackTaken(coreDevice).load()) return true;
@@ -1193,16 +1235,17 @@ struct CudaSearchExecutor::Impl {
         cudaError_t error = cudaMemset(coreCold.Get(), 0, 8u * sizeof(std::uint32_t));
         a.goesOn = coreCold.Get(); a.cold = a.goesOn + 1u; a.turns = a.goesOn + 2u; a.running = a.goesOn + 4u;
         std::tuple<CoreArguments> arguments(a);
-        if (error == cudaSuccess) error = LaunchRuntimeKernelImpl(CoreKernel(), 1u, coreStep * CoreBlockSize, arguments, std::index_sequence_for<CoreArguments>{}, CoreSharedBytes(coreStep));
+        if (error == cudaSuccess) error = LaunchRuntimeKernelImpl(stackOfTable ? CoreTableKernel() : CoreKernel(), 1u, (stackOfTable ? 1u : coreStep) * CoreBlockSize, arguments, std::index_sequence_for<CoreArguments>{}, stackOfTable ? 0u : CoreSharedBytes(coreStep));
         if (error == cudaSuccess) error = cudaDeviceSynchronize();
         if (error == cudaSuccess) {
-            StackTaken(coreDevice) = coreStack;
+            KeepStackTaken(coreStack);
             return true;
         }
         static_cast<void>(cudaGetLastError());
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: its stack (%s)\n", cudaGetErrorString(error));
         usesCore = false;
         coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreSizes.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+        ShareScratchAlone();
         return ScratchLanes(configuration.maximumBatchSize) == scratchLanes || ResizeBatchCapacity(configuration.maximumBatchSize, nullptr, true);
     }
 #endif
@@ -1286,8 +1329,8 @@ struct CudaSearchExecutor::Impl {
 
     const void *SelectedSimulationKernel() const {
         // (scripts: the generic one, whatever the car)
-        const bool water = handlingSpecialization == CudaHandlingSpecialization::GearedDriveWater;
-        return Scripted() && !water ? CudaScriptSearchKernel(SimulatesStunts(), eightOrderedEllipsoids) : CudaSearchSimulationKernel(SimulatesStunts(), water, eightOrderedEllipsoids);
+        const bool geared = handlingSpecialization == CudaHandlingSpecialization::GearedDriveWater;
+        return Scripted() && !geared ? CudaScriptSearchKernel(SimulatesStunts(), eightOrderedEllipsoids) : CudaSearchSimulationKernel(SimulatesStunts(), geared, eightOrderedEllipsoids);
     }
 
     bool LoadSimulationKernelMetrics(
@@ -2321,7 +2364,7 @@ struct CudaSearchExecutor::Impl {
         a.candidateBestSamples = candidateBestSamples.Get();
         a.finishCheckpointTicks = finishCheckpointTicks.Get();
         a.finishCheckpointStates = finishCheckpointStates.Get();
-        a.finishRefinements = MeasuresFinishes() ? finishRefinements.Get() : nullptr;
+        a.finishRefinements = MeasuresFinishes() && !finishesApart ? finishRefinements.Get() : nullptr;
         a.finishBests = finishBests.Get();
         a.baselineInputs = baselineInputs.Get();
         a.candidateEvents = candidateEvents.Get();
@@ -2343,7 +2386,7 @@ struct CudaSearchExecutor::Impl {
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
 #if FOREVERVALIDATOR_CORE_MAP
         // (the launch after one that asked for many blocks goes by the lists: so many cars wait for them)
-        const bool byTable = a.map.bricks != nullptr && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
+        const bool byTable = a.map.bricks != nullptr && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least() || (coreWay != nullptr && coreWay->LastByTable()));
 #else
         const bool byTable = false;
 #endif
@@ -4225,12 +4268,10 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         impl->askedBatchSize = preparedConfiguration.maximumBatchSize;
         impl->simulationTimeScale = simulationTimeScale;
         impl->captureTimeScale = captureTimeScale;
-        // A kernel of its own only where it pays: the geared drive with
-        // water is a third faster than the generic kernel on full GPUs; dry,
-        // it is within 1% of it.
+        // (Stadium's cars: with water this kernel is a third faster than the
+        // generic one on full GPUs; dry, it is within 1% of it.)
         impl->handlingSpecialization =
-                gearedDrive && packedConfiguration.water.present &&
-                                !configuration.scripts.has_value()
+                gearedDrive && !configuration.scripts.has_value()
                 ? CudaHandlingSpecialization::GearedDriveWater
                 : CudaHandlingSpecialization::Generic;
         impl->eightOrderedEllipsoids = eightOrderedEllipsoids;
@@ -4505,6 +4546,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             }
         }
 #endif
+        impl->ShareScratchAlone();
         impl->scratchLanes =
                 impl->ScratchLanes(preparedConfiguration.maximumBatchSize);
         const std::size_t lanes = impl->scratchLanes;
@@ -4930,6 +4972,9 @@ CudaSearchBatchExecution CudaSearchExecutor::EvaluateBaseline(
 #endif
     CudaSearchBatchExecution result =
             impl_->ExecuteFilled(0u, 1u, true, cancellationRequested, 1u);
+#if FOREVERVALIDATOR_SEARCH_CORE && !defined(__HIP_PLATFORM_AMD__)
+    if (result.status == CudaSearchStatus::Success) impl_->KeepStackTaken(impl_->simulationKernelMetrics.localBytesPerThread);
+#endif
     result.hostToDeviceBytes += impl_->initialUploadBytes;
     return result;
 }

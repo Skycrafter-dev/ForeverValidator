@@ -249,9 +249,16 @@ struct HipSearchScriptedObjective {
 // middle of it. Not of one that is large or far out: they round too much there.
 struct HipSearchRoughTrigger {
     float place[3]{};
-    std::uint32_t isRough = 0u;   // else the rest means nothing
+    std::uint32_t isRough = 0u;   // else the rest means nothing (but slot). RoughAndClosed: a shape of a car that is outside its box has a distance to it, as one of its triangles looks there (LooksOutwards)
     float lower[3]{};
     float upper[3]{};
+    std::int32_t slot = 0;        // distanceTriggers' first
+    static constexpr std::uint32_t RoughAndClosed = 2u;
+};
+
+// A collision shape of the race's own car, of the size it has without a script, in small numbers: of a wheel only the radii count.
+struct HipSearchRoughShape {
+    float center[3]{}, axes[3][3]{}, radii[3]{}, longest = 0.0f;
 };
 
 // What moves a trigger of the Distance targets and conditions
@@ -353,6 +360,9 @@ struct HipSearchEvaluatorConfiguration {
     std::uint32_t temporalReads[experimental::kMaximumTemporalPredicates]{};
     // By HipRaceClipState::car, from 1.
     HipSearchOtherCar otherCars[MaximumRaceCars - 1u]{};
+    // distanceShapes in small numbers (their conversions take a card longer than the rest of it), and how far those on the body reach from its place.
+    HipSearchRoughShape distanceRoughShapes[HipSearchMaximumDistanceShapes]{};
+    float distanceBodyReach = 0.0f;
     // The values the programs read as the previous tick left them (the
     // Previous instructions'): read before each tick's step
     // (ReadPreviousValues).

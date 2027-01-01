@@ -52,6 +52,10 @@
 #include "simulation/backends/vulkan/vulkan_scene_storage.h"
 #include "simulation/backends/vulkan/vulkan_search_executor.h"
 #include "simulation/backends/vulkan/vulkan_timeline_executor.h"
+// (the GPU backend's single steps, one by one against the CPU's: for the tests alone, which compile their kernels; CMakeLists.txt)
+#if !defined(FOREVERVALIDATOR_GPU_CERTIFICATION)
+#define FOREVERVALIDATOR_GPU_CERTIFICATION 0
+#endif
 #if FOREVERVALIDATOR_HAS_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -3028,7 +3032,7 @@ ReplayCudaVehiclePrefixDifferential
 ReplaySimulationSession::RunCudaVehiclePrefixDifferentialForTesting(
         float dt) {
     ReplayCudaVehiclePrefixDifferential result;
-#if !FOREVERVALIDATOR_HAS_CUDA
+#if !FOREVERVALIDATOR_GPU_CERTIFICATION
     (void)dt;
     result.diagnostic =
             "CUDA support is not compiled into this build";
@@ -3178,7 +3182,7 @@ ReplayCudaVehiclePrefixDifferential
 ReplaySimulationSession::RunCudaVehicleForceDifferentialForTesting(
         float dt) {
     ReplayCudaVehiclePrefixDifferential result;
-#if !FOREVERVALIDATOR_HAS_CUDA
+#if !FOREVERVALIDATOR_GPU_CERTIFICATION
     (void)dt;
     result.diagnostic =
             "CUDA support is not compiled into this build";
@@ -3303,7 +3307,7 @@ ReplaySimulationSession::RunCudaVehicleForceDifferentialForTesting(
 ReplayCudaVehiclePrefixDifferential
 ReplaySimulationSession::RunCudaCollisionDifferentialForTesting(void) {
     ReplayCudaVehiclePrefixDifferential result;
-#if !FOREVERVALIDATOR_HAS_CUDA
+#if !FOREVERVALIDATOR_GPU_CERTIFICATION
     result.diagnostic =
             "CUDA support is not compiled into this build";
     return result;
@@ -3747,7 +3751,7 @@ ReplaySimulationSession::RunCudaCollisionDifferentialForTesting(void) {
 ReplayCudaVehiclePrefixDifferential
 ReplaySimulationSession::RunCudaPhysicsStepDifferentialForTesting(void) {
     ReplayCudaVehiclePrefixDifferential result;
-#if !FOREVERVALIDATOR_HAS_CUDA
+#if !FOREVERVALIDATOR_GPU_CERTIFICATION
     result.diagnostic =
             "CUDA support is not compiled into this build";
     return result;
@@ -3937,7 +3941,7 @@ ReplayCudaVehiclePrefixDifferential
 ReplaySimulationSession::
 RunCudaCollisionSubstepDifferentialForTesting(float dt) {
     ReplayCudaVehiclePrefixDifferential result;
-#if !FOREVERVALIDATOR_HAS_CUDA
+#if !FOREVERVALIDATOR_GPU_CERTIFICATION
     static_cast<void>(dt);
     result.diagnostic =
             "CUDA support is not compiled into this build";
@@ -4044,7 +4048,7 @@ ReplayCudaVehiclePrefixDifferential
 ReplaySimulationSession::RunCudaPreCollisionDifferentialForTesting(
         float dt) {
     ReplayCudaVehiclePrefixDifferential result;
-#if !FOREVERVALIDATOR_HAS_CUDA
+#if !FOREVERVALIDATOR_GPU_CERTIFICATION
     static_cast<void>(dt);
     result.diagnostic =
             "CUDA support is not compiled into this build";
@@ -4556,7 +4560,7 @@ bool ReplaySimulationSession::StageCollisionSubstepForTesting(
 }
 
 bool ReplaySimulationSession::StageCudaPreCollisionForTesting(float dt) {
-#if !FOREVERVALIDATOR_HAS_CUDA
+#if !FOREVERVALIDATOR_GPU_CERTIFICATION
     (void)dt;
     return false;
 #else

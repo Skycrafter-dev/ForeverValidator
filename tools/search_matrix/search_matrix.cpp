@@ -14,6 +14,7 @@
 //   -b N,...        attempts per batch (default 256,16384,max: 256 is what ForeverTAS starts with; max: the largest that fits, from 131072 down)
 //   -n N            measured batches (default: 65536 attempts' worth, 3 to 12)
 //   -s SECONDS      no further batch of a row once its batches took this long (default 2; more than 2: as many batches as that takes)
+//   -w SECONDS      batches that don't count before those: until the GPU engine has chosen its way to the contacts (the map table or the lists, FOREVERVALIDATOR_CORE_SAYS=1), for so long at the most ("warm_seconds")
 //   -t N            CPU threads (default: all)
 //   -e N            every attempt: attempts 1..N one by one, each in a session without an incumbent, so none is cut
 //                   short or hidden by a better one; prints a hash of each (instead of the speed)
@@ -707,7 +708,7 @@ struct Options {
     std::vector<std::string> only, without;
     std::vector<std::uint32_t> batches{256u, 16384u, 0u};   // 0: the largest that fits
     std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), each = 0u;
-    double seconds = 2.0, launchMs = 30.0, mostMs = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
+    double seconds = 2.0, launchMs = 30.0, mostMs = 0.0, warmSeconds = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
     std::string after, samples;
     bool asksCard = false;
 };
@@ -735,7 +736,7 @@ void HashBatch(Fnv &f, const Batch &b) {
 bool IsMemory(const PhysicsSandboxError &e) { return e.code == PhysicsSandboxErrorCode::AllocationFailed; }
 
 struct Measured {
-    double seconds = 0.0, cpuSeconds = 0.0, createMs = 0.0, baselineMs = 0.0, firstMs = 0.0, setupSeconds = 0.0;
+    double seconds = 0.0, cpuSeconds = 0.0, createMs = 0.0, baselineMs = 0.0, firstMs = 0.0, setupSeconds = 0.0, warmSeconds = 0.0;
     std::uint64_t attempts = 0u, ticks = 0u, launches = 0u, resident = 0u;
     std::uint32_t batches = 0u, regs = 0u, promotions = 0u, reruns = 0u;
     std::uint64_t local = 0u, improvements = 0u;
@@ -910,7 +911,10 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
         const double took = Seconds(from, Clock::now());
         const std::string now = said.New();
         m.way = made_way + now;
-        if (i == 0u) { m.firstMs = took * 1e3; if (took < o.seconds) continue; }   // (a long one is the measurement too)
+        const bool settled = now.find("the way to the contacts: trying") == std::string::npos && now.find("the way to the contacts: lists, at the last decision the table was 0.00") == std::string::npos;
+        if (i == 0u) m.firstMs = took * 1e3;
+        if (m.attempts == 0u && o.warmSeconds > 0.0 && !settled && m.warmSeconds < o.warmSeconds) { m.warmSeconds += took; continue; }
+        if (i == 0u && (o.warmSeconds > 0.0 || took < o.seconds)) { m.warmSeconds += took; continue; }   // (a long one is the measurement too)
         m.seconds += took;
         m.cpuSeconds += CpuSeconds() - cpuFrom;
         m.setupSeconds += Seconds(batchEnd, Clock::now());
@@ -1116,7 +1120,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                     .Text("ticks_from", m.driven != 0u ? "engine" : "window")
                     .Number("ticks_per_attempt", ticks / double(m.attempts))
                     .Number("launches", double(m.launches)).Number("longest_launch_ms", m.longestMs).Text("longest_launch", m.longest).Number("resident_bytes", double(m.resident)).Number("card_free_mib", m.cardFreeMiB)
-                    .Text("path", path).Number("create_ms", m.createMs).Number("baseline_ms", m.baselineMs).Number("first_batch_ms", m.firstMs)
+                    .Text("path", path).Number("create_ms", m.createMs).Number("baseline_ms", m.baselineMs).Number("first_batch_ms", m.firstMs).Number("warm_seconds", m.warmSeconds)
                     .Number("kernel_ms", m.kernelMs).Number("simulation_ms", m.simulationMs).Number("mutation_ms", m.mutationMs)
                     .Number("refine_ms", m.refineMs).Number("winner_ms", m.winnerMs)
                     .Number("improvements", double(m.improvements)).Number("promotions", m.promotions).Number("promotion_seconds", m.setupSeconds)
@@ -1185,6 +1189,7 @@ int main(int argc, char **argv) {
                 for (const std::string &b : Split(v)) o.batches.push_back(b == "max" ? 0u : std::uint32_t(std::max(1, std::atoi(b.c_str()))));
             } else if (a[1] == 'n') o.measured = std::uint32_t(std::atoi(v.c_str()));
             else if (a[1] == 's') o.seconds = std::atof(v.c_str());
+            else if (a[1] == 'w') o.warmSeconds = std::atof(v.c_str());
             else if (a[1] == 't') o.threads = std::uint32_t(std::max(1, std::atoi(v.c_str())));
             else if (a[1] == 'e') o.each = std::uint32_t(std::atoi(v.c_str()));
             else if (a[1] == 'l') o.launchMs = std::atof(v.c_str());
