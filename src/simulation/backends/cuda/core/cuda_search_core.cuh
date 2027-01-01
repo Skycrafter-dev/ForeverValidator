@@ -260,9 +260,6 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
 #define CORE_HOT(offset, member) if constexpr (CoreQuad<(8u + offset) / 16u>::Full) put(s.member, offset); else store(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     } else {
-#if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
-        CoreFill(&s, sizeof s);
-#endif
         CoreLoads quads;
         LoadCoreQuads<0u>(its, rest, s, quads);
     }
@@ -940,10 +937,13 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #if defined(CORE_SAYS_SAMPLES)   // (a lane that gets no car in this turn has nothing there: whoever reads it all the same shall be seen)
     CoreFill(&state, sizeof state);
 #endif
-    SearchStateStorage<CudaCandidatePhysicsState> judgedStorage;
-    CudaCandidatePhysicsState &judged = CoreScripted ? state : judgedStorage.value;   // (scripts change the car's race too)
+    // What its target and its rules are judged by. Those that read all of a car have a copy of it, so that the state stays in registers (scripts change the car's
+    // race too: none with them); the others read its place and its race: the state itself, as the copy would be 4 KB of each thread's stack.
+    constexpr bool JudgedApart = CoreJudges && !CoreScripted;
+    SearchStateStorage<std::conditional_t<JudgedApart, CudaCandidatePhysicsState, NoSearchStateStorage>> judgedStorage;
+    CudaCandidatePhysicsState &judged = JudgedApart ? reinterpret_cast<CudaCandidatePhysicsState &>(judgedStorage) : state;
 #if defined(CORE_SAYS_SAMPLES)
-    if (!CoreScripted) CoreFill(&judged, sizeof judged);
+    if (JudgedApart) CoreFill(&judged, sizeof judged);
 #endif
     std::uint32_t *const its = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane), *const words = its + 2u;
     SearchStateStorage<CandidateInputCursor> cursorStorage;
@@ -1250,7 +1250,13 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         const bool partial = !CoreWide && (flags & CorePartial) != 0u;
         const std::uint32_t *const rest = partial ? a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords : its;
         const std::uint32_t *const race = (flags & CoreOwnRace) != 0u ? its : rest;
-        MoveCoreState<false>(its, state, rest);
+        const auto moveState = [&]() {
+#if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
+            if (JudgedApart || CoreScripted || kind != CudaSearchEvaluatorKind::Distance) CoreFill(&state, sizeof state);
+#endif
+            MoveCoreState<false>(its, state, rest);
+        };
+        if (JudgedApart || CoreScripted) moveState();
         if constexpr (CoreStunts) if (a.stunts) stunts.Load(reinterpret_cast<CudaStuntState *>(its + CoreStuntsAt), reinterpret_cast<CudaStuntState *>(its + CoreStuntsNow));
         if constexpr (CoreStunts && !CoreRich) {   // (of the tick at hand alone, and only stunts ask: the plain core's cars do not have them)
             state.vehicle.contacts.bodyContactCount = state.vehicle.contacts.wheelContactCount = 0u;
@@ -1265,7 +1271,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             // five times as much, would push out of the caches what the warp's cars drive with. Values of the tick before that do not stay with the car: all of it)
             constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u, After = Race + sizeof judged.race / 4u;
 #if defined(CORE_SAYS_SAMPLES)
-            CoreFill(&judged, sizeof judged);
+            CoreFill(&judged, sizeof judged);   // (the state itself: its own members come below)
 #endif
             auto *const to = reinterpret_cast<std::uint32_t *>(&judged);
             if (judgesAll && !previousStay) {
@@ -1285,6 +1291,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 if (judgesAll) CopyJudged(state, judged, reads);
             }
         }
+        if (!JudgedApart && !CoreScripted) moveState();   // (what is the car's own over what the rest of the record says)
         if constexpr (CoreJudges) if (shortPast) MoveShortHistory<false>(reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot)), pastHere, pastValues); else if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
         car.hasNextEvent = (flags & 1u) != 0u;

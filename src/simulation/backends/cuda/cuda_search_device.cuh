@@ -1868,7 +1868,8 @@ __device__ inline double NearestTrigger(
 
 // At the tick's end: the car's shapes car-local. Far from a trigger its box
 // stands in.
-__device__ inline double CarDistance(
+template <typename = void>
+__device__ __noinline__ double CarDistance(
         const CudaSearchEvaluatorConfiguration &evaluator,
         const CudaCheckpointSlots &passed,
         const GmVec3 &position,
@@ -3231,28 +3232,27 @@ template <typename State, bool SimulateStunts>
 __device__ void LoadSearchState(
         State &state,
         const CudaCandidateState *branchState) {
-    static_cast<CudaCandidatePhysicsState &>(state) =
-            static_cast<const CudaCandidatePhysicsState &>(*branchState);
+    cuda::race::CopyWhole(static_cast<const CudaCandidatePhysicsState &>(*branchState), static_cast<CudaCandidatePhysicsState &>(state));
     if constexpr (SimulateStunts) {
-        state.stunts = branchState->stunts;
+        cuda::race::CopyWhole(branchState->stunts, state.stunts);
         state.stuntEvents = {branchState->stuntEvents.count};
     }
 }
 
 // Between the winner's state while it is driven and the captured one, which
 // has the stunt events from the start.
-__device__ CudaCaptureState LoadCaptureState(CudaCandidateState &captured) {
-    return CudaCaptureState{
-            static_cast<const CudaCandidatePhysicsState &>(captured),
-            captured.vehiclePassthrough, captured.stunts,
-            {captured.stuntEvents.count, captured.stuntEvents.values}};
+__device__ void LoadCaptureState(CudaCandidateState &captured, CudaCaptureState &state) {
+    cuda::race::CopyWhole(static_cast<const CudaCandidatePhysicsState &>(captured), static_cast<CudaCandidatePhysicsState &>(state));
+    cuda::race::CopyWhole(captured.vehiclePassthrough, state.vehiclePassthrough);
+    cuda::race::CopyWhole(captured.stunts, state.stunts);
+    state.stuntEvents = {captured.stuntEvents.count, captured.stuntEvents.values};
 }
 
 __device__ void StoreCaptureState(
         const CudaCaptureState &state, CudaCandidateState &captured) {
-    static_cast<CudaCandidatePhysicsState &>(captured) = state;
-    captured.vehiclePassthrough = state.vehiclePassthrough;
-    captured.stunts = state.stunts;
+    cuda::race::CopyWhole(static_cast<const CudaCandidatePhysicsState &>(state), static_cast<CudaCandidatePhysicsState &>(captured));
+    cuda::race::CopyWhole(state.vehiclePassthrough, captured.vehiclePassthrough);
+    cuda::race::CopyWhole(state.stunts, captured.stunts);
     captured.stuntEvents.count = state.stuntEvents.count;
 }
 

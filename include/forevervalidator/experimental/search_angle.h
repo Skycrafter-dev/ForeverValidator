@@ -21,11 +21,16 @@
 #endif
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #define FV_SEARCH_ANGLE_ON_DEVICE 1
-#define FV_SEARCH_ANGLE_TABLE constexpr
 #define FV_SEARCH_ANGLE_RARE FV_SEARCH_ANGLE_HD
+// (one of it for a kernel: put in place eight times, it was 2 KB of each thread's stack and as much code)
+#if defined(__CUDACC__)
+#define FV_SEARCH_ANGLE_ONCE __host__ __device__ __noinline__ inline
+#else
+#define FV_SEARCH_ANGLE_ONCE FV_SEARCH_ANGLE_HD
+#endif
 #else
 #define FV_SEARCH_ANGLE_ON_DEVICE 0
-#define FV_SEARCH_ANGLE_TABLE static constexpr
+#define FV_SEARCH_ANGLE_ONCE FV_SEARCH_ANGLE_HD
 #if defined(__GNUC__) || defined(__clang__)
 #define FV_SEARCH_ANGLE_RARE FV_SEARCH_ANGLE_HD __attribute__((noinline, cold))
 #else
@@ -112,10 +117,10 @@ FV_SEARCH_ANGLE_RARE double SumInPairs(Pair base, double sign, Pair t) {
 // The angle, 0 to pi, of a point next to an axis: along >= up > 0, neither
 // tiny against the other nor near a binary64's limits. fromUp: the axis is the
 // vertical one. toLeft: the point is on the side of negative x.
-FV_SEARCH_ANGLE_HD double AngleOf(Pair up, Pair along, bool fromUp, bool toLeft) {
+FV_SEARCH_ANGLE_ONCE double AngleOf(Pair up, Pair along, bool fromUp, bool toLeft) {
     FV_SEARCH_ANGLE_AS_WRITTEN
     // The arctangents of 0, 1/16 to 1.
-    FV_SEARCH_ANGLE_TABLE Pair arctangents[17] = {
+    static constexpr Pair arctangents[17] = {
             {0x0.0p+0, 0x0.0p+0},
             {0x1.ff55bb72cfdeap-5, -0x1.c934d86d23f1dp-60},
             {0x1.fd5ba9aac2f6ep-4, -0x1.cd37686760c17p-59},
@@ -224,7 +229,7 @@ FV_SEARCH_ANGLE_HD double SearchAsin(double sine) {
 
 #undef FV_SEARCH_ANGLE_HD
 #undef FV_SEARCH_ANGLE_ON_DEVICE
-#undef FV_SEARCH_ANGLE_TABLE
+#undef FV_SEARCH_ANGLE_ONCE
 #undef FV_SEARCH_ANGLE_RARE
 #undef FV_SEARCH_ANGLE_AS_WRITTEN
 

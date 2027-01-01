@@ -333,7 +333,7 @@ __global__ __launch_bounds__(
                 (Scripted || tickIndex % FinishCheckpointInterval == 0u ||
                  (ran == 0u && (!resumed || coldUntil != UINT32_MAX))) &&
                 !state.race.progress.raceCompleted) {
-                finishCheckpointStates[slot] = state;
+                cuda::race::CopyWhole(static_cast<const CudaCandidatePhysicsState &>(state), finishCheckpointStates[slot]);
                 finishCheckpointTicks[slot] = tickIndex;
                 if constexpr (Scripted) scripts.Keep();
             }

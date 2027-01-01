@@ -1209,10 +1209,15 @@ struct CudaSearchExecutor::Impl {
         static std::array<std::atomic<std::uint64_t>, 64u> taken{};
         return taken[static_cast<std::size_t>(device) % taken.size()];
     }
+    void KeepStackTaken(std::uint64_t frame) const {
+        std::atomic<std::uint64_t> &taken = StackTaken(coreDevice);
+        std::uint64_t before = taken.load();
+        while (before < frame && !taken.compare_exchange_weak(before, frame)) {}
+    }
     std::uint64_t coreStack = 0u, cardThreads = 0u;
     bool stackOfTable = false;   // (coreStack is the one of CoreTableKernel)
     int coreDevice = 0;
-    // The core's stack is larger than that of the kernel that drives the baseline: it is taken before that, by a launch without cars, so that
+    // The core's stack is taken before the baseline is driven (by the present kernel, whose own is taken then), by a launch without cars, so that
     // the first batch is sized by what is left. Where the card has no room for it the session goes on without the core. (False: nor for that.)
     bool TakeCoreStack() {
         if (!usesCore || coreStack <= StackTaken(coreDevice).load()) return true;
@@ -1225,7 +1230,7 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) error = LaunchRuntimeKernelImpl(stackOfTable ? CoreTableKernel() : CoreKernel(), 1u, (stackOfTable ? 1u : coreStep) * CoreBlockSize, arguments, std::index_sequence_for<CoreArguments>{}, stackOfTable ? 0u : CoreSharedBytes(coreStep));
         if (error == cudaSuccess) error = cudaDeviceSynchronize();
         if (error == cudaSuccess) {
-            StackTaken(coreDevice) = coreStack;
+            KeepStackTaken(coreStack);
             return true;
         }
         static_cast<void>(cudaGetLastError());
@@ -4961,6 +4966,9 @@ CudaSearchBatchExecution CudaSearchExecutor::EvaluateBaseline(
 #endif
     CudaSearchBatchExecution result =
             impl_->ExecuteFilled(0u, 1u, true, cancellationRequested, 1u);
+#if FOREVERVALIDATOR_SEARCH_CORE && !defined(__HIP_PLATFORM_AMD__)
+    if (result.status == CudaSearchStatus::Success) impl_->KeepStackTaken(impl_->simulationKernelMetrics.localBytesPerThread);
+#endif
     result.hostToDeviceBytes += impl_->initialUploadBytes;
     return result;
 }
