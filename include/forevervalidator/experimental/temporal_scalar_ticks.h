@@ -39,7 +39,8 @@ struct TemporalScalarHistory {
     FV_SCALAR_TICKS_INLINE void Clear() {
         last_ = 0;
         for (std::uint32_t c = 0; c < kTemporalScalarChannels; ++c) known_[c] = 0u;
-        period_ = head_ = active_ = unused_ = 0u;
+        period_ = head_ = active_ = 0u;
+        largest_[0] = largest_[1] = 0u;
     }
 
     FV_SCALAR_TICKS_INLINE void Begin(std::int64_t ms, std::uint32_t tickMs, std::uint32_t channels) {
@@ -56,6 +57,7 @@ struct TemporalScalarHistory {
             // Newly re-enabled channels cannot recover stale bits from before deactivation.
             known_[c] = next && c < previouslyActive ? known_[c] & mask : 0u;
         }
+        for (auto &entry : largest_) if (!next || (entry & 31u) == head_) entry = 0u;
         last_ = ms;
         period_ = tickMs;
     }
@@ -65,6 +67,11 @@ struct TemporalScalarHistory {
     FV_SCALAR_TICKS_INLINE void Record(std::uint32_t channel, bool available, double finiteValue) {
         if (channel >= active_) return;
         const auto bit = std::uint32_t{1} << head_;
+        auto &entry = largest_[channel & 1u];
+        if (Largest(entry, channel)) {
+            if ((entry & 31u) == head_) entry = 0u;   // (this tick's value goes)
+            else if (available && Finite(finiteValue) && Above(finiteValue, values_[channel][entry & 31u])) entry = static_cast<std::uint16_t>((entry & ~31u) | head_);
+        }
         if (available && Finite(finiteValue)) {
             values_[channel][head_] = finiteValue;
             known_[channel] |= bit;
@@ -86,18 +93,22 @@ struct TemporalScalarHistory {
         double total = 0.0;
         for (auto remaining = count; remaining != 0u; --remaining) {
             total += values_[channel][Index(remaining - 1u)];
-            if (!Finite(total)) return {}; // finite inputs may still overflow their sum
         }
+        if (!Finite(total)) return {}; // finite inputs may still overflow their sum (and what overflowed stays so)
         return {true, total};
     }
 
     FV_SCALAR_TICKS_INLINE TemporalScalarResult Maximum(std::uint32_t channel, std::uint32_t count) const {
         if (count == 0u || count > kTemporalScalarSamples || channel >= active_ || !AllKnown(channel, count)) return {};
-        double largest = values_[channel][Index(count - 1u)];
+        auto &entry = largest_[channel & 1u];
+        if (Largest(entry, channel) && (entry >> 5u & 31u) >= count - 1u && ((head_ - entry) & 31u) < count) return {true, values_[channel][entry & 31u]};
+        std::uint32_t at = Index(count - 1u);
+        double largest = values_[channel][at];
         for (auto remaining = count - 1u; remaining != 0u; --remaining) {
             const double sample = values_[channel][Index(remaining - 1u)];
-            if (Above(sample, largest)) largest = sample;
+            if (Above(sample, largest)) { largest = sample; at = Index(remaining - 1u); }
         }
+        entry = static_cast<std::uint16_t>(0x8000u | channel << 10u | (count - 1u) << 5u | at);
         return {true, largest}; // all-negative windows keep their largest negative value
     }
 
@@ -117,6 +128,9 @@ private:
         if (((x | y) & ~sign) == 0u) return false; // 0 and -0
         return (x & sign) != 0u ? (y & sign) != 0u && x < y : (y & sign) != 0u || x > y;
     }
+    FV_SCALAR_TICKS_INLINE static bool Largest(std::uint32_t entry, std::uint32_t channel) {
+        return entry >> 10u == (32u | channel);
+    }
     // Whether the last count ticks (1 to 32) all have a value.
     FV_SCALAR_TICKS_INLINE bool AllKnown(std::uint32_t channel, std::uint32_t count) const {
         const std::uint32_t known = known_[channel];
@@ -134,7 +148,10 @@ private:
     std::uint32_t period_ = 0u;
     std::uint32_t head_ = 0u;
     std::uint32_t active_ = 0u;
-    std::uint32_t unused_ = 0u;
+    // Where Maximum found the largest value, for the next ticks' (reading up to 32 values again on every tick costs a graphics card more than the rest of
+    // the program): 0 or 0x8000 | channel << 10 | (ticks looked at - 1) << 5 | its place. It is the oldest one of its size; Record moves it to a larger
+    // one, Begin forgets it when its place is taken. Channels share the two by their lowest bit: who finds the other's looks at the values.
+    mutable std::uint16_t largest_[2]{};
     double values_[kTemporalScalarChannels][kTemporalScalarSamples]{};
 };
 
