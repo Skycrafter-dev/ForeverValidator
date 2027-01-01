@@ -1302,8 +1302,10 @@ __device__ bool ApplySparseModifier(
                 std::int64_t start;
                 std::int64_t end;
                 DrawSteeringInsertionHold(modifier, tickDurationMs, random, &start, &end);
-                const std::int32_t previous =
-                        candidate->InsertionBatchChannelStateAt(
+                // (the steering before it is asked only where it is added to: that goes through all operations so far)
+                const std::int32_t previous = (modifier.optionFlags & 1u) == 0u
+                        ? 0
+                        : candidate->InsertionBatchChannelStateAt(
                                 operationTimes,
                                 0u, index, 4u, 2u, start,
                                 initialControls.steerValue);
