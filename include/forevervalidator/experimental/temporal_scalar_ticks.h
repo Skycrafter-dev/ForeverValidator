@@ -4,6 +4,7 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define FV_SCALAR_TICKS_INLINE __host__ __device__ inline
@@ -80,33 +81,49 @@ struct TemporalScalarHistory {
     }
 
     FV_SCALAR_TICKS_INLINE TemporalScalarResult Sum(std::uint32_t channel, std::uint32_t count) const {
-        if (count == 0u || count > kTemporalScalarSamples || channel >= active_) return {};
+        if (count == 0u || count > kTemporalScalarSamples || channel >= active_ || !AllKnown(channel, count)) return {};
         // Add oldest to newest, from scratch. No incremental subtraction drift at wrap-around.
         double total = 0.0;
         for (auto remaining = count; remaining != 0u; --remaining) {
-            const auto term = Ago(channel, remaining - 1u);
-            if (!term.known) return {};
-            total += term.value;
+            total += values_[channel][Index(remaining - 1u)];
             if (!Finite(total)) return {}; // finite inputs may still overflow their sum
         }
         return {true, total};
     }
 
     FV_SCALAR_TICKS_INLINE TemporalScalarResult Maximum(std::uint32_t channel, std::uint32_t count) const {
-        if (count == 0u || count > kTemporalScalarSamples || channel >= active_) return {};
-        auto largest = Ago(channel, count - 1u);
-        if (!largest.known) return {};
+        if (count == 0u || count > kTemporalScalarSamples || channel >= active_ || !AllKnown(channel, count)) return {};
+        double largest = values_[channel][Index(count - 1u)];
         for (auto remaining = count - 1u; remaining != 0u; --remaining) {
-            const auto sample = Ago(channel, remaining - 1u);
-            if (!sample.known) return {};
-            if (sample.value > largest.value) largest.value = sample.value;
+            const double sample = values_[channel][Index(remaining - 1u)];
+            if (Above(sample, largest)) largest = sample;
         }
-        return largest; // all-negative windows keep their largest negative value
+        return {true, largest}; // all-negative windows keep their largest negative value
     }
 
 private:
+    // By their bits: a graphics card compares doubles at a fraction of the rate of integers.
+    FV_SCALAR_TICKS_INLINE static std::uint64_t Bits(double x) {
+        std::uint64_t bits;
+        memcpy(&bits, &x, sizeof bits);
+        return bits;
+    }
     FV_SCALAR_TICKS_INLINE static bool Finite(double x) {
-        return x >= -DBL_MAX && x <= DBL_MAX;
+        return (Bits(x) >> 52u & 0x7ffu) != 0x7ffu;
+    }
+    // a > b, for finite numbers
+    FV_SCALAR_TICKS_INLINE static bool Above(double a, double b) {
+        const std::uint64_t x = Bits(a), y = Bits(b), sign = std::uint64_t{1} << 63u;
+        if (((x | y) & ~sign) == 0u) return false; // 0 and -0
+        return (x & sign) != 0u ? (y & sign) != 0u && x < y : (y & sign) != 0u || x > y;
+    }
+    // Whether the last count ticks (1 to 32) all have a value.
+    FV_SCALAR_TICKS_INLINE bool AllKnown(std::uint32_t channel, std::uint32_t count) const {
+        const std::uint32_t known = known_[channel];
+        // (turned so that the tick at hand has the highest bit, and the one before it the next)
+        const std::uint32_t latest = head_ == kTemporalScalarSamples - 1u ? known : known << (kTemporalScalarSamples - 1u - head_) | known >> (head_ + 1u);
+        const std::uint32_t wanted = ~std::uint32_t{0} << (kTemporalScalarSamples - count);
+        return (latest & wanted) == wanted;
     }
     FV_SCALAR_TICKS_INLINE std::uint32_t Index(std::uint32_t age) const {
         return (head_ - age) & (kTemporalScalarSamples - 1u);

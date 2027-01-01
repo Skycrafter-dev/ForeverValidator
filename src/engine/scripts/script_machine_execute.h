@@ -8,14 +8,16 @@ namespace forevervalidator::scripts {
 // Both functions follow asCContext::ExecuteNext of AngelScript 2.37 on 32 bit
 // processors. The frame's place n is fp - n; the stack grows down.
 //
-#if !defined(__CUDACC__) && !defined(__HIPCC__)
+#if !defined(__CUDACC__) && !defined(__HIPCC__) && \
+        !defined(FOREVERVALIDATOR_SCRIPTS_AS_ON_A_CARD)
 
 // The same on a processor, where what the loop above does for every
 // instruction alike costs more than the instruction itself: each does here
 // only what it needs. One that names a place where something is to be looked
 // at, or that is not here, is Execute's; nothing of it is done here.
 template <class Host>
-std::uint32_t ScriptMachine<Host>::ExecuteCommon(std::uint32_t left) {
+std::uint32_t ScriptMachine<Host>::ExecuteCommon(std::uint32_t left,
+                                                 std::uint32_t &) {
     if (program_.stackGap != 0u) return left;
     const ScriptOp *const code = program_.code;
     std::uint32_t *const stack = stack_;
@@ -408,14 +410,78 @@ others:
 
 #else
 
+namespace detail {
+
+// The cars of a warp that run a script side by side. Once one of them has taken
+// another branch they would come to the same instructions one after the other
+// from then on, each of them at the whole warp's cost: so those go first that
+// are the least far in the program, and meet the others where the branches do.
+class Lanes {
+public:
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    FV_SCRIPT_HD Lanes() : mask_(__activemask()) {}
+    // The least of the lanes' numbers. All that began together have to ask.
+    FV_SCRIPT_HD std::uint32_t Least(std::uint32_t number, std::uint32_t) const {
+        return __reduce_min_sync(mask_, number);
+    }
+
+private:
+    std::uint32_t mask_;
+#elif (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || \
+        (defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
+    FV_SCRIPT_HD Lanes() : mask_(__activemask()) {}
+#else
+    FV_SCRIPT_HD Lanes() {}
+#endif
+    // Bit by bit from the highest of most, which no number is above.
+    FV_SCRIPT_HD std::uint32_t Least(std::uint32_t number,
+                                     std::uint32_t most) const {
+        std::uint32_t least = 0u;
+        bool among = true;
+#if defined(__CUDA_ARCH__)
+        const int above = __clz(static_cast<int>(most | 1u));
+#else
+        const int above = __builtin_clz(most | 1u);
+#endif
+        for (std::uint32_t bit = 0x80000000u >> above; bit != 0u; bit >>= 1u) {
+            const bool without = among && (number & bit) == 0u;
+            if (__any_sync(mask_, without)) {
+                among = without;
+            } else {
+                least |= bit;
+            }
+        }
+        return least;
+    }
+
+private:
+#if defined(__CUDA_ARCH__)
+    std::uint32_t mask_;
+#else
+    static constexpr std::uint64_t mask_ = ~std::uint64_t{0u};
+#endif
+#else
+    FV_SCRIPT_HD Lanes() {}
+    FV_SCRIPT_HD std::uint32_t Least(std::uint32_t number, std::uint32_t) const {
+        return number;
+    }
+#endif
+};
+
+}  // namespace detail
+
 // The common instructions one after another with the machine's own numbers at
 // hand; memory has them again only at one that is not among them, or that names
 // a place where something is to be looked at: that one is Execute's, nothing
 // of it is done here. On a graphics card each number of the machine that is read
-// from memory costs a wait of hundreds of cycles.
+// from memory costs a wait of hundreds of cycles, and all cars of a warp wait for
+// the last one that leaves this loop. "rounds": how many of the loop's rounds
+// there still are for the event. After them each car goes on by itself with
+// Execute, so that no car can wait here for ever, whatever the others do.
 template <class Host>
 FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
-        std::uint32_t left) {
+        std::uint32_t left, std::uint32_t &rounds) {
     const ScriptOp *const code = program_.code;
     std::uint32_t *const stack = stack_;
     const std::uint32_t gap = program_.stackGap;
@@ -423,13 +489,27 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
     const std::uint32_t room = program_.stackWords - lowest;
     const std::uint32_t last = program_.codeSize - 1u;
     std::uint32_t *const words = memory_.Words();
-    const std::uint32_t used = memory_.Used();
+    const ScriptType *const types = program_.types;
+    const bool dropped = dropped_ != 0u;
+    std::uint32_t used = memory_.Used();
     const std::uint32_t fp = fp_, frames = frames_ * FrameWords;
     std::uint32_t pc = pc_, sp = sp_;
     std::uint64_t value = value_;
-    if (pc >= last) return left;
+    std::uint32_t object = object_;
+    if (pc >= last || rounds == 0u) return left;
     ScriptOp op = code[pc], next = code[pc + 1u];
-    while (left != 0u) {
+    const detail::Lanes lanes;
+    bool leaves = false;
+    std::uint32_t round = 0u;
+    // (all that began together count alike, and leave together)
+    for (; round < MostRounds; ++round) {
+        // (one that leaves takes all of them along: Execute does one
+        // instruction of any kind for each)
+        const std::uint32_t turn = lanes.Least(
+                leaves || left == 0u || round >= rounds ? 0u : pc + 1u,
+                program_.codeSize);
+        if (turn == 0u) break;
+        if (turn != pc + 1u) continue;
         // The places of the instruction, and what the first ones hold.
         const std::uint32_t a = fp - static_cast<std::uint32_t>(
                                              std::int32_t{op.a});
@@ -442,15 +522,41 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
         const bool hasTop = sp - lowest < room;
         const std::uint32_t spBefore = sp;
         const std::uint64_t valueBefore = value;
+        const std::uint32_t objectBefore = object;
         const std::int32_t order = static_cast<std::int32_t>(
                 static_cast<std::uint32_t>(value));
         // What the instruction does in the end: a word to store at `to` on
         // the stack, and where to go on.
         constexpr std::uint32_t Nowhere = 0xffffffffu;
         std::uint32_t to = Nowhere, word = 0u, target = pc + 1u;
+        std::uint32_t clears = Nowhere;  // (a place that is 0 then)
         // Reading at an address, for the memory of the scripts and the stack.
         std::uint32_t from = 0u;
-        enum { Done, Loads, Stores } then = Done;
+        enum { Done, Loads, Stores, Adds } then = Done;
+        bool byte = false;
+        // (what the mod's lists and the instructions read on their way)
+        const auto look = [&](std::uint32_t address, std::uint32_t *found) {
+            const std::uint32_t inMemory = (address - MemoryBase) / 4u,
+                                onStack = (address - StackBase) / 4u;
+            const std::uint32_t *at = nullptr;
+            if ((address & 3u) != 0u || address >= HostBase) return false;
+            if (address >= StackBase) {
+                if (onStack - lowest >= room) return false;
+                at = stack + (onStack - gap);
+            } else if (address >= ConstantBase) {
+                const std::uint32_t index = (address - ConstantBase) / 4u;
+                if (index >= program_.constantWords) return false;
+                at = program_.constants + index;
+            } else {
+                if (address < MemoryBase ||
+                    inMemory < ScriptMemory::HeaderWords || inMemory >= used) {
+                    return false;
+                }
+                at = words + inMemory;
+            }
+            *found = *at;
+            return true;
+        };
         bool known = true, pushes = false;
         switch (static_cast<Op>(op.code)) {
         case Op::PopPtr: ++sp; break;
@@ -508,6 +614,76 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
         case Op::CHKREF: known = hasTop && stack[sp - gap] != 0u; break;
         case Op::ChkNullV: known = hasA && stack[a - gap] != 0u; break;
         case Op::ClrVPtr: to = a; break;
+        // Objects: here only what no count of references hangs on.
+        case Op::FREE: {
+            const std::uint32_t old = hasA ? stack[a - gap] : 0u;
+            known = hasA && (old == 0u || types[op.value].kind ==
+                                                  ScriptTypeKind::Host);
+            to = a;
+            break;
+        }
+        case Op::RefCpyV: {
+            const ScriptTypeKind kind = types[op.value].kind;
+            known = hasTop && kind != ScriptTypeKind::Object &&
+                    kind != ScriptTypeKind::Handle;
+            if (known) word = stack[sp - gap];
+            to = a;
+            break;
+        }
+        case Op::STOREOBJ:
+            word = object;
+            object = 0u;
+            to = a;
+            break;
+        case Op::LOADOBJ:
+            known = hasA;
+            if (known) object = stack[a - gap];
+            to = a;
+            break;
+        case Op::GETOBJ:
+        case Op::GETOBJREF: {
+            const std::uint32_t top = sp + static_cast<std::uint16_t>(op.a);
+            known = top - lowest < room;
+            const std::uint32_t variable = known ? fp - stack[top - gap] : 0u;
+            known = known && variable - lowest < room;
+            if (known) word = stack[variable - gap];
+            if (static_cast<Op>(op.code) == Op::GETOBJ) clears = variable;
+            to = top;
+            break;
+        }
+        case Op::CALLSYS:
+        case Op::Thiscall1: {
+            // (the first two words that the script pushed)
+            known = !dropped && hasTop && sp + 1u - lowest < room &&
+                    target < last;   // (a random number is drawn only once)
+            if (!known) break;
+            const std::uint32_t first = stack[sp - gap],
+                                second = stack[sp + 1u - gap];
+            std::uint32_t answer = 0u;
+            known = op.b == 0 || first != 0u;
+            if (!known) break;
+            if (static_cast<HostFunction>(op.value) == HostFunction::ListIndex) {
+                const ScriptType &element = types[types[op.second].element];
+                std::uint32_t count = 0u, values = 0u;
+                known = look(first, &count) && second < count &&
+                        look(first + 4u, &values);
+                if (!known) break;
+                answer = values + second * element.bytes;
+                if (element.kind == ScriptTypeKind::Object) {
+                    known = look(answer, &answer);
+                }
+                value = answer;
+            } else {
+                const HostAnswer kind = host_.Answer(
+                        static_cast<HostFunction>(op.value), first, second,
+                        &answer);
+                known = kind != HostAnswer::None;
+                if (kind == HostAnswer::Number) value = answer;
+                if (kind == HostAnswer::Object) object = answer;
+            }
+            sp += static_cast<std::uint16_t>(op.a);
+            break;
+        }
 
         case Op::JMP: target = op.value; break;
         case Op::JZ: target = order == 0 ? op.value : target; break;
@@ -589,6 +765,19 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
                            : op.value;
             then = Stores;
             break;
+        case Op::WRTV1:
+            known = hasA;
+            if (known) word = stack[a - gap];
+            from = static_cast<std::uint32_t>(value);
+            then = Stores;
+            byte = true;
+            break;
+        case Op::INCi:
+        case Op::DECi:
+            word = static_cast<Op>(op.code) == Op::INCi ? 1u : 0xffffffffu;
+            from = static_cast<std::uint32_t>(value);
+            then = Adds;
+            break;
         case Op::CpyRtoV4:
             word = static_cast<std::uint32_t>(value);
             to = a;
@@ -603,6 +792,12 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
             from = static_cast<std::uint32_t>(value);
             to = a;
             then = Loads;
+            break;
+        case Op::RDR1:
+            from = static_cast<std::uint32_t>(value);
+            to = a;
+            then = Loads;
+            byte = true;
             break;
         case Op::LDG: value = op.value; break;
         case Op::LDV: value = StackBase + a * 4u; break;
@@ -650,6 +845,9 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
         case Op::ADDi:
         case Op::SUBi:
         case Op::MULi:
+        case Op::BAND:
+        case Op::BOR:
+        case Op::BXOR:
         case Op::ADDf:
         case Op::SUBf:
         case Op::MULf: {
@@ -660,6 +858,9 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
             case Op::ADDi: word = x + y; break;
             case Op::SUBi: word = x - y; break;
             case Op::MULi: word = x * y; break;
+            case Op::BAND: word = x & y; break;
+            case Op::BOR: word = x | y; break;
+            case Op::BXOR: word = x ^ y; break;
             case Op::ADDf:
                 word = math::BitsOf(math::FloatOf(x) + math::FloatOf(y));
                 break;
@@ -705,11 +906,21 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
         }
         if (pushes) to = --sp;
         const std::uint32_t *place = nullptr;
+        const std::uint32_t shift = byte ? (from & 3u) * 8u : 0u;
+        const std::uint32_t mask = byte ? 0xffu << shift : 0xffffffffu;
+        if (byte) from &= ~3u;
+        std::uint32_t atHost = 0u;
         if (known && then != Done) {
             const std::uint32_t inMemory = (from - MemoryBase) / 4u,
                                 onStack = (from - StackBase) / 4u;
             if ((from & 3u) != 0u) {
                 known = false;
+            } else if (from >= HostBase) {
+                // (the car, its wheels, the player)
+                known = then == Loads && (to == Nowhere || to - lowest < room) &&
+                        LoadHost(from, &atHost);
+                used = memory_.Used();
+                place = &atHost;
             } else if (from >= StackBase && from < HostBase) {
                 known = onStack - lowest < room &&
                         (then == Loads || onStack >= frames);
@@ -729,14 +940,24 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
             target >= last) {   // (as if it had not been looked at)
             sp = spBefore;
             value = valueBefore;
-            break;
+            object = objectBefore;
+            leaves = true;
+            continue;
         }
-        if (then == Loads) word = *place;
-        if (then == Stores) {
-            *const_cast<std::uint32_t *>(place) = word;
+        if (then == Loads) word = (*place & mask) >> shift;
+        if (then == Stores || then == Adds) {
+            std::uint32_t &stored = *const_cast<std::uint32_t *>(place);
+            if (then == Adds) {
+                stored += word;
+            } else if (byte) {
+                stored = (stored & ~mask) | (word << shift & mask);
+            } else {
+                stored = word;
+            }
         } else if (to != Nowhere) {
             stack[to - gap] = word;
         }
+        if (clears != Nowhere) stack[clears - gap] = 0u;
         if (static_cast<Op>(op.code) == Op::LdGRdR4) value = op.value;
         --left;
         const bool jumps = target != pc + 1u;
@@ -744,9 +965,11 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
         op = jumps ? code[pc] : next;
         next = code[pc + 1u];
     }
+    rounds -= round < rounds ? round : rounds;
     pc_ = pc;
     sp_ = sp;
     value_ = value;
+    object_ = object;
     return left;
 }
 
@@ -755,8 +978,9 @@ FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
 template <class Host>
 FV_SCRIPT_CALL void ScriptMachine<Host>::Execute() {
     std::uint32_t left = program_.longestEvent;
+    std::uint32_t rounds = MostRounds;
     while (state_ == ScriptResult::Running) {
-        left = ExecuteCommon(left);
+        left = ExecuteCommon(left, rounds);
         if (state_ != ScriptResult::Running) return;
         if (left-- == 0u) {
             Stop(ScriptResult::TooLong);

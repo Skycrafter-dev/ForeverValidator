@@ -761,63 +761,27 @@ public:
         const std::uint32_t totalOperations =
                 brakeFirst + brakeOperationCount;
 
-        std::uint32_t liveBoundaryCount = 0u;
-        for (std::uint32_t operation = 0u;
-             operation < totalOperations; ++operation) {
-            const std::uint32_t rangeEnd =
-                    operation < accelerateFirst
-                    ? accelerateFirst
-                    : (operation < brakeFirst
-                               ? brakeFirst
-                               : totalOperations);
-            for (std::uint32_t boundary = 0u;
-                 boundary < 2u; ++boundary) {
-                const Event event = LoadScratchEdit(
-                        storage_, candidate_, operation * 2u + boundary);
-                if (event.action == UINT32_MAX ||
-                    OperationRangeCovers(
-                            operationTimes, operation + 1u,
-                            rangeEnd - operation - 1u,
-                            event.timeMs)) {
-                    continue;
-                }
-                StoreScratchEdit(
-                        storage_, candidate_, liveBoundaryCount++, event);
-            }
-        }
-
-        // Stable time ordering preserves operation order for equal-time
-        // boundaries, exactly matching repeated UpperBound insertions.
-        for (std::uint32_t index = 1u;
-             index < liveBoundaryCount; ++index) {
-            const Event event = LoadScratchEdit(storage_, candidate_, index);
-            std::uint32_t insertion = index;
-            while (insertion != 0u &&
-                   LoadScratchEdit(
-                           storage_, candidate_,
-                           insertion - 1u).timeMs > event.timeMs) {
-                StoreScratchEdit(
-                        storage_, candidate_, insertion,
-                        LoadScratchEdit(
-                                storage_, candidate_,
-                                insertion - 1u));
-                --insertion;
-            }
-            StoreScratchEdit(storage_, candidate_, insertion, event);
-        }
-
+        auto *const times = const_cast<std::int32_t *>(operationTimes);
         const std::uint32_t mergedSteeringOperationCount =
-                MergeOperationRanges(
-                        const_cast<std::int32_t *>(operationTimes),
-                        0u, steeringOperationCount);
+                JoinOperations(times, 0u, steeringOperationCount);
         const std::uint32_t mergedAccelerateOperationCount =
-                MergeOperationRanges(
-                        const_cast<std::int32_t *>(operationTimes),
-                        accelerateFirst, accelerateOperationCount);
+                JoinOperations(times, accelerateFirst, accelerateOperationCount);
         const std::uint32_t mergedBrakeOperationCount =
-                MergeOperationRanges(
-                        const_cast<std::int32_t *>(operationTimes),
-                        brakeFirst, brakeOperationCount);
+                JoinOperations(times, brakeFirst, brakeOperationCount);
+
+        std::uint32_t liveBoundaryCount = 0u;
+        for (std::uint32_t boundary = 0u;
+             boundary < totalOperations * 2u; ++boundary) {
+            const Event event = LoadScratchEdit(storage_, candidate_, boundary);
+            if (event.action == UINT32_MAX) {
+                continue;
+            }
+            if (liveBoundaryCount != boundary) {
+                StoreScratchEdit(storage_, candidate_, liveBoundaryCount, event);
+            }
+            ++liveBoundaryCount;
+        }
+        SortBoundaries(liveBoundaryCount);
 
         if (liveBoundaryCount > storage_.Edits() - editCount_) {
             return false;
@@ -1040,59 +1004,98 @@ private:
         return false;
     }
 
-    FOREVERVALIDATOR_SPARSE_HD static std::uint32_t
-    MergeOperationRanges(
-            std::int32_t *operationTimes,
-            std::uint32_t firstOperation,
-            std::uint32_t operationCount) {
-        for (std::uint32_t index = 1u;
-             index < operationCount; ++index) {
-            const std::int32_t start = operationTimes[
-                    (firstOperation + index) * 2u];
-            const std::int32_t end = operationTimes[
-                    (firstOperation + index) * 2u + 1u];
-            std::uint32_t insertion = index;
-            while (insertion != 0u &&
-                   operationTimes[
-                           (firstOperation + insertion - 1u) * 2u] >
-                           start) {
-                operationTimes[
-                        (firstOperation + insertion) * 2u] =
-                        operationTimes[
-                                (firstOperation + insertion - 1u) * 2u];
-                operationTimes[
-                        (firstOperation + insertion) * 2u + 1u] =
-                        operationTimes[
-                                (firstOperation + insertion - 1u) * 2u + 1u];
-                --insertion;
+    // The ranges of a channel's operations made into those that they cover together, in order, from 'first' on (how many there are is returned),
+    // and each boundary that a later operation covers struck out. From the last operation to the first, whose ranges after it are joined already.
+    FOREVERVALIDATOR_SPARSE_HD std::uint32_t JoinOperations(
+            std::int32_t *times,
+            std::uint32_t first,
+            std::uint32_t operations) const {
+        const std::uint32_t end = first + operations;
+        std::uint32_t top = end;   // the joined ones: [top, end)
+        const auto copy = [&](std::uint32_t to, std::uint32_t from) {
+            const std::int32_t begins = times[from * 2u], ends = times[from * 2u + 1u];
+            times[to * 2u] = begins;
+            times[to * 2u + 1u] = ends;
+        };
+        for (std::uint32_t operation = end; operation-- > first;) {
+            const std::int32_t start = times[operation * 2u], stop = times[operation * 2u + 1u];
+            std::uint32_t at = top;
+            while (at < end && times[at * 2u + 1u] < start) {
+                ++at;
             }
-            operationTimes[
-                    (firstOperation + insertion) * 2u] = start;
-            operationTimes[
-                    (firstOperation + insertion) * 2u + 1u] = end;
-        }
-        std::uint32_t merged = 0u;
-        for (std::uint32_t index = 0u;
-             index < operationCount; ++index) {
-            const std::int32_t start = operationTimes[
-                    (firstOperation + index) * 2u];
-            const std::int32_t end = operationTimes[
-                    (firstOperation + index) * 2u + 1u];
-            if (merged != 0u &&
-                start <= operationTimes[
-                                 (firstOperation + merged - 1u) * 2u + 1u]) {
-                std::int32_t &mergedEnd = operationTimes[
-                        (firstOperation + merged - 1u) * 2u + 1u];
-                if (end > mergedEnd) {
-                    mergedEnd = end;
+            std::int32_t from = start, to = stop;
+            bool coversStart = false, coversStop = false;
+            std::uint32_t after = at;
+            for (; after < end; ++after) {
+                const std::int32_t begins = times[after * 2u];
+                if (begins > stop) {
+                    break;
                 }
-                continue;
+                const std::int32_t ends = times[after * 2u + 1u];
+                coversStart = coversStart || begins <= start;
+                coversStop = coversStop || ends >= stop;
+                from = begins < from ? begins : from;
+                to = ends > to ? ends : to;
             }
-            operationTimes[(firstOperation + merged) * 2u] = start;
-            operationTimes[(firstOperation + merged) * 2u + 1u] = end;
-            ++merged;
+            const Event none{start, UINT32_MAX, 0u, 0};
+            if (coversStart) {
+                StoreScratchEdit(storage_, candidate_, operation * 2u, none);
+            }
+            if (coversStop) {
+                StoreScratchEdit(storage_, candidate_, operation * 2u + 1u, none);
+            }
+            // It takes the place of those that it meets; the ones before them close up.
+            const std::uint32_t met = after - at;
+            if (met == 0u) {
+                for (std::uint32_t index = top; index < at; ++index) {
+                    copy(index - 1u, index);
+                }
+                --top;
+            } else if (met > 1u) {
+                for (std::uint32_t index = at; index-- > top;) {
+                    copy(index + met - 1u, index);
+                }
+                top += met - 1u;
+            }
+            times[(after - 1u) * 2u] = from;
+            times[(after - 1u) * 2u + 1u] = to;
         }
-        return merged;
+        if (top != first) {
+            for (std::uint32_t index = top; index < end; ++index) {
+                copy(first + (index - top), index);
+            }
+        }
+        return end - top;
+    }
+
+    // The scratch edits by time; at one time in the order of the channels' operations (steering, gas, brake). There are no two of a
+    // channel at one time: the later operation has covered the other's.
+    FOREVERVALIDATOR_SPARSE_HD void SortBoundaries(std::uint32_t count) const {
+        const auto rank = [](const Event &event) {
+            return event.action == 4u ? 0u : event.action == 1u ? 1u : 2u;
+        };
+        std::uint32_t gap = 1u;
+        while (gap < count / 3u) {
+            gap = gap * 3u + 1u;
+        }
+        for (; gap != 0u; gap /= 3u) {
+            for (std::uint32_t index = gap; index < count; ++index) {
+                const Event event = LoadScratchEdit(storage_, candidate_, index);
+                std::uint32_t place = index;
+                while (place >= gap) {
+                    const Event other = LoadScratchEdit(storage_, candidate_, place - gap);
+                    if (other.timeMs < event.timeMs ||
+                        (other.timeMs == event.timeMs && rank(other) <= rank(event))) {
+                        break;
+                    }
+                    StoreScratchEdit(storage_, candidate_, place, other);
+                    place -= gap;
+                }
+                if (place != index) {
+                    StoreScratchEdit(storage_, candidate_, place, event);
+                }
+            }
+        }
     }
 
     FOREVERVALIDATOR_SPARSE_HD bool EnsureEditCapacity(

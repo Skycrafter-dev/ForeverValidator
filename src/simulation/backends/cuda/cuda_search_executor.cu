@@ -282,7 +282,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<CudaCandidatePhysicsState> finishCheckpointStates;
     DeviceAllocation<std::uint32_t> finishCheckpointTicks;
     DeviceAllocation<unsigned long long> finishBests;
-    DeviceAllocation<std::uint32_t> finishesLeft;   // (whether a launch has left any)
+    DeviceAllocation<std::uint32_t> finishesLeft;   // (whether a launch has left any, and when it began)
     DeviceAllocation<std::uint32_t> randomStateWords;
     DeviceAllocation<CudaSearchInputEvent> candidateEvents;
     DeviceAllocation<std::uint32_t> compactInputIndices;
@@ -530,8 +530,9 @@ struct CudaSearchExecutor::Impl {
     // needs. Not having the memory is no failure: the present kernel runs it.
     bool coreHasClips = false;
     bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false, coreJudged = false, coreFinishes = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    std::uint32_t coreReads = ReadsAll;
     const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreJudged ? CudaCoreJudgedSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : coreFinishes ? CudaCoreFinishSearchKernel() : CudaCoreSearchKernel(); }
-    const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : coreFinishes ? CudaCoreFinishTableSearchKernel() : CudaCoreTableSearchKernel(); }
+    const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreRich ? CudaCoreWideTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : coreFinishes ? CudaCoreFinishTableSearchKernel() : coreJudged ? CudaCoreJudgedTableSearchKernel() : CudaCoreTableSearchKernel(); }
     static bool MeasuresFinishes() {
         static const bool measures = std::getenv("FOREVERVALIDATOR_CORE_MEASURES") == nullptr || std::atoi(std::getenv("FOREVERVALIDATOR_CORE_MEASURES")) != 0;
         return measures;
@@ -547,10 +548,9 @@ struct CudaSearchExecutor::Impl {
             if (SimulatesStunts()) return refuse("scripts and stunts");
             if (packed.scripts.handlesContacts != 0u) return refuse("scripts that handle contacts");
             if (packed.scripts.changesBlocks != 0u) return refuse("scripts that change blocks");
-            if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
-        const bool judged = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
+        const bool judged = SimulatesStunts() || ConditionLength() != 0u || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || programs.kind == CudaSearchEvaluatorKind::GateEntry || TemporalWords() != 0u;
         coreRich = judged || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u || packed.blockClock != CudaBlockClock::Still;
         coreWide = coreRich || !eightOrderedEllipsoids || !gearedDrive;
@@ -574,10 +574,13 @@ struct CudaSearchExecutor::Impl {
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
-        // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read the tick before: it does not write back all that they may ask for.)
-        coreJudged = coreRich && !coreScripted && !SimulatesStunts() && !clips && !movers && packed.blockClock == CudaBlockClock::Still && eightOrderedEllipsoids && gearedDrive && !made->skewed && kept <= CoreConstants::Room &&
-                programs.previousValueCount == 0u && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && CudaCoreJudgedSearchKernel() != nullptr;
+        // Conditions and programs on what the plain core drives: it has a kernel for them. (Not if they read what it does not write back of the tick before.)
+        coreJudged = coreRich && !coreScripted && !clips && !movers && packed.blockClock == CudaBlockClock::Still && eightOrderedEllipsoids && gearedDrive && !made->skewed && kept <= CoreConstants::Room &&
+                PreviousValuesStay(programs.previousValues, programs.previousValueCount) && std::getenv("FOREVERVALIDATOR_NO_JUDGED_CORE") == nullptr && CudaCoreJudgedSearchKernel() != nullptr;
         if (coreJudged) coreRich = coreWide = false;
+        // (the clips' end of a tick reads how the tick found the car)
+        coreReads = coreScripted || !PreviousValuesStay(programs.previousValues, programs.previousValueCount) ? ReadsAll :
+                ReadsOfPrograms() | (clips || movers || packed.blockClock != CudaBlockClock::Still ? ReadsBefore : 0u);
         // Finish times on what the plain core drives: its kernels that measure them.
         coreFinishes = programs.kind == CudaSearchEvaluatorKind::FinishTime && !coreScripted && !coreWide && !coreJudged && MeasuresFinishes() && CudaCoreFinishSearchKernel() != nullptr && CudaCoreFinishTableSearchKernel() != nullptr;
         // (The wheels' own material, which a script may write, plays no part: only a contact that the car does not absorb asks for it, and
@@ -632,9 +635,9 @@ struct CudaSearchExecutor::Impl {
             !GpuStacksLeaveRoom(coreStack, StackTaken(coreDevice).load(), simulationKernelMetrics.localBytesPerThread, cardThreads, unused)) return refuse("its stack leaves too little memory");
 #endif
 #if FOREVERVALIDATOR_CORE_MAP
-        // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
+        // (clips whose cars all have the same shapes, no blocks that move, and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && !coreJudged && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        const bool tabled = properties.major >= 8 && !coreScripted && !movers && kinds.empty() && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : coreJudged ? "plain judged" : coreFinishes ? "plain finish" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
@@ -656,13 +659,16 @@ struct CudaSearchExecutor::Impl {
             if (!there) { static_cast<void>(cudaGetLastError()); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); }
         }
         ShareCars();
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) || !coreMovers.Allocate(rows.boxes.size()) ||
+        // (scripts that change the car's size: one for each car that is driven at once, which the card makes: Lane::Size)
+        const bool sized = coreScripted && packed.scripts.shapeCount != 0u;
+        const std::size_t kindCount = sized ? static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep * CoreBlockSize : kinds.size();
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kindCount) || !coreMovers.Allocate(rows.boxes.size()) ||
             (!rows.boxes.empty() && cudaMemcpy(coreMovers.Get(), rows.boxes.data(), coreMovers.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder, coreNear) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
-            (!kinds.empty() && cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
+            (kindCount != 0u && (sized ? cudaMemset(coreKinds.Get(), 0, coreKinds.Bytes()) : cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice)) != cudaSuccess) ||
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
             coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreMovers.Reset(); coreMovedSurfaces.Reset(); coreMovedPlaces.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
@@ -684,8 +690,8 @@ struct CudaSearchExecutor::Impl {
         key.car = its[0] ^ its[1];
         coreMapSource.reset(new CoreMapSource{made, key});
         if (AlwaysByTable() || !coreDriven.Allocate(SlicedLaunch::kSlots)) return;
-        coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u), key.scene[0], key.scene[1], key.car,
-                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely);
+        coreWay = cuda::CoreWay::Of({{static_cast<std::uint64_t>(key.device) << 8u | (coreWide ? 1u : 0u) | (coreClips ? 2u : 0u) | (coreRich ? 4u : 0u) | (coreFinishes ? 8u : 0u) | (coreJudged ? 16u : 0u), key.scene[0], key.scene[1], key.car,
+                                      static_cast<std::uint64_t>(configuration.branchTimeMs) << 32u | static_cast<std::uint32_t>(timelineTickCount), CoreLanes()}}, TableLikely || coreFinishes || coreJudged || (coreRich && coreConstants->car.plain >> 8u == 0u));   // (a RTX 5060 at a finish of Stadium: 1.54 by the table)
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -1081,6 +1087,25 @@ struct CudaSearchExecutor::Impl {
                 sparseEditCapacity, madeAtOnce, narrowReferences, listsTogether};
     }
 
+    // CoreReads of the programs; all, where something else than programs looks at the car.
+    std::uint32_t ReadsOfPrograms() const {
+        const auto &evaluator = configuration.evaluator;
+        const auto kind = evaluator.kind;
+        if ((kind != CudaSearchEvaluatorKind::Scripted && kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point && kind != CudaSearchEvaluatorKind::Pose)) return ReadsAll;
+        std::uint32_t reads = SimulatesStunts() ? static_cast<std::uint32_t>(ReadsBefore) : 0u;   // (EndTickWithStunts)
+        if (kind != CudaSearchEvaluatorKind::StuntPoints || ConditionLength() != 0u || evaluator.conditionWindowCount != 0u || TemporalWords() != 0u) reads |= ReadsPlace;
+        for (const auto &instruction : evaluator.scriptedInstructions) reads |= ReadsOf(instruction);
+        if (configuration.condition) for (const auto &instruction : configuration.condition->instructions) reads |= ReadsOf(instruction);
+        return reads;
+    }
+    // The instructions of the condition that every judged tick has to meet: none of one that is always met. (Its numbers may change with ordered attempts.)
+    std::uint32_t ConditionLength() const {
+        if (!configuration.condition) return 0u;
+        const auto &program = *configuration.condition;
+        const bool always = program.plainInstructionCount == 1u && !configuration.orderedAdmission && program.instructions[0].opcode == CudaSearchConditionOpcode::Constant &&
+                std::isfinite(program.instructions[0].x) && program.instructions[0].x != 0.0;
+        return always ? 0u : program.plainInstructionCount;
+    }
     // The candidates' states carry stunts (CudaSearchStuntState).
     bool SimulatesStunts() const {
         if (!configuration.branchState.stuntsEnabled) return false;
@@ -1915,7 +1940,7 @@ struct CudaSearchExecutor::Impl {
     }
     std::uint32_t stepsAtOnce = [] {
         const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PASSES_AT_ONCE");   // (to measure)
-        return said != nullptr ? std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), 1u) : 2u;
+        return said != nullptr ? std::max(static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)), 1u) : 1u;   // (RTX 5060, ten passes: 274,000 attempts a second with one, 262,000 with two, 247,000 with four)
     }();
     const bool listsTogether = [] {
         const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_LISTS_TOGETHER");   // (to measure)
@@ -1941,7 +1966,6 @@ struct CudaSearchExecutor::Impl {
             else if (InputsAtOnce() > 1024u) ++piecesHalved;
         } else if (longest > 0.0 && longest < 0.4 * configuration.launchMilliseconds) {
             if (piecesHalved != 0u) --piecesHalved;
-            else if (stepsAtOnce < InputSteps(false)) ++stepsAtOnce;
         }
     }
     // (the longest of a batch's launches: those of its simulation and its end, or of what was made for it)
@@ -1968,10 +1992,10 @@ struct CudaSearchExecutor::Impl {
     // 50 ms on a very large map), and the next one goes on with what it has left. How many a launch can take at a time is known only by trying:
     // the first are few, and each goes by the time of the one before it.
     template <typename Launch>
-    void ForFinishes(std::uint32_t candidateCount, std::uint32_t blocks, const Launch &launch) {
+    void ForFinishes(std::uint32_t candidateCount, const Launch &launch) {
         SliceLimits limits;
         if (Sliced()) {
-            limits = Limits(blocks);
+            limits = Limits(1u);   // (all blocks go by the first one's beginning)
             if (limits.time != 0u) limits.time = std::max<std::uint64_t>(limits.time * 6u / 10u, 1u);
         }
         std::uint32_t atOnce = Sliced() ? 512u : candidateCount;   // (2,048 took up to 100 ms on a RX 9070 XT)
@@ -2124,7 +2148,7 @@ struct CudaSearchExecutor::Impl {
                                  std::uint32_t *running) {
         const std::uint32_t conditionInstructionCount =
                 configuration.condition
-                ? configuration.condition->plainInstructionCount
+                ? ConditionLength()
                 : 0u;
         const double lastImprovementTimeSeconds =
                 configuration.condition
@@ -2243,9 +2267,10 @@ struct CudaSearchExecutor::Impl {
         a.distancesLater = !atOnce && configuration.evaluator.kind == CudaSearchEvaluatorKind::Distance && a.distanceBounds != nullptr &&
                 configuration.aroundWallsTables.empty() && !Scripted() && !coreHasClips;
         a.stunts = SimulatesStunts();
+        a.reads = coreReads;
         a.condition = condition.Get();
         if (configuration.condition) {
-            a.conditionInstructionCount = configuration.condition->plainInstructionCount;
+            a.conditionInstructionCount = ConditionLength();
             a.lastImprovementTimeSeconds = configuration.condition->lastImprovementTimeSeconds;
             a.lastRestartTimeSeconds = configuration.condition->lastRestartTimeSeconds;
         }
@@ -2360,11 +2385,11 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : coreFinishes ? 10 : 5) : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
+            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreRich ? 12 : coreWide ? 6 : coreFinishes ? 10 : coreJudged ? 11 : 5) : coreScripted ? 2 : coreClips ? 4 : coreJudged ? 8 : coreRich ? 1 : coreWide ? 3 : coreFinishes ? 9 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreWide ? SetCudaCoreCarsTableConstants : coreFinishes ? SetCudaCoreFinishTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
+                error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreRich ? SetCudaCoreWideTableConstants : coreWide ? SetCudaCoreCarsTableConstants : coreFinishes ? SetCudaCoreFinishTableConstants : coreJudged ? SetCudaCoreJudgedTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreJudged ? SetCudaCoreJudgedConstants(coreConstants.get(), sizeof(CoreConstants)) :
@@ -3276,8 +3301,7 @@ struct CudaSearchExecutor::Impl {
         if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::FinishTime) {
             const auto refine = SearchKernelAs<FinishRefinement>(Scripted() ? CudaScriptFinishKernel(eightOrderedEllipsoids) : CudaSearchFinishKernel(eightOrderedEllipsoids));
-                ForFinishes(slotCount, (scratchLanes - 1u) / SimulationBlockSize + 1u,
-                            [&](std::uint32_t first, std::uint32_t end, const SliceLimits &limits, bool resumed) {
+                ForFinishes(slotCount, [&](std::uint32_t first, std::uint32_t end, const SliceLimits &limits, bool resumed) {
                 cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
                          SimulationBlockSize>>>(
@@ -4532,7 +4556,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
             !impl->finishBests.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? cuda::finish::EarlierFinishes::Groups : 0u) ||
-            !impl->finishesLeft.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? 1u : 0u) ||
+            !impl->finishesLeft.Allocate(preparedConfiguration.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ? 2u : 0u) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
                                     CudaSearchEvaluatorKind::FinishTime

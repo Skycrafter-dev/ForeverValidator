@@ -975,6 +975,10 @@
 
 namespace forevervalidator::scripts {
 
+// What one of these gives a script that is no more than a look at something
+// (ScriptHost::Answer).
+enum class HostAnswer : std::uint32_t { None, Number, Object };
+
 enum class HostFunction : std::uint32_t {
 #define FV_SCRIPT_FUNCTION(name, declaration) name,
     FOREVERVALIDATOR_SCRIPT_FUNCTIONS(FV_SCRIPT_FUNCTION)
