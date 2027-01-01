@@ -23,6 +23,7 @@ const void *HipCoreFinishTableSearchKernel();   // the same with a map table
 const void *HipCoreCarsSearchKernel();   // any car, but nothing else of the wide one
 const void *HipCoreClipsSearchKernel();   // race clips whose cars have room in the constants, but nothing else of the wide one
 const void *HipCoreScriptSearchKernel();   // the same for a map with scripts
+const void *HipCorePlainScriptSearchKernel();   // and without conditions and programs (RaceScriptPlan::looksClosely)
 // Its constants (CoreConstants), in the order of the launches.
 hipError_t SetHipCoreConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreTableConstants(const void *constants, std::size_t bytes);
@@ -40,6 +41,7 @@ hipError_t SetHipCoreFinishTableConstants(const void *constants, std::size_t byt
 hipError_t SetHipCoreCarsConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreClipsConstants(const void *constants, std::size_t bytes);
 hipError_t SetHipCoreScriptConstants(const void *constants, std::size_t bytes);
+hipError_t SetHipCorePlainScriptConstants(const void *constants, std::size_t bytes);
 
 }  // namespace forevervalidator::simulation
 

@@ -231,9 +231,17 @@ struct Lane {
         nl::TableSearch search{{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u}};
         if constexpr (nl::AnyCar) search.any = memory.any;
         nl::TableSearch::Cells cells;
-        const bool known = search.LookUp(memory.map, pose, wheelY, turn, cells);
+        bool known = search.LookUp(memory.map, pose, wheelY, turn, cells);
         search.PublishPlace(pose, wheelY);
         search.RunTable(memory.map, pose, turn && known, cells);
+#if defined(FOREVERVALIDATOR_CORE_MOVES)
+        if (__any_sync(0xffffffffu, turn && moves != 0u)) {
+            // (at a clock without a row nobody knows where they are but the present kernel)
+            const std::uint32_t since = state.raceClips.blockClockMs - memory.moved.firstMs, row = memory.moved.rows != 0u ? since / memory.moved.stepMs : 0u;
+            known = known && (moves == 0u || (row < memory.moved.rows && row * memory.moved.stepMs == since));
+            search.room = nl::MovedContacts(scene, car, search.any, nullptr, memory.scene, block, back, thread, search.touches, memory.moved, row, turn && known ? moves : 0u) <= nl::MostContacts;
+        }
+#endif
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = turn && known && search.room ? ordered : nl::NoList;
         if (turn && count == nl::NoList) why = !known ? (cells.waits ? NoBlockYet : NoListHere) : !search.room ? NoRoomHere : UnknownOrder;
@@ -374,13 +382,13 @@ struct Lane {
     float split = 0.0f, remaining = 0.0f;
 
     // A car's tick begins: the car alone.
-    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick, [[maybe_unused]] bool closely) {
+    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick, [[maybe_unused]] bool prepared, [[maybe_unused]] bool closely) {   // (prepared: RespawnAtBegin has done it)
         auto &body = state.body;
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
         triggers.BeginTick();
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-        if (!state.firstStep) transition::PrepareStep(state, tick, Own(configuration), kept.bodyConstants);
+        if (!prepared && !state.firstStep) transition::PrepareStep(state, tick, Own(configuration), kept.bodyConstants);
 #endif
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;

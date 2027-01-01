@@ -52,8 +52,9 @@ __device__ inline const VehicleMaterialDefinition &Material(
     return materials[index];
 }
 
+template <typename Candidate>
 __device__ inline void UpdateBodyContactSnapshot(
-        HipCandidatePhysicsState &candidate) {
+        Candidate &candidate) {
     auto &contacts = candidate.vehicle.contacts;
     auto &frame =
             candidate.vehicle.frameHistory.physicsCurrent;

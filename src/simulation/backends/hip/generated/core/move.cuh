@@ -352,17 +352,13 @@ __device__ __forceinline__ cx::SinCosResult WheelTurn(const ReplayVehicleTuningV
 
 // What the forces do not do themselves.
 struct NoSums { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; };
-template <typename State>
+// (Seen: scripts look at what the forces leave for others to see.)
+template <bool Seen, typename State>
 __device__ __noinline__ bool MoveAnyCar(State &state, const HipPackedStaticConfigurationHeader *configuration, HipCarKept &kept, float dt, bool newTick) {
 #if defined(FOREVERVALIDATOR_CORE_WIDE)   // (the other cars' way too)
     constexpr auto Handling = HipHandlingSpecialization::Generic;
 #else
     constexpr auto Handling = HipHandlingSpecialization::GearedDriveWater;
-#endif
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (scripts look at the car)
-    constexpr bool Seen = true;
-#else
-    constexpr bool Seen = false;
 #endif
     if (forevervalidator::simulation::hip::physics::ForcePass<true, Handling, Seen>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
     NoSums sums;
@@ -380,9 +376,13 @@ __device__ __noinline__ bool MoveAnyCar(State &state, const HipPackedStaticConfi
 }
 // (What 'kept' is stays in the caller's registers: only a copy has an address.)
 template <typename State>
-__device__ __forceinline__ bool MoveAnyhow(State &state, const HipPackedStaticConfigurationHeader *configuration, HipCarKept &kept, float dt, bool newTick) {
+__device__ __forceinline__ bool MoveAnyhow(State &state, const HipPackedStaticConfigurationHeader *configuration, HipCarKept &kept, float dt, bool newTick, [[maybe_unused]] bool closely) {
     HipCarKept its = kept;
-    const bool moved = MoveAnyCar(state, configuration, its, dt, newTick);
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+    const bool moved = closely ? MoveAnyCar<true>(state, configuration, its, dt, newTick) : MoveAnyCar<false>(state, configuration, its, dt, newTick);
+#else
+    const bool moved = MoveAnyCar<false>(state, configuration, its, dt, newTick);
+#endif
     kept = its;
     return moved;
 }
@@ -519,7 +519,7 @@ __device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::S
 // gravity: the Drive's, or what magnets made of it. goes: false for a car that is through with this tick: nothing happens to it (asked here, so that the warp's
 // lanes part at one place: around the call the compiler had to keep a second meeting place in memory and wait for it).
 template <typename State>
-__device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity, const HipPackedStaticConfigurationHeader *configuration, State &state, HipCarKept &kept, float dt, bool newTick, const AnyShapes *any = nullptr, const HipPackedStaticConfigurationHeader *whole = nullptr, bool goes = true) {
+__device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity, const HipPackedStaticConfigurationHeader *configuration, State &state, HipCarKept &kept, float dt, bool newTick, const AnyShapes *any = nullptr, const HipPackedStaticConfigurationHeader *whole = nullptr, bool goes = true, bool closely = false) {
     if constexpr (!AnyCar) whole = configuration;   // (the wide core: with the water's grid, which may be too large for the constants)
     Keep(dt);   // (one number: not the choice between two step lengths made anew for every wheel)
     auto &body = state.body; auto &current = body.current; auto &v = state.vehicle; auto &wheels = v.wheels.values;
@@ -565,7 +565,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float sum = (linear.x + linear.y + linear.z) + (angular.x + angular.y + angular.z);
         const bool plain = goes && car.covered != 0u && (updates & !blockedOnce & !blockedTwice & looks & rolls & runs & !guarded & !(special > Epsilon)) && !wet &&
                            odd == 0u && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
-        if (!plain) return !goes || MoveAnyhow(state, whole, kept, dt, newTick);
+        if (!plain) return !goes || MoveAnyhow(state, whole, kept, dt, newTick, closely);
     }
     if (kept.wheels > 15u) kept.wheels = 15u;   // (it has gone on)
     // BeginForcePass
@@ -972,7 +972,13 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     // dynamics::IntegrateStep
     {
         const Four its4 = All(car.body);   // the inertia's diagonal, 1 by the mass
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (a script may have set a speed that counts for this step alone)
+        const GmVec3 once = current.linearCorrectionSpeed;
+        GmVec3 there = {(linear.x * dt + position.x) + once.x * dt, (position.y + linear.y * dt) + once.y * dt, (position.z + linear.z * dt) + once.z * dt};
+        if ((__float_as_uint(once.x) | __float_as_uint(once.y) | __float_as_uint(once.z)) != 0u) current.linearCorrectionSpeed = {};
+#else
         GmVec3 there = {(linear.x * dt + position.x) + 0.0f, (position.y + linear.y * dt) + 0.0f, (position.z + linear.z * dt) + 0.0f};
+#endif
         current.linearSpeed = {linear.x + force.x * its4.w * dt, linear.y + force.y * its4.w * dt, linear.z + dt * (force.z * its4.w)};
         const GmVec3 faster = cdyn::detail::Transform(inverseInertia, torque);
         GmMat3 turned = rotation;
@@ -1053,7 +1059,7 @@ __device__ __noinline__ bool MoveClipCar(const Drive *cars, std::uint32_t bodies
                 same(p.bodyInertiaLike.basisX, car.inertia.basisX) && same(p.bodyInertiaLike.basisY, car.inertia.basisY) && same(p.bodyInertiaLike.basisZ, car.inertia.basisZ)) { its = &car; break; }
         }
     }
-    if (its == nullptr) return MoveAnyCar(state, first + setup, kept, dt, newTick);
+    if (its == nullptr) return MoveAnyCar<false>(state, first + setup, kept, dt, newTick);
     return MoveCar(*its, first[setup].raceClips.gravityVaries != 0u ? state.raceClips.gravity : its->gravity, first + setup, state, kept, dt, newTick, any, first + setup);
 }
 }  // namespace nearlist

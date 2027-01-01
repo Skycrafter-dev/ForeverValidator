@@ -57,6 +57,8 @@ struct HipPackedRaceScripts {
     std::uint32_t shapeCount = 0u;
     // Some blocks can be moved or lose their collision.
     std::uint32_t changesBlocks = 0u;
+    // RaceScriptPlan::looksClosely
+    std::uint32_t looksClosely = 0u;
     scripts::ScriptFacts facts{};
 
     // Of ScriptImage.
