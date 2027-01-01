@@ -484,6 +484,9 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_batch.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_candidates.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_winner.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_simulation.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_simulation_stadium.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_simulation_stunts.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_core_launches.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_table.cu"
@@ -531,17 +534,23 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
                 CUDA_ARCHITECTURES "75-real;80-real;86")
         endif()
     endif()
-    # Kernels that are compiled separately: the ones for maps with scripts, those
-    # of an attempt's first ticks and those of finish times. With separable
-    # compilation the kernels of a file share the functions that they call;
-    # otherwise ptxas copies them for each kernel, which takes it up to ten times
+    # (its kernel for the other cars; the other two have files of their own)
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_simulation.cu"
+        PROPERTIES COMPILE_DEFINITIONS FOREVERVALIDATOR_SIMULATION_PART=1)
+    # Kernels that are compiled separately: the ones for maps with scripts and
+    # those of finish times. The kernels of a file then share the functions that
+    # they call; otherwise ptxas copies them for each kernel, which takes it up to ten times
     # as long and more than 4 GB. The shared code may not use more registers than
     # the launch bounds leave a search kernel: 96 on sm_120. A library for each
-    # file, device-linked by itself: they have functions of the same names.
+    # file, device-linked by itself: they have functions of the same names. Each
+    # call adds to the stack, whose largest need of any kernel the card sets aside
+    # for every thread: compare it (cuobjdump -elf, MIN_STACK_SIZE) before a file
+    # comes in here. The kernels of cuda_search_simulation.cu went from 10.4 to
+    # 15.5 KB and are out again.
     foreach(kernels
             cuda_search_scripts
             cuda_timeline_scripts
-            cuda_search_simulation
             cuda_search_finish)
         set(library forevervalidator_${kernels})
         add_library(${library} STATIC

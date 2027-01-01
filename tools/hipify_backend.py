@@ -15,6 +15,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CUDA = ROOT / "src/simulation/backends/cuda"
 HIP = ROOT / "src/simulation/backends/hip/generated"
 EXCLUDED = {
+    "cuda_search_simulation_stadium.cu",
+    "cuda_search_simulation_stunts.cu",
     "cuda_driver_shim.cpp",
     "cuda_vehicle_cpu_reference.cpp",
     "cuda_vehicle_cpu_reference.h",
