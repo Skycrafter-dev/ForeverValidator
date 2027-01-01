@@ -385,6 +385,10 @@ public:
                 if (error != cudaSuccess || over_) {
                     break;
                 }
+                if (stuck_) {
+                    while (queued_ != 0u && error == cudaSuccess) error = WaitOldest(cancel);
+                    break;
+                }
                 if (cancelled_) {
                     SliceLimits none;
                     none.ticks = 0u;
@@ -447,6 +451,13 @@ public:
     // So many slices one after the other in which no attempt ended, and five minutes of them, are an error: a kernel that never gets
     // further must not hold the search for ever. (Where all attempts end on the same tick, a slow card has thousands before it.)
     std::uint32_t mostStalls = UINT32_MAX;
+    // Asked with each slice that is over and ended no attempt: whether its cars got any further (nothing set: not known). And with so many
+    // more that did not than MoveCounts for each that did, over half a second: whether there is another way, which the next slices go. If not the batch is given up
+    // (Stuck). (Not only with none that did: one launch in 16 or 32 goes another way than the rest, and cars that all wait for it crawl.)
+    std::function<bool(std::uint32_t)> moved;
+    std::function<bool()> otherWay;
+    static constexpr std::uint32_t MostIdle = 64u, MoveCounts = 8u;
+    bool Stuck() const { return stuck_; }
     // For measurements (FOREVERVALIDATOR_CORE_SAYS=2): each slice's milliseconds, and how many attempts it left.
     static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
     const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
@@ -537,7 +548,16 @@ private:
         const bool ranOut = lastRunning_ != 0u;
         stalls_ = lastRunning_ == before ? stalls_ + 1u : 0u;
         if (stalls_ == 0u) lastEnd_ = std::chrono::steady_clock::now();
-        if (ranOut && stalls_ >= mostStalls && std::chrono::steady_clock::now() - lastEnd_ > std::chrono::minutes(5)) return cudaErrorUnknown;
+        const auto now = std::chrono::steady_clock::now();
+        const bool moves = moved == nullptr || moved(slice.slot) || stalls_ == 0u || !ranOut;
+        idle_ = moves ? idle_ - std::min(idle_, MoveCounts) : idle_ + 1u;
+        if (idle_ == 0u) idleSince_ = now;
+        const bool stalled = ranOut && stalls_ >= mostStalls && now - lastEnd_ > std::chrono::minutes(5);
+        if (!stuck_ && !cancelled_ && ((idle_ >= MostIdle && now - idleSince_ > std::chrono::milliseconds(500)) || (stalled && otherWay != nullptr))) {
+            stuck_ = otherWay == nullptr || !otherWay();
+            idle_ = stalls_ = 0u;
+            idleSince_ = lastEnd_ = now;
+        } else if (stalled) return cudaErrorUnknown;
         if (!ranOut) {
             over_ = true;
         }
@@ -586,12 +606,14 @@ private:
     std::uint32_t launches_ = 0u;
     std::uint32_t lastRunning_ = 0u;
     std::uint32_t stalls_ = 0u;
-    std::chrono::steady_clock::time_point lastEnd_ = std::chrono::steady_clock::now();
+    std::uint32_t idle_ = 0u;   // slices in which no car got any further, less MoveCounts for each other one
+    std::chrono::steady_clock::time_point lastEnd_ = std::chrono::steady_clock::now(), idleSince_ = lastEnd_;
     std::uint32_t measured_ = 0u;
     std::uint32_t going_ = 0u;   // (what the slice before the one at hand left)
     Which longest_;
     bool cancelled_ = false;
     bool over_ = false;
+    bool stuck_ = false;
 };
 
 // How long each of a batch's launches takes that are not slices: a mark in
