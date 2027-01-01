@@ -112,9 +112,11 @@ __global__ void CaptureSearchWinnerStateKernel(
     candidateScratch.responseOrderStorage =
             responseOrderScratch;
     if (!resumed) {
-        *capturedWinnerState = *branchState;
+        cuda::race::CopyWhole(*branchState, *capturedWinnerState);
     }
-    CudaCaptureState state = LoadCaptureState(*capturedWinnerState);
+    SearchStateStorage<CudaCaptureState> stateStorage;
+    CudaCaptureState &state = stateStorage.value;
+    LoadCaptureState(*capturedWinnerState, state);
     state.candidateId =
             static_cast<std::uint32_t>(winner.candidateId);
     DeviceControlState controlState = *mutableBoundaryControls;

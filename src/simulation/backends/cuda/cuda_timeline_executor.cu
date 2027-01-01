@@ -22,6 +22,7 @@
 #include "simulation/backends/cuda/cuda_vehicle_powertrain.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_wheels.cuh"
+#include "simulation/backends/gpu_memory_budget.h"
 #if defined(__HIP_PLATFORM_AMD__)
 #include "simulation/backends/hip/hip_scratch_guard.h"
 #endif
@@ -459,6 +460,7 @@ __global__ void ExecuteTimelineKernel(
 }
 
 std::string CudaFailure(const char *operation, cudaError_t error) {
+    if (error == cudaErrorMemoryAllocation) return std::string(kGpuMemoryShortfall) + "none was left for " + operation;
     return std::string(operation) + " failed: " +
            cudaGetErrorName(error) + " (" +
            cudaGetErrorString(error) + ")";
