@@ -32,6 +32,7 @@ struct CoreScene {
 class CoreMap {
 public:
     static constexpr std::uint32_t Batch = 256u, LeastBatch = 16u, Polls = 3u, FirstRoom = 1024u;
+    static constexpr std::size_t CandidateWords = std::size_t{1} << 20;   // of a filling
     static constexpr std::size_t MostBytes = std::size_t{768} << 20, MostPlaces = std::size_t{1} << 24;
     static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
@@ -58,7 +59,7 @@ public:
         if (!plan.good || plan.pieces.empty() || plan.pieces.size() >= std::size_t{1} << 23) return false;
         const std::size_t count = plan.pieces.size(), places = Places();
         if (!pieces.Allocate(count) || !flat.Allocate(count + 1u) || !named.Allocate(2u * count + 2u) || !faces.Allocate(2u * count + 2u) || !bricks.Allocate(places) || !used.Allocate(2u) || !wanted.Allocate(1u + nearlist::WantedMost) || !slots.Allocate(std::size_t{1} << 17) ||
-            !others.Allocate(std::size_t{Batch} * nearlist::CellsOfBlock) || !wantedNow.Allocate(Batch) || !candidatesNow.Allocate(std::size_t{Batch} * nearlist::MostCandidates)) return false;
+            !others.Allocate(std::size_t{Batch} * nearlist::CellsOfBlock) || !wantedNow.Allocate(Batch) || !candidatesNow.Allocate(CandidateWords)) return false;
         fixed = pieces.HeldBytes() + faces.HeldBytes() + flat.HeldBytes() + named.HeldBytes() + bricks.HeldBytes() + slots.HeldBytes() + others.HeldBytes() + candidatesNow.HeldBytes();
         if (!Enlarge(lists, std::size_t{FirstRoom} * 512u, 0u) || !Enlarge(bodyLists, std::size_t{FirstRoom} * 512u, 0u) || !Enlarge(boxes, bodyLists.Count(), 0u) || !Enlarge(wheelCells, std::size_t{FirstRoom} * nearlist::WheelCells, 0u) ||
             !Enlarge(bodyCells, std::size_t{FirstRoom} * nearlist::BodyCells, 0u)) return false;
@@ -142,7 +143,7 @@ public:
             // Should that be too much as well, it happens again after a few launches: then this search is none for the table.
             if (again && !full) {   // (more than was guessed)
                 const std::size_t more[2] = {usedNow[0] + usedNow[0] / 4u, 8u * (std::size_t{usedNow[1]} + usedNow[1] / 4u)};
-                full = !Room(lists, more[0], 0u, MostEntries) || !Room(bodyLists, more[1], 0u, MostEntries) || !Room(boxes, bodyLists.Count(), 0u, MostEntries);
+                full = !Room(lists, more[0], 0u, MostNames) || !Room(bodyLists, more[1], 0u, MostEntries) || !Room(boxes, bodyLists.Count(), 0u, MostEntries);
                 if (!full) Renew(now);
             }
             if (full && !exhausted) {
@@ -222,7 +223,7 @@ private:
     void Do(cudaError_t now) { if (error == cudaSuccess) error = now; }
 
     void Clear() {
-        made = madeKnown = nearlist::FirstBlock; empty = 0u; full = again = false; usedNow[0] = 4u; usedNow[1] = 0u; ++cleared; there.assign(Places(), false);
+        made = madeKnown = nearlist::FirstBlock; needed.clear(); empty = 0u; full = again = false; usedNow[0] = 4u; usedNow[1] = 0u; ++cleared; there.assign(Places(), false);
         std::vector<std::uint32_t> none(Places(), 0u);
         for (std::size_t at = 0u; at < none.size(); ++at) if (reached[at]) { if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock; } else { none[at] = nearlist::EmptyBlock; there[at] = true; ++empty; }   // (no car is to wait for these)
         Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemcpy(used.Get(), usedNow, sizeof usedNow, cudaMemcpyHostToDevice));
@@ -320,31 +321,40 @@ private:
 
     void Fill(const std::uint32_t *places, std::uint32_t count) {
         const auto began = std::chrono::steady_clock::now();
-        std::vector<nearlist::FillWanted> now; std::vector<std::uint32_t> candidates;
-        std::uint32_t launched = 0u; bool enough = false;
-        const auto launch = [&] { if (!now.empty()) { Launch(now, candidates); if (pause && ++launched % 4u == 0u) enough = pause(); } now.clear(); candidates.clear(); };
+        std::vector<nearlist::FillWanted> now; std::vector<std::uint32_t> candidates, own, crowd;
+        std::uint32_t launched = 0u, load = 0u; bool enough = false;   // load: how many blocks that is, a crowded one for eight
+        const auto launch = [&] { if (!now.empty()) { Launch(now, candidates, load); if (pause && ++launched % 4u == 0u) enough = pause(); } now.clear(); candidates.clear(); load = 0u; };
         for (std::uint32_t i = 0u; i < count && !full && !enough; ++i) {
             const std::uint32_t at = places[i];
             if (at >= there.size() || there[at] || plan.Rim(at)) continue;
-            const std::uint32_t first = static_cast<std::uint32_t>(candidates.size());
-            plan.Candidates(at, candidates);
-            std::uint32_t its = static_cast<std::uint32_t>(candidates.size()) - first, number = nearlist::EmptyBlock;
-            if (its != 0u) {
+            own.clear(); plan.Candidates(at, own);
+            std::uint32_t its = static_cast<std::uint32_t>(own.size()), number = nearlist::EmptyBlock; const bool any = its != 0u;
+            std::array<std::size_t, 2> needs = {Guess[0], Guess[1]};
+            const bool crowded = its > nearlist::FewCandidates;
+            if (crowded) {
+                crowd.clear(); if (its <= nearlist::MostCandidates) plan.Crowd(at, own, crowd);
+                if (crowd.empty() || crowd.size() > CandidateWords) { crowd.clear(); its = 0u; needs = {0u, 0u}; }   // (its cells say TooMany)
+                else { const std::size_t names = crowd[nearlist::CoarseCells] - (nearlist::CoarseCells + 2u); needs = {4u * nearlist::WheelCells + NamesMore * names, crowd[nearlist::CoarseCells + 1u]}; }
+                own.swap(crowd);
+            }
+            if (candidates.size() + own.size() > CandidateWords) launch();
+            if (any) {
                 if (!Room(wheelCells, std::size_t{made + 1u} * nearlist::WheelCells, std::size_t{made} * nearlist::WheelCells, SIZE_MAX) ||
-                    !Room(bodyCells, wheelCells.Count() / nearlist::WheelCells * nearlist::BodyCells, std::size_t{made} * nearlist::BodyCells, SIZE_MAX)) { full = true; candidates.resize(first); break; }
+                    !Room(bodyCells, wheelCells.Count() / nearlist::WheelCells * nearlist::BodyCells, std::size_t{made} * nearlist::BodyCells, SIZE_MAX)) { full = true; break; }
                 number = made++;
+                const std::array<std::size_t, 2> before = Needs(made - 1u); needed.push_back({before[0] + needs[0], before[1] + needs[1]});
             } else ++empty;
-            if (its > nearlist::MostCandidates) { candidates.resize(first); its = 0u; }   // (its cells say TooMany)
             there[at] = true;
-            now.push_back({at, first, its, number});
-            if (now.size() >= atOnce) launch();
+            now.push_back({at, static_cast<std::uint32_t>(candidates.size()), its, number}); candidates.insert(candidates.end(), own.begin(), own.end());
+            load += crowded ? 8u : 1u;
+            if (load >= atOnce) launch();
         }
         launch();
         milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
     }
     // Launched, and not waited for: the card goes on meanwhile, and what the lists have used is known a little later. So there has to be room for what blocks seldom need ('Guess' for each of which nothing is known yet);
     // where the memory doesn't give that, the exact number is asked for and waited for. If blocks need more all the same, their cells say TooMany, until Fill() reads that and makes the table anew.
-    void Launch(const std::vector<nearlist::FillWanted> &now, const std::vector<std::uint32_t> &candidates) {
+    void Launch(const std::vector<nearlist::FillWanted> &now, const std::vector<std::uint32_t> &candidates, std::uint32_t load) {
         Upload &up = NextUpload(now.size() * 4u + candidates.size());
         if (error != cudaSuccess) return;
         static_assert(sizeof(nearlist::FillWanted) == 16u);
@@ -371,7 +381,7 @@ private:
             }
             if (free) fillMeasured = fillBegan.Valid() && fillOver.Valid() && cudaEventRecord(fillBegan.Get()) == cudaSuccess;
             if (error == cudaSuccess) Do(LaunchMapFill(a));
-            fillBlocks = free ? a.blocks : fillBlocks;
+            fillBlocks = free ? load : fillBlocks;
             if (free && fillMeasured) fillMeasured = cudaEventRecord(fillOver.Get()) == cudaSuccess;
         };
         if (Spare(false)) { fill(); return; }
@@ -386,16 +396,17 @@ private:
             madeKnown = made;
             if (error != cudaSuccess || !Over()) return;
             // The lists had no room: once more with what they want, or else those that didn't fit say TooMany.
-            if (more || !Room(lists, usedNow[0], before[0], MostEntries) || !Room(bodyLists, 8u * std::size_t{usedNow[1]}, 8u * std::size_t{before[1]}, MostEntries) || !Room(boxes, bodyLists.Count(), 8u * std::size_t{before[1]}, MostEntries)) { full = true; return; }
+            if (more || !Room(lists, usedNow[0], before[0], MostNames) || !Room(bodyLists, 8u * std::size_t{usedNow[1]}, 8u * std::size_t{before[1]}, MostEntries) || !Room(boxes, bodyLists.Count(), 8u * std::size_t{before[1]}, MostEntries)) { full = true; return; }
             Do(cudaMemcpy(used.Get(), before, sizeof before, cudaMemcpyHostToDevice));
         }
     }
     bool Over() const { return usedNow[0] > lists.Count() || usedNow[1] > std::min(bodyLists.Count(), boxes.Count()) / 8u; }
     // Whether the lists have room for whatever is not known yet. enlarge: they may grow for it.
     bool Spare(bool enlarge) {
-        const std::size_t blocks = made - madeKnown, wheel = usedNow[0] + blocks * Guess[0], body = 8u * (usedNow[1] + blocks * Guess[1]);
+        const std::array<std::size_t, 2> all = Needs(made), known = Needs(madeKnown);
+        const std::size_t wheel = usedNow[0] + (all[0] - known[0]), body = 8u * (usedNow[1] + (all[1] - known[1]));
         if (wheel <= lists.Count() && body <= std::min(bodyLists.Count(), boxes.Count())) return true;
-        return enlarge && Room(lists, wheel, usedNow[0], MostEntries) && Room(bodyLists, body, 8u * std::size_t{usedNow[1]}, MostEntries) && Room(boxes, bodyLists.Count(), 8u * std::size_t{usedNow[1]}, MostEntries);
+        return enlarge && Room(lists, wheel, usedNow[0], MostNames) && Room(bodyLists, body, 8u * std::size_t{usedNow[1]}, MostEntries) && Room(boxes, bodyLists.Count(), 8u * std::size_t{usedNow[1]}, MostEntries);
     }
     // Pinned words that no copy reads any more.
     struct Upload { PinnedWords words; std::size_t room = 0u; Event done; bool busy = false; };
@@ -406,8 +417,12 @@ private:
         if (count > up.room) { up.room = std::max(count, std::size_t{1} << 14); if (!up.done.Valid() || !up.words.Allocate(up.room)) { up.room = 0u; Do(cudaErrorMemoryAllocation); } }
         return up;
     }
-    static constexpr std::size_t MostEntries = std::size_t{1} << 24;
+    // What the lists of all blocks up to this number may need.
+    std::array<std::size_t, 2> Needs(std::uint32_t to) const { return to <= nearlist::FirstBlock ? std::array<std::size_t, 2>{} : needed[to - nearlist::FirstBlock - 1u]; }
+    std::vector<std::array<std::size_t, 2>> needed;
+    static constexpr std::size_t MostEntries = std::size_t{1} << 24, MostNames = std::size_t{1} << 26;   // (of the body's lists; of the wheels': a cell's word counts them in fours)
     static constexpr std::size_t Guess[2] = {1024u, 384u};   // entries of the wheels' lists and eights of the body's for a block: four times what they are on the average where they are many
+    static constexpr std::size_t NamesMore = 4u;   // (of a crowded one, and a cell's four: a piece that is given to a coarse cell is in so many lists of its cells and their halves that are written, or fewer)
     std::array<Upload, 8> uploads;
     std::uint32_t nextUpload = 0u, madeKnown = nearlist::FirstBlock, waits = 0u;   // madeKnown: usedNow is of so many blocks; waits: how many fillings waited for the card
     bool again = false;   // lists had no room: all anew

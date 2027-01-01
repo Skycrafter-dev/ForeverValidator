@@ -1,6 +1,6 @@
 // The map table's blocks as the card fills them (cuda/core/map_fill.cuh, on the card at hand) against the lists as map_fill.h says them, cell by cell: the
 // wheels' names word for word; the body's names as sets, in the four parts that the cell's two planes say, with their boxes. The scenes are those of
-// cuda_map_table_tests.cpp, which holds the lists themselves against the exact collision; one of them is crowded, with blocks of 1,025 to 4,096 pieces.
+// cuda_map_table_tests.cpp, which holds the lists themselves against the exact collision; one of them is crowded, with blocks of more than 1,024 pieces, whose body has a tree.
 //
 // Arguments: a seed and the number of blocks of each scene.
 
