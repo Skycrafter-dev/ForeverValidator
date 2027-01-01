@@ -23,6 +23,7 @@ const void *CudaCoreCarsSearchKernel();   // any car, but nothing else of the wi
 const void *CudaCoreClipsSearchKernel();   // race clips whose cars have room in the constants, but nothing else of the wide one
 const void *CudaCoreScriptSearchKernel();   // the same for a map with scripts
 const void *CudaCorePlainScriptSearchKernel();   // and without conditions and programs (RaceScriptPlan::looksClosely)
+const void *CudaCorePlainScriptTableSearchKernel();   // the same with a map table
 // Its constants (CoreConstants), in the order of the launches.
 cudaError_t SetCudaCoreConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreTableConstants(const void *constants, std::size_t bytes);
@@ -41,6 +42,7 @@ cudaError_t SetCudaCoreCarsConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreClipsConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCoreScriptConstants(const void *constants, std::size_t bytes);
 cudaError_t SetCudaCorePlainScriptConstants(const void *constants, std::size_t bytes);
+cudaError_t SetCudaCorePlainScriptTableConstants(const void *constants, std::size_t bytes);
 
 }  // namespace forevervalidator::simulation
 

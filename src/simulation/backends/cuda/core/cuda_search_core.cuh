@@ -13,7 +13,11 @@
 #endif
 
 // The wide core: conditions, programs as the target, cars of any kind.
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCorePlainScriptTableKernel
+#define CudaCoreSearchKernel CudaCorePlainScriptTableSearchKernel
+#define SetCudaCoreConstants SetCudaCorePlainScriptTableConstants
+#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED) && defined(FOREVERVALIDATOR_CORE_OTHERS)
 #define SimulateSearchCoreKernel SimulateSearchCorePlainScriptKernel
 #define CudaCoreSearchKernel CudaCorePlainScriptSearchKernel
 #define SetCudaCoreConstants SetCudaCorePlainScriptConstants
@@ -882,7 +886,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #endif
 #if defined(FOREVERVALIDATOR_CORE_TABLE)
         , a.map
-#elif defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+#endif
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         , a.sizes, a.kindCount
 #if !defined(FOREVERVALIDATOR_CORE_OTHERS)
         , whole->scripts.looksClosely != 0u
