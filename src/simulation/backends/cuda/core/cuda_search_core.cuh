@@ -890,7 +890,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         , a.sizes, a.kindCount
 #if !defined(FOREVERVALIDATOR_CORE_OTHERS)
-        , whole->scripts.looksClosely != 0u
+        , warps != 0u && whole->scripts.looksClosely != 0u   // (a launch without cars comes before the constants, TakeCoreStack: what they point to is not there)
 #endif
 #endif
     };
