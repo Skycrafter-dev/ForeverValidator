@@ -563,6 +563,13 @@ std::vector<Kind> Kinds() {
         return Scripted(Objective::Max, Join({Latest(Op::SumTicks, 20.0, 20.0, {Scalar(Val::Speed)}),
                                               Latest(Op::MaxTicks, 32.0, 32.0, {Scalar(Val::LocalSpeed)}), {I(Op::Add)},
                                               Latest(Op::TickAgo, 5.0, 6.0, {Scalar(Val::Speed)}), {I(Op::Subtract)}})); });
+    // (four remembered values: with three the search core has them at hand. Best where the car has just lost its speed, as it does in a respawn)
+    custom("custom-remembers", [](const Context &) {
+        return Scripted(Objective::Max, Join({Latest(Op::SumTicks, 20.0, 20.0, {Scalar(Val::Speed)}),
+                                              Latest(Op::MaxTicks, 32.0, 32.0, {Scalar(Val::LocalSpeed)}), {I(Op::Add)},
+                                              Latest(Op::TickAgo, 5.0, 6.0, {Scalar(Val::Speed)}), {I(Op::Subtract)},
+                                              Latest(Op::SumTicks, 9.0, 9.0, {Scalar(Val::LocalSpeed)}), {I(Op::Add)},
+                                              {Scalar(Val::Speed), Number(40.0), I(Op::Multiply), I(Op::Subtract)}})); });
     custom("custom-first", [](const Context &) {
         return Scripted(Objective::Max, Join({Latest(Op::FirstTick, 1.0, 1.0, kFaster), {Scalar(Val::Speed), I(Op::Multiply)}})); });
     custom("custom-box", [](const Context &x) {

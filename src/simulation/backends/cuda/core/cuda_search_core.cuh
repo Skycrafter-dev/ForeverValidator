@@ -1421,6 +1421,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         respawnsNow = respawnsHere && between && car.has && car.left == 0u && tickIndex < a.timelineTickCount && a.baselineTicks[tickIndex].respawnAtCheckpointCount != 0u;
 #endif
         if (between && car.has && car.left == 0u && tickIndex != firstTick && (car.stops || tickIndex == until || respawnsNow || (HasForks(a) && tickIndex == forkAt))) { save(); firstTick = tickIndex; }
+        // (the turn goes on behind a respawn's save: a tick that is taken back later finds the history of this one as well)
+        if constexpr (CoreJudges) if (respawnsNow && !shortPast && a.temporalWords != nullptr) CopyHistory(passed, slot, false);
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
