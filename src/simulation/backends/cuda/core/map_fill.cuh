@@ -19,10 +19,9 @@ __device__ __forceinline__ bool Reaches(const FillLocal &p, const FillVec &low, 
 __device__ __forceinline__ BodyCell NoBody(std::uint32_t word) { return {{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, word, 0u, {}}; }
 
 // First: a block's cells, each with the slot of its list. (a block's words hold the number | slot until the third launch)
-// Parts: a block with more than FewCandidates is made in so many parts, each some of its body's cells and the wheels' cells in them, or the bits would have no room in the shared memory.
-template <std::uint32_t Most, std::uint32_t Parts>
-__global__ inline void FillNamesOf(FillArguments a) {
-    constexpr std::uint32_t Words = Most / 32u, Cells = CoarseCells / Parts;
+// (the crowded blocks: FillCrowdedNames)
+__global__ inline void FillNames(FillArguments a) {
+    constexpr std::uint32_t Words = FewCandidates / 32u, Cells = CoarseCells;
     __shared__ std::uint32_t wheels[Cells][Words], bodies[Cells][Words];   // (a bit a piece)
     // The planes that the block's cells choose their floors from: those of its pieces, equal ones once, Planes of them evenly from first to last; and which pieces each has behind it.
 #ifndef FILL_PLANES
@@ -30,9 +29,9 @@ __global__ inline void FillNamesOf(FillArguments a) {
 #endif
     constexpr std::uint32_t Planes = FILL_PLANES;
     __shared__ std::uint32_t single[Words], behind[Planes][Words]; __shared__ float4 planes[Planes];
-    const std::uint32_t b = blockIdx.x / Parts, from = blockIdx.x % Parts * Cells, t = threadIdx.x;
+    const std::uint32_t b = blockIdx.x, t = threadIdx.x;
     const FillWanted w = a.wanted[b];
-    if ((w.count > FewCandidates) != (Parts != 1u)) return;
+    if (w.count > FewCandidates) return;
     if (w.count == 0u && w.number == EmptyBlock) return;
     std::uint32_t *const wheel = a.wheelCells + static_cast<std::size_t>(w.number) * WheelCells; BodyCell *const body = a.bodyCells + static_cast<std::size_t>(w.number) * BodyCells;
     std::uint64_t *const others = a.others + static_cast<std::size_t>(b) * CellsOfBlock;
@@ -48,7 +47,7 @@ __global__ inline void FillNamesOf(FillArguments a) {
     std::int32_t xyz[3]; PlaceOf(a, w.at, xyz);
     __syncthreads();
     {
-        const std::uint32_t c = t % Cells; FillVec low, high; FillCoarse(from + c, a.reach.slack, low, high);
+        const std::uint32_t c = t % Cells; FillVec low, high; FillCoarse(c, a.reach.slack, low, high);
         for (std::uint32_t k = t / Cells; k < w.count; k += FillThreads / Cells) {
             const FillLocal p = FillLocalOf(a.pieces[a.candidates[w.first + k]], xyz);
             if (Reaches(p, low, high, a.reach.body, a.reach.aside, 1)) atomicOr(&bodies[c][k >> 5u], 1u << (k & 31u));   // (a wheel may reach what the body doesn't)
@@ -83,7 +82,7 @@ __global__ inline void FillNamesOf(FillArguments a) {
         BodyCell cell = NoBody(count > MostBodyPieces ? Refused : 0u);
         if (count != 0u && count <= MostBodyPieces) {
             const auto piece = [&](std::uint32_t at, std::uint32_t m) { return a.candidates[w.first + at * 32u + (__ffs(static_cast<int>(m)) - 1)]; };
-            FillVec low, high; FillCoarse(from + t, a.reach.slack, low, high); const FillVec middle = (low + high) * 0.5f, half = high - middle;
+            FillVec low, high; FillCoarse(t, a.reach.slack, low, high); const FillVec middle = (low + high) * 0.5f, half = high - middle;
             FillFloor floor = {{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}}, {-1.0f, -1.0f}}; std::uint32_t chosen[2] = {Planes, Planes};
             for (std::uint32_t k = 0u; k < 2u; ++k) {
                 float most = 0.0f;
@@ -117,14 +116,14 @@ __global__ inline void FillNamesOf(FillArguments a) {
                 cell.unused[k] = __float_as_uint(floor.offset[k]);   // (for the second launch)
                 key.Add(__float_as_uint(n.x)); key.Add(__float_as_uint(n.y)); key.Add(__float_as_uint(n.z)); key.Add(cell.unused[k]);
             }
-            const std::uint32_t slot = eights >= TooMany ? NoFirst : SlotOf(a, key, b * CellsOfBlock + WheelCells + from + t, eights);
+            const std::uint32_t slot = eights >= TooMany ? NoFirst : SlotOf(a, key, b * CellsOfBlock + WheelCells + t, eights);
             if (slot == NoFirst) cell = NoBody(Refused); else cell.all = eights << 24u | slot;
         }
-        others[WheelCells + from + t] = key.b;
-        body[from + t] = cell;
+        others[WheelCells + t] = key.b;
+        body[t] = cell;
     }
     for (std::uint32_t c = t; c < WheelCells; c += FillThreads) {
-        const std::uint32_t coarse = FillCoarseOf(c) - from; if (coarse >= Cells) continue;
+        const std::uint32_t coarse = FillCoarseOf(c);
         FillVec low, high; FillFine(c, a.reach.slack, low, high);
         FillKey key; std::uint32_t count = 0u, last = 0u;
         for (std::uint32_t i = 0u; i < Words; ++i) for (std::uint32_t m = wheels[coarse][i]; m != 0u; m &= m - 1u) {
@@ -135,6 +134,83 @@ __global__ inline void FillNamesOf(FillArguments a) {
         if (count > 1u && count <= MostWheelNames) slot = SlotOf(a, key, b * CellsOfBlock + c, count);
         others[c] = key.b;
         wheel[c] = count > MostWheelNames || slot == NoFirst ? Refused : count << 24u | slot;
+    }
+}
+// The same for a crowded block's wheels: 256 threads a coarse cell, and the names that the host gives for it (MapFillPlan::Crowd).
+__global__ inline void FillCrowdedNames(FillArguments a) {
+    constexpr std::uint32_t Words = MostOfCell / 32u, Side = 1u << WheelBits - BodyBits, Few = (1u << BodyBits) - 1u;
+    __shared__ std::uint32_t near[Words], names[FinePerCoarse][Words];   // (a bit a piece: near the coarse cell, and of them near each of its cells)
+    const std::uint32_t b = blockIdx.x / CoarseCells, coarse = blockIdx.x % CoarseCells, t = threadIdx.x;
+    const FillWanted w = a.wanted[b];
+    if (w.count <= FewCandidates) return;
+    std::uint32_t *const wheel = a.wheelCells + static_cast<std::size_t>(w.number) * WheelCells; std::uint64_t *const others = a.others + static_cast<std::size_t>(b) * CellsOfBlock;
+    const auto cellOf = [&](std::uint32_t k) { return CellOf((coarse & Few) * Side + k % Side, (coarse >> BodyBits & Few) * Side + k / Side % Side, (coarse >> 2u * BodyBits) * Side + k / (Side * Side)); };
+    const std::uint32_t *const all = a.candidates + w.first, *const mine = all + all[coarse]; const std::uint32_t count = all[coarse + 1u] - all[coarse];
+    if (count > MostOfCell) { if (t < FinePerCoarse) wheel[cellOf(t)] = Refused; return; }
+    std::int32_t xyz[3]; PlaceOf(a, w.at, xyz);
+    for (std::uint32_t i = t; i < Words; i += FillThreads) near[i] = 0u;
+    for (std::uint32_t i = t; i < FinePerCoarse * Words; i += FillThreads) names[0][i] = 0u;
+    __syncthreads();
+    FillVec low, high; FillCoarse(coarse, a.reach.slack, low, high);
+    for (std::uint32_t k = t; k < count; k += FillThreads) if (Reaches(FillLocalOf(a.pieces[mine[k]], xyz), low, high, a.reach.wheel, 0.0f, 0)) atomicOr(&near[k >> 5u], 1u << (k & 31u));
+    __syncthreads();
+    const std::uint32_t cell = t % FinePerCoarse; FillFine(cellOf(cell), a.reach.slack, low, high);
+    for (std::uint32_t k = t / FinePerCoarse; k < count; k += FillThreads / FinePerCoarse) {
+        if ((near[k >> 5u] >> (k & 31u) & 1u) != 0u && Reaches(FillLocalOf(a.pieces[mine[k]], xyz), low, high, a.reach.wheel, 0.0f, 0)) atomicOr(&names[cell][k >> 5u], 1u << (k & 31u));
+    }
+    __syncthreads();
+    if (t >= FinePerCoarse) return;
+    const std::uint32_t c = cellOf(t);
+    FillKey key; std::uint32_t its = 0u, last = 0u;
+    for (std::uint32_t i = 0u; i < Words; ++i) for (std::uint32_t m = names[t][i]; m != 0u; m &= m - 1u) { last = mine[i * 32u + (__ffs(static_cast<int>(m)) - 1)]; key.Add(last); ++its; }
+    const auto each = [&](const auto &its) { for (std::uint32_t i = 0u; i < Words; ++i) for (std::uint32_t m = names[t][i]; m != 0u; m &= m - 1u) its(mine[i * 32u + (__ffs(static_cast<int>(m)) - 1)]); };
+    float off = 1.0e30f; const FillVec middle = (low + high) * 0.5f;
+    if (its >= SplitLeast && its <= MostWheelNames) each([&](std::uint32_t piece) { off = FillLeast(off, FillFar(FillLocalOf(a.pieces[piece], xyz), middle)); });
+    if (off < Sunk * Sunk * a.reach.wheel * a.reach.wheel) { wheel[c] = Refused; return; }
+    if (its >= SplitLeast && its <= MostWheelNames && off > Aloft * Aloft * a.reach.wheel * a.reach.wheel) {   // (written at once: its halves' words, then their lists)
+        std::uint8_t of[MostWheelNames]; std::uint32_t counts[8] = {}, k = 0u;
+        constexpr float Half = BlockSize / static_cast<float>(2u << WheelBits); const FillPlace at = FillPlaceOf(c);
+        each([&](std::uint32_t piece) {
+            const FillLocal p = FillLocalOf(a.pieces[piece], xyz); std::uint32_t in = 0u;
+            for (std::uint32_t h = 0u; h < 8u; ++h) { FillVec l, u; FillCell(2u * at.x + (h & 1u), 2u * at.y + (h >> 1u & 1u), 2u * at.z + (h >> 2u), Half, a.reach.slack, l, u); if (Reaches(p, l, u, a.reach.wheel, 0.0f, 0)) { in |= 1u << h; ++counts[h]; } }
+            of[k++] = static_cast<std::uint8_t>(in);
+        });
+        std::uint32_t room = 8u; for (std::uint32_t h = 0u; h < 8u; ++h) room += counts[h] > 1u ? counts[h] + 3u & ~3u : 0u;
+        const std::uint32_t first = atomicAdd(a.used, room);
+        if (static_cast<std::uint64_t>(first) + room > a.most[0] || first + room > 1u << 26u) { wheel[c] = Refused; return; }
+        std::uint32_t to = first + 8u;
+        for (std::uint32_t h = 0u; h < 8u; ++h) {
+            const std::uint32_t from = to; std::uint32_t only = 0u; k = 0u;
+            each([&](std::uint32_t piece) { if ((of[k++] >> h & 1u) == 0u) return; only = piece; if (counts[h] > 1u) a.lists[to++] = piece; });
+            for (; (to & 3u) != 0u; ++to) a.lists[to] = a.nobody;
+            a.lists[first + h] = counts[h] == 0u ? 0u : counts[h] << 24u | (counts[h] == 1u ? only : from >> 2u);
+        }
+        wheel[c] = Split << 24u | first >> 2u;
+        return;
+    }
+    std::uint32_t slot = its == 1u ? last : 0u;
+    if (its > 1u && its <= MostWheelNames) slot = SlotOf(a, key, b * CellsOfBlock + c, its);
+    others[c] = key.b;
+    wheel[c] = its > MostWheelNames || slot == NoFirst ? Refused : its << 24u | slot;
+}
+// And its tree of the body's, which all of its body's cells name: 256 threads a block.
+__global__ inline void FillTrees(FillArguments a) {
+    __shared__ std::uint32_t first;
+    const FillWanted w = a.wanted[blockIdx.x]; const std::uint32_t t = threadIdx.x;
+    if (w.count <= FewCandidates) return;
+    const std::uint32_t *const all = a.candidates + w.first, *const eights = all + all[CoarseCells]; const std::uint32_t count = all[CoarseCells + 1u];
+    if (t == 0u) first = atomicAdd(a.used + 1, count);
+    __syncthreads();
+    const bool fits = static_cast<std::uint64_t>(first) + count <= a.most[1] && first + count < 1u << 21u;
+    if (fits) for (std::uint32_t i = t; i < 8u * count; i += FillThreads) {
+        const std::uint32_t *const its = eights + i / 8u * EightWords; const std::uint32_t k = i % 8u, name = its[k];
+        a.bodyLists[8u * first + i] = name == NoPiece ? a.nobody : (name & KidBit) != 0u ? name + first : name;
+        a.boxes[8u * first + i] = {its[8u + 2u * k], its[9u + 2u * k]};
+    }
+    if (t < BodyCells) {
+        BodyCell cell = NoBody(Refused);
+        if (fits) { cell = NoBody(1u << 24u | first); cell.parts = 1u << 8u; }   // (one eight that no plane has behind it)
+        a.bodyCells[static_cast<std::size_t>(w.number) * BodyCells + t] = cell;
     }
 }
 // Second: each list once, by the cell that brought it first.
@@ -164,8 +240,10 @@ __global__ inline void FillLists(FillArguments a) {
         return;
     }
     std::uint32_t to = first; const std::uint32_t end = to + s.count;
-    for (std::uint32_t k = 0u; k < w.count; ++k) {
-        const std::uint32_t piece = a.candidates[w.first + k]; const FillLocal p = FillLocalOf(a.pieces[piece], xyz);
+    const std::uint32_t *its = a.candidates + w.first; std::uint32_t count = w.count;
+    if (count > FewCandidates) { const std::uint32_t coarse = FillCoarseOf(cell), from = its[coarse]; count = its[coarse + 1u] - from; its += from; }
+    for (std::uint32_t k = 0u; k < count; ++k) {
+        const std::uint32_t piece = its[k]; const FillLocal p = FillLocalOf(a.pieces[piece], xyz);
         if (!(Reaches(p, cl, ch, a.reach.wheel, 0.0f, 0) && Reaches(p, l, h, a.reach.wheel, 0.0f, 0))) continue;
         if (to < end) a.lists[to] = piece;
         ++to;
@@ -176,11 +254,12 @@ __global__ inline void FillLists(FillArguments a) {
 // Third: the cells' words; then the block is there.
 __global__ inline void FillCells(FillArguments a) {
     const std::uint32_t b = blockIdx.x; const std::size_t number = a.wanted[b].number;
+    const std::uint32_t cells = a.wanted[b].count > FewCandidates ? WheelCells : CellsOfBlock;   // (FillTrees has said what the body's are)
     if (number != EmptyBlock)
-    for (std::uint32_t c = threadIdx.x; c < CellsOfBlock; c += FillThreads) {
+    for (std::uint32_t c = threadIdx.x; c < cells; c += FillThreads) {
         BodyCell *const its = c < WheelCells ? nullptr : a.bodyCells + number * BodyCells + (c - WheelCells); std::uint32_t *const word = c < WheelCells ? a.wheelCells + number * WheelCells + c : &its->all;
         const std::uint32_t was = *word;
-        if (was == 0u || was == Refused || (c < WheelCells && was >> 24u == 1u)) continue;
+        if (was == 0u || was == Refused || (c < WheelCells && (was >> 24u == 1u || was >> 24u == Split))) continue;
         const FillSlot s = a.slots[was & 0xffffffu];
         const bool good = s.first < (c < WheelCells ? 1u << 26u : 1u << 21u) && s.other == a.others[static_cast<std::size_t>(b) * CellsOfBlock + c] && s.count == was >> 24u ;
         *word = good ? (was & 0xff000000u) | (c < WheelCells ? s.first >> 2u : s.first) : Refused;

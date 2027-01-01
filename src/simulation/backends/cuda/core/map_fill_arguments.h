@@ -17,5 +17,4 @@ struct FillArguments {
 };
 constexpr std::uint32_t CellsOfBlock = WheelCells + BodyCells;
 constexpr std::uint32_t Refused = TooMany << 24u;
-constexpr std::uint32_t FewCandidates = 1024u, CrowdedParts = 8u;
 }  // namespace nearlist

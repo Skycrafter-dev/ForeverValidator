@@ -71,7 +71,9 @@ inline std::uint32_t StandsStraight(const CudaSceneSurfacePlace &place) {
     return 8u | (x < 0.0f ? 1u : 0u) | (z < 0.0f ? 2u : 0u) | (odd ? 4u : 0u);
 }
 // (places, leaves, materials: where these sections of the packed scene are; asked of its header they would cost every round of the exact collision a wait.)
-constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 254u, MostBodyPieces = 2032u, WantedMost = 4095u;
+constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 253u, Split = 254u, MostBodyPieces = 2032u, WantedMost = 4095u;
+// (Split: a wheel's cell of a crowded block whose list is long: no list, but where the words of its eight halves begin, x | y << 1 | z << 2, each as a cell's)
+constexpr std::uint32_t KidBit = 1u << 23u, NoPiece = 0xffffffffu;   // (in a body's list: KidBit | the number of an eight, whose pieces or eights are in the box beside it, MapFillPlan::Crowd; NoPiece: as the host sends it)
 constexpr float BlockSize = 4.0f, BodyRoom = 0.02f, HalfSteps = 25.0f, TurnLeast = 1.0f / 512.0f;
 struct alignas(8) Named { std::uint32_t surface, cell; };
 // All that near_exact.cuh wants of a triangle whose surface stands straight, by the same number as 'named': its corners in the mesh's space with the surface's signs (TurnedSign), where the mesh's zero is, the surface's box. Its own box is that of its corners, to the bit (else StandsStraight's bits are 0: the general way reads the box itself).

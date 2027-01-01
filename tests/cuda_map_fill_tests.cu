@@ -76,6 +76,11 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
         taken[at] = true;
         const std::uint32_t number = count != 0u ? made++ : EmptyBlock;
         if (count > MostCandidates) { candidates.resize(first); count = 0u; }
+        if (count > FewCandidates) {
+            const std::vector<std::uint32_t> its(candidates.begin() + first, candidates.end());
+            candidates.resize(first);
+            plan.Crowd(at, its, candidates);
+        }
         wanted.push_back({at, first, count, number});
     }
 
@@ -106,8 +111,9 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
     const std::uint32_t four[4] = {a.nobody, a.nobody, a.nobody, a.nobody}, start[2] = {4u, 0u};
     if (gFailed || !Good(cudaMemcpy(a.lists, four, sizeof four, cudaMemcpyHostToDevice), "copy to the card") || !Good(cudaMemcpy(a.used, start, sizeof start, cudaMemcpyHostToDevice), "copy to the card")) return false;
 
-    FillNamesOf<FewCandidates, 1u><<<a.blocks, FillThreads>>>(a);
-    if (a.crowded != 0u) FillNamesOf<MostCandidates, CrowdedParts><<<a.blocks * CrowdedParts, FillThreads>>>(a);
+    FillNames<<<a.blocks, FillThreads>>>(a);
+    FillCrowdedNames<<<a.blocks * CoarseCells, FillThreads>>>(a);
+    FillTrees<<<a.blocks, FillThreads>>>(a);
     FillLists<<<(a.slotMask + 64u) / 64u, 64u>>>(a);
     FillCells<<<a.blocks, FillThreads>>>(a);
     if (!Good(cudaGetLastError(), "launch") || !Good(cudaDeviceSynchronize(), "filling")) return false;
@@ -120,7 +126,7 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
     const std::vector<PieceBox> boxes = Down(a.boxes, 8u * std::size_t(used[1]));
     if (gFailed) return false;
 
-    std::uint64_t wrong = 0u, names = 0u, bodyNames = 0u, planes = 0u, behind = 0u, refused = 0u;
+    std::uint64_t split = 0u, wrong = 0u, names = 0u, bodyNames = 0u, planes = 0u, behind = 0u, refused = 0u;
     const auto fault = [&](const char *what, std::size_t block, std::uint32_t cell) { if (++wrong <= 5u) std::printf("wrong %s: block %zu cell %u\n", what, block, cell); };
     std::vector<std::uint32_t> its, list, got;
     for (std::size_t b = 0u; b < wanted.size(); ++b) {
@@ -131,19 +137,70 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
         if (w.number == EmptyBlock) continue;
         its.clear();
         plan.Candidates(w.at, its);
+        const auto far = [&](std::uint32_t c) {   // (from a cell's middle to the nearest of 'list', in parts of a wheel's reach)
+            FillVec low, high;
+            FillFine(c, plan.reach.slack, low, high);
+            float least = 1.0e30f;
+            for (const std::uint32_t piece : list) least = std::min(least, FillFar(FillLocalOf(plan.pieces[piece], xyz), (low + high) * 0.5f));
+            return std::sqrt(least) / plan.reach.wheel;
+        };
         for (std::uint32_t c = 0u; c < WheelCells; ++c) {
             const std::uint32_t word = wheelCells[std::size_t(w.number) * WheelCells + c], count = word >> 24u, first = 4u * (word & 0xffffffu);
             if (count == TooMany) {   // (its cars ask the lists: right only when it has too many)
                 ++refused;
-                if (its.size() <= MostCandidates && (FillListOf(plan, its, xyz, false, c, list), list.size() <= MostWheelNames)) fault("refusal", b, c);
+                if (its.size() <= MostCandidates && (FillListOf(plan, its, xyz, false, c, list), list.size() <= MostWheelNames) && !(its.size() > FewCandidates && list.size() >= SplitLeast && far(c) < Sunk * 1.0001f)) fault("refusal", b, c);
                 continue;
             }
             FillListOf(plan, its, xyz, false, c, list);
             names += list.size();
+            if (count == Split) {   // (its halves' lists)
+                ++split;
+                if (its.size() <= FewCandidates || list.size() < SplitLeast || list.size() > MostWheelNames || far(c) < Aloft * 0.9999f || first + 8u > lists.size()) { fault("split", b, c); continue; }
+                const FillPlace at = FillPlaceOf(c);
+                for (std::uint32_t h = 0u; h < 8u; ++h) {
+                    FillVec low, high;
+                    FillCell(2u * at.x + (h & 1u), 2u * at.y + (h >> 1u & 1u), 2u * at.z + (h >> 2u), BlockSize / static_cast<float>(2u << WheelBits), plan.reach.slack, low, high);
+                    got.clear();
+                    for (const std::uint32_t piece : list) if (FillReaches(FillLocalOf(plan.pieces[piece], xyz), low, high, plan.reach.wheel, 0.0f, 0)) got.push_back(piece);
+                    const std::uint32_t half = lists[first + h], of = 4u * (half & 0xffffffu);
+                    bool same = half >> 24u == got.size();
+                    if (got.size() == 1u) same = same && (half & 0xffffffu) == got[0];
+                    else for (std::uint32_t i = 0u; same && i < (static_cast<std::uint32_t>(got.size()) + 3u & ~3u); ++i) same = of + i < lists.size() && lists[of + i] == (i < got.size() ? got[i] : a.nobody);
+                    if (!same) fault("half's list", b, c);
+                }
+                continue;
+            }
             bool same = list.size() == count;
             if (count == 1u) same = same && (word & 0xffffffu) == list[0];   // (a piece alone stands in its cell)
             else for (std::uint32_t i = 0u; same && i < (count + 3u & ~3u); ++i) same = first + i < lists.size() && lists[first + i] == (i < count ? list[i] : a.nobody);
             if (!same) fault("wheel's list", b, c);
+        }
+        if (its.size() > FewCandidates && its.size() <= MostCandidates) {   // (a tree: each piece once, in boxes that have its own in them)
+            const BodyCell &cell = bodyCells[std::size_t(w.number) * BodyCells];
+            for (std::uint32_t c = 0u; c < BodyCells; ++c) { const BodyCell &one = bodyCells[std::size_t(w.number) * BodyCells + c]; if (one.all != cell.all || one.parts != 1u << 8u || one.floor[0][0] != 0.0f || one.floor[1][0] != 0.0f) fault("cell of a tree", b, c); }
+            if (cell.all >> 24u != 1u) { fault("tree", b, 0u); continue; }
+            const auto inside = [](const PieceBox &a, const PieceBox &of) { for (int k = 0; k < 3; ++k) if ((a.low >> 10 * k & 511u) < (of.low >> 10 * k & 511u) || (a.high >> 10 * k & 511u) > (of.high >> 10 * k & 511u)) return false; return (of.high & BoxHigh) == BoxHigh; };
+            struct Part { std::uint32_t eight; PieceBox of; };
+            std::vector<Part> todo{{cell.all & 0xffffffu, {0u, 511u | 511u << 10u | 511u << 20u | BoxHigh}}};
+            got.clear();
+            while (!todo.empty() && got.size() <= its.size()) {
+                const Part part = todo.back();
+                todo.pop_back();
+                if (part.eight >= used[1]) { fault("eight", b, 0u); break; }
+                for (std::uint32_t k = 8u * part.eight; k < 8u * part.eight + 8u; ++k) {
+                    const std::uint32_t name = bodyLists[k];
+                    if (name == a.nobody) continue;
+                    if (!inside(boxes[k], part.of)) fault("box in a tree", b, k);
+                    if ((name & KidBit) != 0u) { todo.push_back({name & ~KidBit, boxes[k]}); continue; }
+                    got.push_back(name);
+                    if (name >= plan.pieces.size()) { fault("name", b, k); continue; }
+                    if (!inside(BoxOf(FillLocalOf(plan.pieces[name], xyz), plan.reach.slack), boxes[k])) fault("box", b, k);
+                }
+            }
+            bodyNames += got.size();
+            std::sort(got.begin(), got.end());
+            if (got != its) fault("tree's pieces", b, 0u);
+            continue;
         }
         for (std::uint32_t c = 0u; c < BodyCells; ++c) {
             const BodyCell &cell = bodyCells[std::size_t(w.number) * BodyCells + c];
@@ -189,6 +246,7 @@ bool CheckFilledBlocks(const void *packedScene, const void *packedConfiguration,
             if (got != list) fault("body's list", b, c);
         }
     }
+    std::printf("%llu cells split; ", static_cast<unsigned long long>(split));
     std::printf("%zu blocks, %u of them crowded: %llu names for wheels, %llu for the body, %llu of them behind one of %llu planes, %llu cells refused; %llu wrong\n", wanted.size(), a.crowded, static_cast<unsigned long long>(names),
                 static_cast<unsigned long long>(bodyNames), static_cast<unsigned long long>(behind), static_cast<unsigned long long>(planes), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(wrong));
     return wrong == 0u && names != 0u && bodyNames != 0u && behind != 0u;
