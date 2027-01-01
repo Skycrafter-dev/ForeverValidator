@@ -102,6 +102,7 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-20-script-first-format.Replay.Gbx", 0u, 0u, 2500u,
          0u, 0u, 1060u},
         {"tmunlimiter-20-script-curve.Replay.Gbx"},
+        {"tmunlimiter-20-script-respawn.Replay.Gbx"},
         {"tmunlimiter-20-script-start.Replay.Gbx", 0u, 0u, 2500u,
          0u, 0u, 1200u},
         // Scaled blocks: their surfaces turn otherwise than their boxes.
@@ -137,7 +138,8 @@ Cut CutOf(const Replay &replay) {
     }
     return std::strstr(replay.name, "11-clip-frames") != nullptr ||
                    std::strstr(replay.name, "20-early-other-car") != nullptr ||
-                   std::strstr(replay.name, "20-script-give-up") != nullptr
+                   std::strstr(replay.name, "20-script-give-up") != nullptr ||
+                   std::strstr(replay.name, "20-script-respawn") != nullptr
             ? Cut::Searches
             : Cut::None;
 }

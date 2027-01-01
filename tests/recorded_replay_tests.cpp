@@ -25,7 +25,15 @@
 #include <string>
 #include <vector>
 
+#include "engine/game/game_random_sequence.h"
 #include "format/replay/replay_file.h"
+#include "simulation/control/replay_control_plan.h"
+#include "simulation/runtime/replay_deterministic_execution.h"
+#include "simulation/runtime/replay_simulation_session.h"
+#include "validation/api/physics_sandbox_runtime_test_access.h"
+#include "validation/evaluation/replay_recorded_countdown.h"
+#include "validation/evaluation/replay_recorded_run.h"
+#include "validation/planning/replay_asset_route.h"
 
 namespace {
 
@@ -40,10 +48,16 @@ struct RecordedReplay {
     bool playerMapFile = false;
     // The reference engine needs a minute for it.
     bool slow = false;
-    // One thread of a graphics card needs more than a minute for it: its
-    // scripts do much in every frame. The cards search on these maps instead
-    // (search_race_clips_tests).
+    // One thread of a graphics card needs minutes for it: its scripts do much
+    // in every frame. It can not be cut into pieces either, as from a tick in
+    // the middle of the race the processor drives a car alone on a map with
+    // scripts. So no card drives this recording; the cards search on these maps
+    // instead (search_race_clips_tests).
     bool slowOnCards = false;
+    // One car alone takes a card about a minute or more for it: the card drives
+    // this many pieces of the recorded race, each in a test of its own
+    // (FollowsInPieces).
+    std::uint32_t cardPieces = 1u;
 };
 
 constexpr RecordedReplay Replays[] = {
@@ -60,11 +74,11 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter},
         {"map-size-only.Replay.Gbx",
          "the game's own rules in a size that the game does not give a map",
-         MapWorld::GameInMapSize},
+         MapWorld::GameInMapSize, false, false, false, 4u},
         {"puzzle.Replay.Gbx", "a race on a Puzzle map", MapWorld::Game},
         {"recorded-countdown.Replay.Gbx",
          "a countdown some ticks longer than the validation's, on a slope",
-         MapWorld::Game},
+         MapWorld::Game, false, false, false, 4u},
         {"stunts-late-finish.Replay.Gbx",
          "a stunt race over its time limit, with a respawn after the limit "
          "and more inputs after the finish",
@@ -94,7 +108,7 @@ constexpr RecordedReplay Replays[] = {
          "a clip that makes the car half as large", MapWorld::TMUnlimiter13},
         {"tmunlimiter-07-inverted-clip.Replay.Gbx",
          "an inverted clip, which stays inverted when the race rebuilds it",
-         MapWorld::TMUnlimiter},
+         MapWorld::TMUnlimiter, false, false, false, 2u},
         {"tmunlimiter-11-moved.Replay.Gbx",
          "blocks moved and turned with TMUnlimiter 1.1", MapWorld::TMUnlimiter},
         {"tmunlimiter-11-rings.Replay.Gbx",
@@ -105,7 +119,7 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter},
         {"tmunlimiter-12-inverted.Replay.Gbx",
          "inverted blocks of 1.2 in a map with terrain, which it does not number",
-         MapWorld::TMUnlimiter},
+         MapWorld::TMUnlimiter, false, false, false, 3u},
         {"tmunlimiter-11-inverted-checkpoint.Replay.Gbx",
          "a checkpoint that is upside down with its block",
          MapWorld::TMUnlimiter},
@@ -133,7 +147,7 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-11-race-clock.Replay.Gbx",
          "respawns that give the original car back, in a race whose clock had "
          "long been running",
-         MapWorld::TMUnlimiter},
+         MapWorld::TMUnlimiter, false, false, false, 4u},
         {"tmunlimiter-20-scaled.Replay.Gbx",
          "blocks moved, turned and scaled with 2.0", MapWorld::Game},
         {"tmunlimiter-13-scaled-turned.Replay.Gbx",
@@ -202,7 +216,7 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-script-respawn.Replay.Gbx",
          "scripts beside an empty main module, whose trigger groups the car "
          "enters again after a respawn",
-         MapWorld::Game},
+         MapWorld::Game, false, false, true},
         {"tmunlimiter-20-script-countdown-keys.Replay.Gbx",
          "keys for scripts that the player used before the race started",
          MapWorld::Game},
@@ -221,13 +235,13 @@ constexpr RecordedReplay Replays[] = {
          "blocks of another environment", MapWorld::TMUnlimiter},
         {"tmunlimiter-06-high.Replay.Gbx",
          "blocks above the 256 cells a map file has room for",
-         MapWorld::TMUnlimiter, true},
+         MapWorld::TMUnlimiter, true, false, false, 2u},
         {"tmunlimiter-07-inverted.Replay.Gbx",
          "blocks that only the map's own file has upside down",
          MapWorld::TMUnlimiter, true},
         {"tmunlimiter-06-wide.Replay.Gbx",
          "a map 512 cells wide that shows nothing but the sky",
-         MapWorld::TMUnlimiter, true},
+         MapWorld::TMUnlimiter, true, false, false, 2u},
         {"tmunlimiter-07-inverted-marked-clip.Replay.Gbx",
          "a joint between blocks that only the map's own file has upside down",
          MapWorld::TMUnlimiter, true},
@@ -502,6 +516,140 @@ bool SandboxFollows(const std::string &packs,
         }
     }
     return true;
+}
+
+// A piece of a recorded race on a card, 1 to replay.cardPieces. The processor
+// drives up to its first tick; from that state the card drives the piece's
+// ticks, comes by every recorded position, and ends in the processor's state,
+// which is the one that the next piece starts from. So the pieces together
+// drive each tick of the race, the countdown's too. (Which world, countdown and
+// clock a recording has is found by the processor here. The cards do that
+// themselves for the replays that are validated whole.)
+bool FollowsInPieces(const std::string &packs, const std::string &tracks,
+                     const RecordedReplay &replay, const AssetBytes &bytes,
+                     SimulationBackend backend, std::uint32_t piece) {
+    ReplayFile recorded;
+    if (ReadReplayBytes(reinterpret_cast<const std::uint8_t *>(bytes.data()),
+                        bytes.size(), &recorded) !=
+        ReplayFileReadError::Success) {
+        return Fail(replay, "not readable");
+    }
+    ReplayAssetRoute route;
+    if (BuildReplayAssetRoute(recorded, &route) !=
+        ReplayAssetRouteResult::Success) {
+        return Fail(replay, "no route");
+    }
+    auto source = OpenInstalledPackDirectory(packs, {}, tracks);
+    if (!source) return Fail(replay, source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return Fail(replay, created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = replay.file;
+    const auto loaded = sandbox.LoadReplay({bytes.data(), bytes.size()},
+                                           identity);
+    if (!loaded) return Fail(replay, loaded.Error().diagnostic);
+    const auto scene = sandbox.ReadScene();
+    if (!scene) return Fail(replay, scene.Error().diagnostic);
+
+    using Access = runtime_test::PhysicsSandboxRuntimeTestAccess;
+    const ReplaySimulationSession &map = *Access::Session(sandbox);
+    const ReplaySimulationDefinition &race = *Access::Definition(sandbox);
+    ReplayValidationConfiguration configuration;
+    configuration.requestedSamples = 0xffffffffu;
+    configuration.controlTickMs = options.tickDurationMs;
+    configuration.validationPrestartMs =
+            scene.Value().recordedFrames.countdownMs != 0u
+                    ? scene.Value().recordedFrames.countdownMs
+                    : options.prestartDurationMs;
+    configuration.inputTimeBaseMs = 100000u;
+    configuration.ghostClockMs = RecordedClockMs(
+            recorded, route.validationMode, map, race, configuration);
+    ReplayControlPlan plan;
+    if (!BuildRecordedControlPlan(recorded, route.validationMode, configuration,
+                                  &plan)) {
+        return Fail(replay, "no ticks");
+    }
+    const std::size_t begin =
+            plan.ticks.size() * (piece - 1u) / replay.cardPieces;
+    const std::size_t end = plan.ticks.size() * piece / replay.cardPieces;
+
+    tmnf::simulation::DeterministicExecutionScope scope;
+    const std::uint32_t seed = RecordedValidationSeed(recorded);
+    const std::uint32_t random = tmnf::simulation::CaptureGameRandomState();
+    const auto start = [&](SimulationBackend engine) {
+        auto session = map.ClonePrepared(engine);
+        if (session == nullptr) return session;
+        ConfigureRecordedRace(recorded, *session);
+        tmnf::simulation::RestoreGameRandomState(random);
+        if (session->StartIncremental(race, plan.ticks.front(), seed) !=
+            ReplaySimulationRunResult::Success) {
+            session.reset();
+        }
+        return session;
+    };
+    const auto processor = start(SimulationBackend::OptimizedCpu);
+    if (processor == nullptr ||
+        processor->AdvanceTicks(plan.ticks.data(), begin, 0u) !=
+                ReplaySimulationRunResult::Success) {
+        return Fail(replay, "the processor does not get to the piece");
+    }
+    const auto first = processor->CaptureRuntimeClone();
+    if (processor->AdvanceTicks(plan.ticks.data() + begin, end - begin,
+                                begin) != ReplaySimulationRunResult::Success) {
+        return Fail(replay, "the processor does not drive the piece");
+    }
+    const auto last = processor->CaptureRuntimeClone();
+    const auto card = start(backend);
+    if (first == nullptr || last == nullptr || card == nullptr ||
+        !card->PrepareRuntimeCloneRestore(*first)) {
+        return Fail(replay, "the card does not start at the piece");
+    }
+    card->RestoreRuntimeClone(*first);
+    const auto driven = card->AdvanceIncremental(plan.ticks, begin,
+                                                 end - begin);
+    if (driven.result != ReplaySimulationRunResult::Success) {
+        return Fail(replay, "the card does not drive the piece: " +
+                                    card->CudaInitializationDiagnostic());
+    }
+    // The recording goes on for a moment after the finish, where the game
+    // drives on otherwise: there only the processor's state counts.
+    const std::size_t finish =
+            (configuration.validationPrestartMs + loaded.Value().durationMs) /
+            options.tickDurationMs;
+    std::size_t positions = 0u, compared = 0u;
+    for (std::size_t tick = begin; tick < std::min(end, finish); ++tick) {
+        positions += plan.ticks[tick].comparisonTarget.has_value() ? 1u : 0u;
+    }
+    for (const ReplayTrajectoryObservation &at : driven.observations) {
+        if (!at.comparison.has_value()) continue;
+        if (compared == positions) break;
+        const GmVec3 &off = at.comparison->delta;
+        if (off.x != 0.0f || off.y != 0.0f || off.z != 0.0f) {
+            return Fail(replay, "leaves recorded position " +
+                                        std::to_string(compared + 1u) +
+                                        " of the piece");
+        }
+        ++compared;
+    }
+    if (positions == 0u || compared != positions) {
+        return Fail(replay, std::to_string(compared) + " of " +
+                                    std::to_string(positions) +
+                                    " recorded positions compared");
+    }
+    const auto left = card->CaptureRuntimeClone();
+    if (left == nullptr || ReplaySimulationInstanceSemanticHash(*left) !=
+                                   ReplaySimulationInstanceSemanticHash(*last)) {
+        return Fail(replay, "the card's state after tick " +
+                                    std::to_string(end) +
+                                    " is not the processor's");
+    }
+    std::cout << replay.file << " ticks " << begin << " to " << end << " of "
+              << plan.ticks.size() << ", " << compared
+              << " recorded positions, and the processor's state" << std::endl;
+    return scope.Established();
 }
 
 // A replay opened before the player has the map's file and again after: the
@@ -992,8 +1140,8 @@ int main(int argc, char **argv) {
     // <replays folder> [maps, or cuda-finish|hip-finish, or
     // reference|optimized-cpu|sandbox, and -1 to -12: a twelfth of the replays,
     // so that no test takes long; the sandbox in 24 parts, maps in 3; or
-    // cuda-1/65 to cuda-65/65 and the same for hip: one replay on a graphics
-    // card, where one car alone takes most of a minute for some].
+    // cuda-1/79 to cuda-79/79 and the same for hip: one replay on a graphics
+    // card, or a piece of one (RecordedReplay::cardPieces)].
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -1078,28 +1226,32 @@ int main(int argc, char **argv) {
             passed = maps[index]() && passed;
         }
     }
-    // (cuda-3/65: the third; the second number says that all of them have a part.)
+    // (cuda-3/79: the third; the second number says that all of them have a part.)
     std::string card;
-    std::size_t cardReplay = 0u;
+    std::size_t cardPart = 0u, cardParts = 0u;
+    for (const RecordedReplay &replay : Replays) cardParts += replay.cardPieces;
     if ((only.rfind("cuda-", 0u) == 0u || only.rfind("hip-", 0u) == 0u) &&
         only != "cuda-finish" && only != "hip-finish") {
         const std::size_t dash = only.find('-');
         std::size_t of = 0u;
-        if (std::sscanf(only.c_str() + dash, "-%zu/%zu", &cardReplay, &of) != 2 ||
-            of != std::size(Replays) || cardReplay == 0u || cardReplay > of) {
-            std::cerr << only << ": a card's parts go from 1/"
-                      << std::size(Replays) << " to " << std::size(Replays)
-                      << '/' << std::size(Replays) << '\n';
+        if (std::sscanf(only.c_str() + dash, "-%zu/%zu", &cardPart, &of) != 2 ||
+            of != cardParts || cardPart == 0u || cardPart > of) {
+            std::cerr << only << ": a card's parts go from 1/" << cardParts
+                      << " to " << cardParts << '/' << cardParts << '\n';
             return 1;
         }
         card = only.substr(0u, dash);
     }
     std::size_t next = 0u;
+    std::size_t before = 0u;   // the card's parts of the replays before
     for (const RecordedReplay &replay : Replays) {
         const std::string share = "-" + std::to_string(next % 12u + 1u);
         const std::string sandboxShare =
                 "-" + std::to_string(next % 24u + 1u);
         ++next;
+        const std::size_t piece = cardPart - before;
+        const bool onCard = cardPart > before && piece <= replay.cardPieces;
+        before += replay.cardPieces;
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -1120,14 +1272,20 @@ int main(int argc, char **argv) {
         for (const auto &[part, backend] :
              {std::pair{"cuda", SimulationBackend::Cuda},
               std::pair{"hip", SimulationBackend::Hip}}) {
-            if (card != part || cardReplay != next) continue;
+            if (card != part || !onCard) continue;
             if (replay.slowOnCards) {
                 std::cout << "skipped: " << replay.file
-                          << " takes a card too long\n";
+                          << " takes one thread of a card minutes; not driven "
+                             "there, only searched on\n";
                 return passed ? 77 : 1;
             }
             const auto start = std::chrono::steady_clock::now();
-            passed = Validates(packs, tracks, replay, bytes, backend) && passed;
+            passed = (replay.cardPieces == 1u
+                              ? Validates(packs, tracks, replay, bytes, backend)
+                              : FollowsInPieces(
+                                        packs, tracks, replay, bytes, backend,
+                                        static_cast<std::uint32_t>(piece))) &&
+                     passed;
             std::cout << part << ' ' << replay.file << ": "
                       << std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - start)
